@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native shadow DOM bindings</title>
+<body>
+<div id="shadow-external"><template shadowrootmode="open"><script src="shadow-parser.js"></script><script src="shadow-deferred.js" defer></script></template></div>
+<div id="declarative"><template shadowrootmode="OPEN" shadowrootclonable shadowrootserializable><span id="declarative-child">parser shadow</span><script>globalThis.shadowParserRuns = (globalThis.shadowParserRuns || 0) + 1; globalThis.shadowParserCurrent = document.currentScript;</script></template><span id="declarative-light">light</span><template shadowrootmode="open"><b>second inert</b></template></div>
+<div id="closed-declarative"><template shadowrootmode="closed"><i>closed parser</i></template></div>
+<template><script>throw Error('ordinary template executed');</script></template>
+<p id="result">Shadow bindings pending</p>
+<script src="shadow.js"></script>

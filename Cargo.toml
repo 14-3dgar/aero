@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/aero", "crates/aero-style"]
+resolver = "3"
+exclude = ["vendor/xattr", "vendor/html5ever"]
+
+[patch.crates-io]
+# GPUI's old xattr dependency references a Linux alias removed by modern libc.
+xattr = { path = "vendor/xattr" }
+# Declarative shadowrootmode is an ASCII case-insensitive HTML enumeration.
+html5ever = { path = "vendor/html5ever" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

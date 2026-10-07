@@ -1,0 +1,16 @@
+<!doctype html><title>@container rules apply from the measured container size</title>
+<link rel=match href=container-queries-ref.html>
+<style>
+  body { margin: 0 }
+  .wide { width: 250px; container: card / inline-size }
+  .narrow { width: 150px; container-type: inline-size }
+  p { margin: 0; height: 50px; background: red }
+  @container card (min-width: 200px) { p { background: green } }
+  @container (max-width: 199px) { .narrow p { background: blue; width: 50% } }
+  @container other (min-width: 1px) { p { background: red } }
+  /* inline-size containers have no queryable height */
+  @container card (min-height: 0px) { p { background: red } }
+  @container card (orientation: landscape) { p { background: red } }
+</style>
+<div class=wide><p></p></div>
+<div class=narrow><p></p></div>

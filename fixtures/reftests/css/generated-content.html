@@ -1,0 +1,13 @@
+<!doctype html><title>::before/::after generate boxes; the clearfix pattern contains floats</title>
+<link rel=match href=generated-content-ref.html>
+<style>
+  body { margin: 0 }
+  .clearfix::after { content: ""; display: block; clear: both }
+  .f { float: left; width: 100px; height: 40px; background: green }
+  .next { height: 10px; background: navy }
+  .b::before { content: ""; display: block; width: 50px; height: 20px; background: navy }
+  .b::after { content: none; display: block; height: 100px; background: red }
+  .b { background: green; width: 200px }
+  .b::after, .missing::before { height: 100px }
+</style>
+<div class=clearfix><div class=f></div></div><div class=next></div><div class=b></div>

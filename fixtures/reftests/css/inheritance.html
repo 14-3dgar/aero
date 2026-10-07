@@ -1,0 +1,9 @@
+<!doctype html><title>color inherits; background and border do not; inherit forces it</title>
+<link rel=match href=inheritance-ref.html>
+<style>
+  body { margin: 0 }
+  .outer { color: green; border: 10px solid green; background: green; width: 100px }
+  .inner { height: 50px; border-top: 20px solid; border-color: inherit }
+  .plain { height: 30px; background: white }
+</style>
+<div class=outer><div class=inner></div><div class=plain></div></div>

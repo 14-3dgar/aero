@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>Script viewport</title>
+<link rel=stylesheet href=view.css>
+<script>globalThis.initialView = {width: innerWidth, height: innerHeight, scroll: scrollY};</script>
+<script src=view.js defer></script>
+<h1>Script viewport</h1><p id=result>Running</p>
+<div id=wide>Wide viewport stylesheet</div><div id=narrow>Narrow viewport stylesheet</div>
+<p>Parser scripts and animation callbacks read the browser-supplied viewport.</p>

@@ -1,0 +1,15 @@
+<!doctype html>
+<title>Inline SVG</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; color: #1f2a44; }
+  .icon { width: 24px; height: 24px; vertical-align: middle; }
+  .big { width: 96px; }
+  button { color: #c8553d; font-size: 16px; padding: 4px 10px; }
+  button svg { width: 16px; height: 16px; vertical-align: middle; }
+</style>
+<svg style="display:none"><symbol id="star" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2l3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z"/></symbol></svg>
+<p><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#4285f4"/><path d="M7 12l3 3 7-7" stroke="white" stroke-width="2.5" fill="none"/></svg> Inline icon with a check mark, aligned to the middle of the text.</p>
+<p><svg class="icon"><use href="#star"/></svg> Sprite symbol via &lt;use&gt;, colored with currentColor.</p>
+<p><svg class="big" viewBox="0 0 100 50"><rect width="100" height="50" rx="8" fill="#ffc832"/><text x="50" y="32" text-anchor="middle" font-size="20">SVG</text></svg> Width from CSS, height from the viewBox ratio (96×48).</p>
+<p><button><svg viewBox="0 0 24 24"><use href="#star"/></svg> Favourite</button></p>
+<svg width="200" height="60"><defs><linearGradient id="g"><stop offset="0" stop-color="#1f2a44"/><stop offset="1" stop-color="#c8553d"/></linearGradient></defs><rect width="200" height="60" fill="url(#g)"/></svg>

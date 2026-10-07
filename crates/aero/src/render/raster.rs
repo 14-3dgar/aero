@@ -1,0 +1,1429 @@
+//! Software rasterizer for display lists: premultiplied-alpha layers for
+//! opacity groups, anti-aliased rounded rectangles, blurred box shadows,
+//! linear gradients and glyph coverage.
+use super::*;
+
+/// Premultiplied RGBA in 0..1.
+type Pixel = [f32; 4];
+
+struct Canvas {
+    width: usize,
+    height: usize,
+    /// Pixels, group opacity, and an optional affine transform applied when compositing.
+    layers: Vec<(Vec<Pixel>, f32, Option<[f32; 6]>)>,
+    /// Filters to apply to each pushed layer, parallel to `layers` (None for the base and other groups).
+    filters: Vec<Option<Vec<super::FilterOp>>>,
+    /// Painted area of each layer, parallel to `layers`, so filters and compositing
+    /// only touch it instead of the whole viewport.
+    bounds: Vec<Bounds>,
+}
+
+/// A pixel rectangle `[x0, y0, x1, y1)`; empty when `x0 >= x1`.
+#[derive(Clone, Copy)]
+struct Bounds([usize; 4]);
+
+impl Bounds {
+    const EMPTY: Self = Self([usize::MAX, usize::MAX, 0, 0]);
+
+    fn is_empty(&self) -> bool {
+        self.0[0] >= self.0[2] || self.0[1] >= self.0[3]
+    }
+
+    #[inline]
+    fn add(&mut self, x: usize, y: usize) {
+        let b = &mut self.0;
+        b[0] = b[0].min(x);
+        b[1] = b[1].min(y);
+        b[2] = b[2].max(x + 1);
+        b[3] = b[3].max(y + 1);
+    }
+
+    fn union(&mut self, o: Bounds) {
+        if !o.is_empty() {
+            self.add(o.0[0], o.0[1]);
+            self.add(o.0[2] - 1, o.0[3] - 1);
+        }
+    }
+
+    /// Grown by `margin` pixels on each side, within a `width`×`height` canvas.
+    fn grow(self, margin: usize, width: usize, height: usize) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let b = self.0;
+        Self([
+            b[0].saturating_sub(margin),
+            b[1].saturating_sub(margin),
+            (b[2] + margin).min(width),
+            (b[3] + margin).min(height),
+        ])
+    }
+}
+
+/// Box radius used by [`blur`] for `sigma` (0 when it doesn't blur).
+fn blur_radius(sigma: f32) -> usize {
+    if sigma < 0.5 {
+        0
+    } else {
+        ((sigma * (12f32 / 3.).sqrt() - 1.) / 2.).round().max(1.) as usize
+    }
+}
+
+/// How far `filters` can spread painted pixels (three box passes per blur).
+fn filter_margin(filters: &[super::FilterOp]) -> usize {
+    use super::FilterOp as F;
+    filters
+        .iter()
+        .map(|f| match f {
+            F::Blur(r) => 3 * blur_radius(*r) + 1,
+            F::DropShadow { dx, dy, blur, .. } => {
+                3 * blur_radius(blur / 2.) + 1 + dx.abs().ceil().max(dy.abs().ceil()) as usize
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+impl Canvas {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            layers: vec![(vec![[1., 1., 1., 1.]; width * height], 1., None)],
+            filters: vec![None],
+            bounds: vec![Bounds([0, 0, width, height])],
+        }
+    }
+
+    /// Source-over with `color` at `coverage` (0..1).
+    #[inline]
+    fn blend(&mut self, x: usize, y: usize, color: [u8; 4], coverage: f32) {
+        let a = f32::from(color[3]) / 255. * coverage;
+        if a <= 0. {
+            return;
+        }
+        let layer = &mut self.layers.last_mut().expect("base layer").0;
+        self.bounds.last_mut().expect("base layer").add(x, y);
+        let dst = &mut layer[y * self.width + x];
+        for i in 0..3 {
+            dst[i] = f32::from(color[i]) / 255. * a + dst[i] * (1. - a);
+        }
+        dst[3] = a + dst[3] * (1. - a);
+    }
+
+    /// Source-over of `color` on the pixels `[x0, x1) × [y0, y1)` (clamped to the
+    /// canvas): the same arithmetic as [`Self::blend`] at full coverage, with the
+    /// layer lookup and bounds update done once instead of per pixel.
+    fn fill_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, color: [u8; 4]) {
+        let (x1, y1) = (x1.min(self.width), y1.min(self.height));
+        let a = f32::from(color[3]) / 255.;
+        if a <= 0. || x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let bounds = self.bounds.last_mut().expect("base layer");
+        bounds.add(x0, y0);
+        bounds.add(x1 - 1, y1 - 1);
+        let src = [0, 1, 2].map(|i| f32::from(color[i]) / 255. * a);
+        let keep = 1. - a;
+        let width = self.width;
+        let layer = &mut self.layers.last_mut().expect("base layer").0;
+        for y in y0..y1 {
+            for dst in &mut layer[y * width + x0..y * width + x1] {
+                for i in 0..3 {
+                    dst[i] = src[i] + dst[i] * keep;
+                }
+                dst[3] = a + dst[3] * keep;
+            }
+        }
+    }
+
+    fn push_layer(&mut self, opacity: f32) {
+        self.layers
+            .push((vec![[0.; 4]; self.width * self.height], opacity, None));
+        self.filters.push(None);
+        self.bounds.push(Bounds::EMPTY);
+    }
+
+    fn push_transform(&mut self, matrix: [f32; 6]) {
+        self.layers
+            .push((vec![[0.; 4]; self.width * self.height], 1., Some(matrix)));
+        self.filters.push(None);
+        self.bounds.push(Bounds::EMPTY);
+    }
+
+    fn push_filter(&mut self, filters: Vec<super::FilterOp>) {
+        self.layers
+            .push((vec![[0.; 4]; self.width * self.height], 1., None));
+        self.filters.push(Some(filters));
+        self.bounds.push(Bounds::EMPTY);
+    }
+
+    fn pop_layer(&mut self) {
+        if self.layers.len() < 2 {
+            return;
+        }
+        let (mut layer, opacity, matrix) = self.layers.pop().expect("checked length");
+        let filters = self.filters.pop().flatten();
+        let mut bounds = self.bounds.pop().expect("checked length");
+        if bounds.is_empty() {
+            return;
+        }
+        let w = self.width;
+        if let Some(filters) = filters {
+            // Filter only the painted area plus how far the filters can spread it.
+            bounds = bounds.grow(filter_margin(&filters), w, self.height);
+            let [x0, y0, x1, y1] = bounds.0;
+            let (rw, rh) = (x1 - x0, y1 - y0);
+            let mut region: Vec<Pixel> = Vec::with_capacity(rw * rh);
+            for y in y0..y1 {
+                region.extend_from_slice(&layer[y * w + x0..y * w + x1]);
+            }
+            apply_filters(&mut region, rw, rh, &filters);
+            for (row, y) in (y0..y1).enumerate() {
+                layer[y * w + x0..y * w + x1].copy_from_slice(&region[row * rw..(row + 1) * rw]);
+            }
+        }
+        if let Some(m) = matrix {
+            self.composite_transformed(&layer, bounds, m);
+            return;
+        }
+        let [x0, y0, x1, y1] = bounds.0;
+        self.bounds.last_mut().expect("base layer").union(bounds);
+        let below = &mut self.layers.last_mut().expect("base layer").0;
+        for y in y0..y1 {
+            let row = y * w;
+            for (dst, src) in below[row + x0..row + x1]
+                .iter_mut()
+                .zip(&layer[row + x0..row + x1])
+            {
+                let a = src[3] * opacity;
+                if a <= 0. {
+                    continue;
+                }
+                for i in 0..3 {
+                    dst[i] = src[i] * opacity + dst[i] * (1. - a);
+                }
+                dst[3] = a + dst[3] * (1. - a);
+            }
+        }
+    }
+
+    /// Composites `layer` through `m` by inverse mapping with bilinear sampling.
+    fn composite_transformed(&mut self, layer: &[Pixel], bounds: Bounds, m: [f32; 6]) {
+        let det = m[0] * m[3] - m[1] * m[2];
+        if det.abs() < 1e-6 {
+            return;
+        }
+        let (w, h) = (self.width, self.height);
+        // Bounds of the layer's painted pixels, mapped forward to find the destination area.
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        let [bx0, by0, bx1, by1] = bounds.0;
+        for y in by0..by1 {
+            for x in bx0..bx1 {
+                if layer[y * w + x][3] > 0. {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x + 1);
+                    y1 = y1.max(y + 1);
+                }
+            }
+        }
+        if x0 >= x1 {
+            return;
+        }
+        let map = |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        let corners = [
+            map(x0 as f32, y0 as f32),
+            map(x1 as f32, y0 as f32),
+            map(x0 as f32, y1 as f32),
+            map(x1 as f32, y1 as f32),
+        ];
+        let min_x = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(0.) as usize;
+        let max_x = (corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .max(0.) as usize)
+            .min(w);
+        let min_y = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(0.) as usize;
+        let max_y = (corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .max(0.) as usize)
+            .min(h);
+        let inv = [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det];
+        let sample = |x: i64, y: i64| -> Pixel {
+            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                [0.; 4]
+            } else {
+                layer[y as usize * w + x as usize]
+            }
+        };
+        if min_x < max_x && min_y < max_y {
+            let target = self.bounds.last_mut().expect("base layer");
+            target.add(min_x, min_y);
+            target.add(max_x - 1, max_y - 1);
+        }
+        let below = &mut self.layers.last_mut().expect("base layer").0;
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                let (px, py) = (x as f32 + 0.5 - m[4], y as f32 + 0.5 - m[5]);
+                let (sx, sy) = (
+                    inv[0] * px + inv[2] * py - 0.5,
+                    inv[1] * px + inv[3] * py - 0.5,
+                );
+                let (ix, iy) = (sx.floor() as i64, sy.floor() as i64);
+                let (fx, fy) = (sx - sx.floor(), sy - sy.floor());
+                let mut src = [0f32; 4];
+                for (p, wgt) in [
+                    (sample(ix, iy), (1. - fx) * (1. - fy)),
+                    (sample(ix + 1, iy), fx * (1. - fy)),
+                    (sample(ix, iy + 1), (1. - fx) * fy),
+                    (sample(ix + 1, iy + 1), fx * fy),
+                ] {
+                    for k in 0..4 {
+                        src[k] += p[k] * wgt;
+                    }
+                }
+                let a = src[3];
+                if a <= 0. {
+                    continue;
+                }
+                let dst = &mut below[y * w + x];
+                for k in 0..3 {
+                    dst[k] = src[k] + dst[k] * (1. - a);
+                }
+                dst[3] = a + dst[3] * (1. - a);
+            }
+        }
+    }
+
+    fn into_image(mut self) -> RgbaImage {
+        while self.layers.len() > 1 {
+            self.pop_layer();
+        }
+        let base = &self.layers[0].0;
+        let mut image = RgbaImage::new(self.width as u32, self.height as u32);
+        for (i, px) in image.pixels_mut().enumerate() {
+            let p = base[i];
+            // The base layer starts opaque, so premultiplied equals straight color.
+            *px = Rgba([
+                (p[0].clamp(0., 1.) * 255. + 0.5) as u8,
+                (p[1].clamp(0., 1.) * 255. + 0.5) as u8,
+                (p[2].clamp(0., 1.) * 255. + 0.5) as u8,
+                255,
+            ]);
+        }
+        image
+    }
+}
+
+/// Pixel bounds of `r` intersected with `clip`.
+fn pixel_bounds(r: Rect, clip: Rect) -> (usize, usize, usize, usize) {
+    let c = clip.intersect(r);
+    let x0 = c.x.floor().max(0.) as usize;
+    let y0 = c.y.floor().max(0.) as usize;
+    let x1 = (c.x + c.width).ceil().max(0.) as usize;
+    let y1 = (c.y + c.height).ceil().max(0.) as usize;
+    (x0, y0, x1, y1)
+}
+
+/// Applies CSS filter operations to a premultiplied layer (Filter Effects §6/§8).
+fn apply_filters(layer: &mut Vec<Pixel>, width: usize, height: usize, filters: &[super::FilterOp]) {
+    use super::FilterOp as F;
+    // Color-matrix style operations on unpremultiplied color.
+    let map_color = |layer: &mut Vec<Pixel>, f: &dyn Fn([f32; 3]) -> [f32; 3]| {
+        for p in layer.iter_mut() {
+            let a = p[3];
+            if a <= 0. {
+                continue;
+            }
+            let c = f([p[0] / a, p[1] / a, p[2] / a]);
+            for i in 0..3 {
+                p[i] = c[i].clamp(0., 1.) * a;
+            }
+        }
+    };
+    let matrix = |m: [f32; 9]| {
+        move |c: [f32; 3]| {
+            [
+                m[0] * c[0] + m[1] * c[1] + m[2] * c[2],
+                m[3] * c[0] + m[4] * c[1] + m[5] * c[2],
+                m[6] * c[0] + m[7] * c[1] + m[8] * c[2],
+            ]
+        }
+    };
+    for op in filters {
+        match *op {
+            F::Brightness(k) => map_color(layer, &|c| [c[0] * k, c[1] * k, c[2] * k]),
+            F::Contrast(k) => map_color(layer, &|c| c.map(|v| (v - 0.5) * k + 0.5)),
+            F::Invert(k) => map_color(layer, &|c| c.map(|v| v * (1. - k) + (1. - v) * k)),
+            F::Grayscale(k) => {
+                let k = 1. - k;
+                map_color(
+                    layer,
+                    &matrix([
+                        0.2126 + 0.7874 * k,
+                        0.7152 - 0.7152 * k,
+                        0.0722 - 0.0722 * k,
+                        0.2126 - 0.2126 * k,
+                        0.7152 + 0.2848 * k,
+                        0.0722 - 0.0722 * k,
+                        0.2126 - 0.2126 * k,
+                        0.7152 - 0.7152 * k,
+                        0.0722 + 0.9278 * k,
+                    ]),
+                )
+            }
+            F::Sepia(k) => {
+                let k = 1. - k;
+                map_color(
+                    layer,
+                    &matrix([
+                        0.393 + 0.607 * k,
+                        0.769 - 0.769 * k,
+                        0.189 - 0.189 * k,
+                        0.349 - 0.349 * k,
+                        0.686 + 0.314 * k,
+                        0.168 - 0.168 * k,
+                        0.272 - 0.272 * k,
+                        0.534 - 0.534 * k,
+                        0.131 + 0.869 * k,
+                    ]),
+                )
+            }
+            F::Saturate(s) => map_color(
+                layer,
+                &matrix([
+                    0.213 + 0.787 * s,
+                    0.715 - 0.715 * s,
+                    0.072 - 0.072 * s,
+                    0.213 - 0.213 * s,
+                    0.715 + 0.285 * s,
+                    0.072 - 0.072 * s,
+                    0.213 - 0.213 * s,
+                    0.715 - 0.715 * s,
+                    0.072 + 0.928 * s,
+                ]),
+            ),
+            F::HueRotate(deg) => {
+                let (sin, cos) = deg.to_radians().sin_cos();
+                map_color(
+                    layer,
+                    &matrix([
+                        0.213 + cos * 0.787 - sin * 0.213,
+                        0.715 - cos * 0.715 - sin * 0.715,
+                        0.072 - cos * 0.072 + sin * 0.928,
+                        0.213 - cos * 0.213 + sin * 0.143,
+                        0.715 + cos * 0.285 + sin * 0.140,
+                        0.072 - cos * 0.072 - sin * 0.283,
+                        0.213 - cos * 0.213 - sin * 0.787,
+                        0.715 - cos * 0.715 + sin * 0.715,
+                        0.072 + cos * 0.928 + sin * 0.072,
+                    ]),
+                )
+            }
+            F::Opacity(k) => {
+                for p in layer.iter_mut() {
+                    for v in p.iter_mut() {
+                        *v *= k;
+                    }
+                }
+            }
+            F::Blur(radius) => {
+                let sigma = radius;
+                let mut channel = vec![0f32; width * height];
+                for c in 0..4 {
+                    for (i, p) in layer.iter().enumerate() {
+                        channel[i] = p[c];
+                    }
+                    blur(&mut channel, width, height, sigma);
+                    for (i, p) in layer.iter_mut().enumerate() {
+                        p[c] = channel[i];
+                    }
+                }
+            }
+            F::DropShadow {
+                dx,
+                dy,
+                blur: radius,
+                color,
+            } => {
+                let mut alpha: Vec<f32> = layer.iter().map(|p| p[3]).collect();
+                blur(&mut alpha, width, height, radius / 2.);
+                let (ox, oy) = (dx.round() as i64, dy.round() as i64);
+                let ca = f32::from(color[3]) / 255.;
+                let rgb = [color[0], color[1], color[2]].map(|v| f32::from(v) / 255.);
+                let source = layer.clone();
+                for y in 0..height as i64 {
+                    for x in 0..width as i64 {
+                        let (sx, sy) = (x - ox, y - oy);
+                        if sx < 0 || sy < 0 || sx >= width as i64 || sy >= height as i64 {
+                            continue;
+                        }
+                        let sa = alpha[sy as usize * width + sx as usize] * ca;
+                        if sa <= 0. {
+                            continue;
+                        }
+                        // Shadow goes beneath the content: content over shadow.
+                        let content = source[y as usize * width + x as usize];
+                        let out = &mut layer[y as usize * width + x as usize];
+                        for i in 0..3 {
+                            out[i] = content[i] + rgb[i] * sa * (1. - content[3]);
+                        }
+                        out[3] = content[3] + sa * (1. - content[3]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// CSS radius scaling so adjacent radii never overlap (CSS Backgrounds §5.5).
+pub(super) fn fit_radii(rect: Rect, radii: [(f32, f32); 4]) -> [(f32, f32); 4] {
+    let sum = |a: f32, b: f32, side: f32| {
+        if a + b > side && a + b > 0. {
+            side / (a + b)
+        } else {
+            1.
+        }
+    };
+    let f = sum(radii[0].0, radii[1].0, rect.width)
+        .min(sum(radii[3].0, radii[2].0, rect.width))
+        .min(sum(radii[0].1, radii[3].1, rect.height))
+        .min(sum(radii[1].1, radii[2].1, rect.height));
+    radii.map(|(h, v)| ((h * f).max(0.), (v * f).max(0.)))
+}
+
+/// Anti-aliased coverage of the pixel centred at (px, py) by a rounded rectangle.
+fn rrect_coverage(px: f32, py: f32, r: Rect, radii: &[(f32, f32); 4]) -> f32 {
+    let (left, top, right, bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
+    let edge = (px - left).min(right - px).min(py - top).min(bottom - py);
+    let mut coverage = (edge + 0.5).clamp(0., 1.);
+    if coverage == 0. {
+        return 0.;
+    }
+    let corners = [
+        (
+            left + radii[0].0,
+            top + radii[0].1,
+            radii[0],
+            px < left + radii[0].0 && py < top + radii[0].1,
+        ),
+        (
+            right - radii[1].0,
+            top + radii[1].1,
+            radii[1],
+            px > right - radii[1].0 && py < top + radii[1].1,
+        ),
+        (
+            right - radii[2].0,
+            bottom - radii[2].1,
+            radii[2],
+            px > right - radii[2].0 && py > bottom - radii[2].1,
+        ),
+        (
+            left + radii[3].0,
+            bottom - radii[3].1,
+            radii[3],
+            px < left + radii[3].0 && py > bottom - radii[3].1,
+        ),
+    ];
+    for (cx, cy, (rx, ry), inside) in corners {
+        if inside && rx > 0. && ry > 0. {
+            let dx = (px - cx) / rx;
+            let dy = (py - cy) / ry;
+            let d = (dx * dx + dy * dy).sqrt();
+            // Approximate the distance to the ellipse in pixels.
+            let distance = (d - 1.) * rx.min(ry);
+            coverage = coverage.min((0.5 - distance).clamp(0., 1.));
+        }
+    }
+    coverage
+}
+
+fn fill_rrect(canvas: &mut Canvas, r: Rect, radii: [(f32, f32); 4], color: [u8; 4], clip: Rect) {
+    let radii = fit_radii(r, radii);
+    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    for y in y0..y1.min(canvas.height) {
+        for x in x0..x1.min(canvas.width) {
+            let c = rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, r, &radii);
+            canvas.blend(x, y, color, c);
+        }
+    }
+}
+
+fn fill_ring(
+    canvas: &mut Canvas,
+    outer: Rect,
+    outer_radii: [(f32, f32); 4],
+    inner: Rect,
+    inner_radii: [(f32, f32); 4],
+    color: [u8; 4],
+    clip: Rect,
+) {
+    let outer_radii = fit_radii(outer, outer_radii);
+    let inner_radii = fit_radii(inner, inner_radii);
+    let (x0, y0, x1, y1) = pixel_bounds(outer, clip);
+    for y in y0..y1.min(canvas.height) {
+        for x in x0..x1.min(canvas.width) {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let c = rrect_coverage(px, py, outer, &outer_radii)
+                - rrect_coverage(px, py, inner, &inner_radii);
+            canvas.blend(x, y, color, c.max(0.));
+        }
+    }
+}
+
+/// Three box-blur passes approximate a Gaussian with standard deviation `sigma`.
+fn blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
+    let radius = blur_radius(sigma);
+    if radius == 0 {
+        return;
+    }
+    let mut tmp = vec![0f32; mask.len()];
+    for _ in 0..3 {
+        for y in 0..height {
+            box_blur_line(
+                &mask[y * width..(y + 1) * width],
+                &mut tmp[y * width..(y + 1) * width],
+                radius,
+            );
+        }
+        box_blur_columns(&tmp, mask, width, height, radius);
+    }
+}
+
+/// [`box_blur_line`] down every column at once: the running sums of all columns
+/// advance row by row, so memory is read in order (and the inner loop vectorizes)
+/// instead of striding through one column at a time. Each column sees the same
+/// operations in the same order, so results match the per-column version exactly.
+fn box_blur_columns(src: &[f32], dst: &mut [f32], width: usize, height: usize, radius: usize) {
+    let window = (2 * radius + 1) as f32;
+    let mut sums = vec![0f32; width];
+    for row in src.chunks_exact(width).take(radius + 1) {
+        for (sum, v) in sums.iter_mut().zip(row) {
+            *sum += v;
+        }
+    }
+    for y in 0..height {
+        for (d, sum) in dst[y * width..(y + 1) * width].iter_mut().zip(&sums) {
+            *d = sum / window;
+        }
+        if y + radius + 1 < height {
+            let add = &src[(y + radius + 1) * width..(y + radius + 2) * width];
+            for (sum, v) in sums.iter_mut().zip(add) {
+                *sum += v;
+            }
+        }
+        if y >= radius {
+            let sub = &src[(y - radius) * width..(y - radius + 1) * width];
+            for (sum, v) in sums.iter_mut().zip(sub) {
+                *sum -= v;
+            }
+        }
+    }
+}
+
+fn box_blur_line(src: &[f32], dst: &mut [f32], radius: usize) {
+    let n = src.len();
+    let window = (2 * radius + 1) as f32;
+    let mut sum: f32 = src.iter().take(radius + 1).sum();
+    for i in 0..n {
+        dst[i] = sum / window;
+        if i + radius + 1 < n {
+            sum += src[i + radius + 1];
+        }
+        if i >= radius {
+            sum -= src[i - radius];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_shadow(
+    canvas: &mut Canvas,
+    border_box: Rect,
+    radii: [(f32, f32); 4],
+    offset: (f32, f32),
+    blur_radius: f32,
+    spread: f32,
+    color: [u8; 4],
+    inset: bool,
+    clip: Rect,
+) {
+    let sigma = blur_radius / 2.;
+    let margin = (sigma * 3.).ceil() + 1.;
+    let grow = |r: Rect, d: f32| Rect {
+        x: r.x - d,
+        y: r.y - d,
+        width: (r.width + 2. * d).max(0.),
+        height: (r.height + 2. * d).max(0.),
+    };
+    let shift = |r: Rect| Rect {
+        x: r.x + offset.0,
+        y: r.y + offset.1,
+        ..r
+    };
+    let spread_radii = |d: f32| {
+        radii.map(|(h, v)| {
+            if h > 0. || v > 0. {
+                ((h + d).max(0.), (v + d).max(0.))
+            } else {
+                (0., 0.)
+            }
+        })
+    };
+    let box_radii = fit_radii(border_box, radii);
+    let (shape, shape_radii, area) = if inset {
+        let shape = shift(grow(border_box, -spread));
+        (shape, fit_radii(shape, spread_radii(-spread)), border_box)
+    } else {
+        let shape = shift(grow(border_box, spread));
+        (
+            shape,
+            fit_radii(shape, spread_radii(spread)),
+            grow(shape, margin),
+        )
+    };
+    let (x0, y0, x1, y1) = pixel_bounds(area, clip);
+    let (x1, y1) = (x1.min(canvas.width), y1.min(canvas.height));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    // Build the mask with a margin so blurring sees content outside the clip.
+    let m = margin as usize;
+    let (mx0, my0) = (x0.saturating_sub(m), y0.saturating_sub(m));
+    let (mw, mh) = (x1 + m - mx0, y1 + m - my0);
+    if mw * mh > 16_000_000 {
+        return;
+    }
+    let mut mask = vec![0f32; mw * mh];
+    for y in 0..mh {
+        for x in 0..mw {
+            let (px, py) = ((mx0 + x) as f32 + 0.5, (my0 + y) as f32 + 0.5);
+            let c = rrect_coverage(px, py, shape, &shape_radii);
+            mask[y * mw + x] = if inset { 1. - c } else { c };
+        }
+    }
+    blur(&mut mask, mw, mh, sigma);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let inside_box = rrect_coverage(px, py, border_box, &box_radii);
+            // Outer shadows show only outside the border box; inset ones only inside.
+            let visible = if inset { inside_box } else { 1. - inside_box };
+            let c = mask[(y - my0) * mw + (x - mx0)] * visible;
+            canvas.blend(x, y, color, c);
+        }
+    }
+}
+
+fn gradient_color(stops: &[(f32, [u8; 4])], t: f32, repeating: bool) -> [u8; 4] {
+    let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
+    let mut t = t;
+    if repeating && last > first {
+        t = first + (t - first).rem_euclid(last - first);
+    }
+    if t <= first {
+        return stops[0].1;
+    }
+    if t >= last {
+        return stops[stops.len() - 1].1;
+    }
+    for pair in stops.windows(2) {
+        let ((a, ca), (b, cb)) = (pair[0], pair[1]);
+        if t <= b {
+            let f = if b > a { (t - a) / (b - a) } else { 1. };
+            // Interpolate in premultiplied space so transparent stops do not darken.
+            let pa = |c: [u8; 4], i: usize| f32::from(c[i]) * f32::from(c[3]) / 255.;
+            let alpha = f32::from(ca[3]) + (f32::from(cb[3]) - f32::from(ca[3])) * f;
+            let mut out = [0u8; 4];
+            for (i, channel) in out.iter_mut().enumerate().take(3) {
+                let v = pa(ca, i) + (pa(cb, i) - pa(ca, i)) * f;
+                *channel = if alpha > 0. {
+                    (v * 255. / alpha).round().clamp(0., 255.) as u8
+                } else {
+                    0
+                };
+            }
+            out[3] = alpha.round().clamp(0., 255.) as u8;
+            return out;
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_gradient(
+    canvas: &mut Canvas,
+    r: Rect,
+    radii: [(f32, f32); 4],
+    direction: (f32, f32),
+    stops: &[(f32, [u8; 4])],
+    repeating: bool,
+    clip: Rect,
+) {
+    if stops.is_empty() {
+        return;
+    }
+    let radii = fit_radii(r, radii);
+    let length = (r.width * direction.0).abs() + (r.height * direction.1).abs();
+    let (cx, cy) = (r.x + r.width / 2., r.y + r.height / 2.);
+    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    // Axis-aligned gradients repeat `t` along rows or columns; reuse the last color.
+    let mut last: Option<(u32, [u8; 4])> = None;
+    for y in y0..y1.min(canvas.height) {
+        for x in x0..x1.min(canvas.width) {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let coverage = rrect_coverage(px, py, r, &radii);
+            if coverage <= 0. {
+                continue;
+            }
+            let t = if length > 0. {
+                ((px - cx) * direction.0 + (py - cy) * direction.1) / length + 0.5
+            } else {
+                0.
+            };
+            let color = match last {
+                Some((bits, color)) if bits == t.to_bits() => color,
+                _ => {
+                    let color = gradient_color(stops, t, repeating);
+                    last = Some((t.to_bits(), color));
+                    color
+                }
+            };
+            canvas.blend(x, y, color, coverage);
+        }
+    }
+}
+
+/// Samples `image` at fractional pixel coordinates (bilinear, premultiplied); returns color and alpha.
+fn sample_bilinear(image: &RgbaImage, u: f32, v: f32) -> ([u8; 4], f32) {
+    let (iw, ih) = (image.width() as i64, image.height() as i64);
+    let (u, v) = ((u - 0.5).max(0.), (v - 0.5).max(0.));
+    let (ux, fx, vy, fy) = (u.floor() as i64, u.fract(), v.floor() as i64, v.fract());
+    let px = |x: i64, y: i64| {
+        image
+            .get_pixel(x.clamp(0, iw - 1) as u32, y.clamp(0, ih - 1) as u32)
+            .0
+    };
+    let mut acc = [0f32; 3];
+    let mut alpha = 0f32;
+    for (p, w) in [
+        (px(ux, vy), (1. - fx) * (1. - fy)),
+        (px(ux + 1, vy), fx * (1. - fy)),
+        (px(ux, vy + 1), (1. - fx) * fy),
+        (px(ux + 1, vy + 1), fx * fy),
+    ] {
+        let pa = f32::from(p[3]) / 255. * w;
+        alpha += pa;
+        for (a, c) in acc.iter_mut().zip(p) {
+            *a += f32::from(c) * pa;
+        }
+    }
+    if alpha <= 0. {
+        return ([0; 4], 0.);
+    }
+    let channel = |v: f32| (v / alpha).round().clamp(0., 255.) as u8;
+    (
+        [channel(acc[0]), channel(acc[1]), channel(acc[2]), 255],
+        alpha.min(1.),
+    )
+}
+
+/// Paints `color` with coverage from the alpha of a tiled mask image.
+#[allow(clippy::too_many_arguments)]
+fn draw_masked(
+    canvas: &mut Canvas,
+    r: Rect,
+    image: &RgbaImage,
+    origin: (f32, f32),
+    tile: (f32, f32),
+    repeat: (bool, bool),
+    color: [u8; 4],
+    clip: Rect,
+) {
+    let (iw, ih) = (image.width() as f32, image.height() as f32);
+    if tile.0 <= 0. || tile.1 <= 0. || iw == 0. || ih == 0. {
+        return;
+    }
+    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    for y in y0..y1.min(canvas.height) {
+        let mut ty = (y as f32 + 0.5 - origin.1) / tile.1;
+        if repeat.1 {
+            ty = ty.rem_euclid(1.);
+        } else if !(0. ..1.).contains(&ty) {
+            continue;
+        }
+        for x in x0..x1.min(canvas.width) {
+            let mut tx = (x as f32 + 0.5 - origin.0) / tile.0;
+            if repeat.0 {
+                tx = tx.rem_euclid(1.);
+            } else if !(0. ..1.).contains(&tx) {
+                continue;
+            }
+            let (_, alpha) = sample_bilinear(image, tx * iw, ty * ih);
+            canvas.blend(x, y, color, alpha);
+        }
+    }
+}
+
+/// Tiles a background image inside `r` (with rounded clipping).
+#[allow(clippy::too_many_arguments)]
+fn draw_background(
+    canvas: &mut Canvas,
+    r: Rect,
+    radii: [(f32, f32); 4],
+    image: &RgbaImage,
+    origin: (f32, f32),
+    tile: (f32, f32),
+    repeat: (bool, bool),
+    clip: Rect,
+) {
+    let (iw, ih) = (image.width() as f32, image.height() as f32);
+    if tile.0 <= 0. || tile.1 <= 0. || iw == 0. || ih == 0. {
+        return;
+    }
+    // Snap the painting area and tile origin to device pixels, as browsers do, so a
+    // fractional position does not show a sliver of the neighbouring repeated tile.
+    let snap = |a: f32, b: f32| (a.round(), (b.round() - a.round()).max(0.));
+    let (x, width) = snap(r.x, r.x + r.width);
+    let (y, height) = snap(r.y, r.y + r.height);
+    let r = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let origin = (origin.0.round(), origin.1.round());
+    let radii = fit_radii(r, radii);
+    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    for y in y0..y1.min(canvas.height) {
+        let py = y as f32 + 0.5;
+        let mut ty = (py - origin.1) / tile.1;
+        if repeat.1 {
+            ty = ty.rem_euclid(1.);
+        } else if !(0. ..1.).contains(&ty) {
+            continue;
+        }
+        for x in x0..x1.min(canvas.width) {
+            let px = x as f32 + 0.5;
+            let mut tx = (px - origin.0) / tile.0;
+            if repeat.0 {
+                tx = tx.rem_euclid(1.);
+            } else if !(0. ..1.).contains(&tx) {
+                continue;
+            }
+            let coverage = rrect_coverage(px, py, r, &radii);
+            if coverage <= 0. {
+                continue;
+            }
+            let (color, alpha) = sample_bilinear(image, tx * iw, ty * ih);
+            canvas.blend(x, y, color, alpha * coverage);
+        }
+    }
+}
+
+/// How far a sticky box moves at `scroll` (CSS Positioned Layout §3.4): enough to keep
+/// its `top`/`bottom` distance from the viewport edges, but not out of `container`.
+pub(super) fn sticky_shift(
+    rect: Rect,
+    container: Option<Rect>,
+    top: Option<f32>,
+    bottom: Option<f32>,
+    scroll: f32,
+    viewport_height: f32,
+) -> f32 {
+    let mut dy = 0f32;
+    if let Some(top) = top {
+        dy = dy.max(scroll + top - rect.y);
+    }
+    if let Some(bottom) = bottom {
+        dy = dy.min(scroll + viewport_height - bottom - (rect.y + rect.height));
+    }
+    match container {
+        Some(c) => {
+            let down = (c.y + c.height - (rect.y + rect.height)).max(0.);
+            let up = (c.y - rect.y).min(0.);
+            dy.clamp(up, down)
+        }
+        None => dy,
+    }
+}
+
+/// Bilinear scaling of `image` into `r`.
+fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
+    let (iw, ih) = (image.width() as f32, image.height() as f32);
+    if r.width <= 0. || r.height <= 0. || iw == 0. || ih == 0. {
+        return;
+    }
+    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    let sample = |x: i64, y: i64| {
+        image
+            .get_pixel(
+                x.clamp(0, iw as i64 - 1) as u32,
+                y.clamp(0, ih as i64 - 1) as u32,
+            )
+            .0
+    };
+    for y in y0..y1.min(canvas.height) {
+        let v = ((y as f32 + 0.5 - r.y) / r.height * ih - 0.5).max(0.);
+        let (vy, fy) = (v.floor() as i64, v.fract());
+        for x in x0..x1.min(canvas.width) {
+            let u = ((x as f32 + 0.5 - r.x) / r.width * iw - 0.5).max(0.);
+            let (ux, fx) = (u.floor() as i64, u.fract());
+            let (a, b, c, d) = (
+                sample(ux, vy),
+                sample(ux + 1, vy),
+                sample(ux, vy + 1),
+                sample(ux + 1, vy + 1),
+            );
+            // Interpolate premultiplied channels so transparent pixels do not bleed color.
+            let mut px = [0f32; 4];
+            let mut alpha = 0f32;
+            for (p, w) in [
+                (a, (1. - fx) * (1. - fy)),
+                (b, fx * (1. - fy)),
+                (c, (1. - fx) * fy),
+                (d, fx * fy),
+            ] {
+                let pa = f32::from(p[3]) / 255. * w;
+                alpha += pa;
+                for i in 0..3 {
+                    px[i] += f32::from(p[i]) * pa;
+                }
+            }
+            if alpha <= 0. {
+                continue;
+            }
+            let color = [
+                (px[0] / alpha).round().clamp(0., 255.) as u8,
+                (px[1] / alpha).round().clamp(0., 255.) as u8,
+                (px[2] / alpha).round().clamp(0., 255.) as u8,
+                255,
+            ];
+            canvas.blend(x, y, color, alpha.min(1.));
+        }
+    }
+}
+
+/// The pixels of display-list image `index` drawn into `rect` under `clip`; images
+/// that paint nothing are not decoded.
+fn painted_pixels(list: &DisplayList, index: usize, clip: Rect, rect: Rect) -> Option<&RgbaImage> {
+    let visible = clip.intersect(rect);
+    if visible.width <= 0. || visible.height <= 0. {
+        return None;
+    }
+    list.images.get(index)?.pixels()
+}
+
+pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::Result<RgbaImage> {
+    anyhow::ensure!(
+        (1..=4096).contains(&height),
+        "viewport height must be 1..4096"
+    );
+    anyhow::ensure!(
+        (64..=4096).contains(&list.width),
+        "invalid display-list width"
+    );
+    anyhow::ensure!(
+        page_scroll.is_finite() && page_scroll >= 0.,
+        "invalid scroll offset"
+    );
+    let mut canvas = Canvas::new(list.width as usize, height as usize);
+    let viewport = Rect {
+        x: 0.,
+        y: 0.,
+        width: list.width as f32,
+        height: height as f32,
+    };
+    let mut clips = vec![viewport];
+    // Vertical shifts of the open `position: sticky` groups.
+    let mut sticky: Vec<f32> = Vec::new();
+    for item in &list.items {
+        let clip = *clips.last().expect("clip stack never empties");
+        let scroll_y = page_scroll - sticky.iter().sum::<f32>();
+        let scrolled = |r: &Rect| Rect {
+            y: r.y - scroll_y,
+            ..*r
+        };
+        match item {
+            DisplayItem::PushSticky {
+                rect,
+                container,
+                top,
+                bottom,
+            } => sticky.push(sticky_shift(
+                *rect,
+                *container,
+                *top,
+                *bottom,
+                page_scroll,
+                viewport.height,
+            )),
+            DisplayItem::PushFixed => sticky.push(page_scroll),
+            DisplayItem::PopSticky => {
+                sticky.pop();
+            }
+            DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
+            DisplayItem::PopClip => {
+                if clips.len() > 1 {
+                    clips.pop();
+                }
+            }
+            DisplayItem::Anchor { .. }
+            | DisplayItem::HitRegion { .. }
+            | DisplayItem::BoxFragment { .. } => {}
+            DisplayItem::PushOpacity { opacity } => canvas.push_layer(*opacity),
+            DisplayItem::PopOpacity | DisplayItem::PopTransform | DisplayItem::PopFilter => {
+                canvas.pop_layer()
+            }
+            DisplayItem::PushFilter { filters } => canvas.push_filter(filters.clone()),
+            DisplayItem::PushTransform { matrix } => {
+                // Convert to viewport coordinates: T(0, -scroll) · M · T(0, scroll).
+                let [a, b, c, d, e, f] = *matrix;
+                canvas.push_transform([a, b, c, d, e + c * scroll_y, f + d * scroll_y - scroll_y]);
+            }
+            DisplayItem::Rect { rect, color } => {
+                let r = clip.intersect(scrolled(rect));
+                let (x0, y0) = (r.x.round().max(0.) as usize, r.y.round().max(0.) as usize);
+                let (x1, y1) = (
+                    (r.x + r.width).round().max(0.) as usize,
+                    (r.y + r.height).round().max(0.) as usize,
+                );
+                canvas.fill_rect(x0, y0, x1, y1, *color);
+            }
+            DisplayItem::RoundedRect { rect, radii, color } => {
+                fill_rrect(&mut canvas, scrolled(rect), *radii, *color, clip)
+            }
+            DisplayItem::RoundedBorder {
+                outer,
+                outer_radii,
+                inner,
+                inner_radii,
+                color,
+            } => fill_ring(
+                &mut canvas,
+                scrolled(outer),
+                *outer_radii,
+                scrolled(inner),
+                *inner_radii,
+                *color,
+                clip,
+            ),
+            DisplayItem::BoxShadow {
+                rect,
+                radii,
+                offset,
+                blur,
+                spread,
+                color,
+                inset,
+            } => box_shadow(
+                &mut canvas,
+                scrolled(rect),
+                *radii,
+                *offset,
+                *blur,
+                *spread,
+                *color,
+                *inset,
+                clip,
+            ),
+            DisplayItem::MaskedColor {
+                rect,
+                image,
+                origin,
+                tile,
+                repeat,
+                color,
+            } => {
+                if let Some(image) = painted_pixels(list, *image, clip, scrolled(rect)) {
+                    let origin = (origin.0, origin.1 - scroll_y);
+                    draw_masked(
+                        &mut canvas,
+                        scrolled(rect),
+                        image,
+                        origin,
+                        *tile,
+                        *repeat,
+                        *color,
+                        clip,
+                    );
+                }
+            }
+            DisplayItem::BackgroundImage {
+                rect,
+                radii,
+                image,
+                origin,
+                tile,
+                repeat,
+            } => {
+                if let Some(image) = painted_pixels(list, *image, clip, scrolled(rect)) {
+                    let origin = (origin.0, origin.1 - scroll_y);
+                    draw_background(
+                        &mut canvas,
+                        scrolled(rect),
+                        *radii,
+                        image,
+                        origin,
+                        *tile,
+                        *repeat,
+                        clip,
+                    );
+                }
+            }
+            DisplayItem::Image { rect, image } => {
+                if let Some(image) = painted_pixels(list, *image, clip, scrolled(rect)) {
+                    draw_image(&mut canvas, scrolled(rect), image, clip);
+                }
+            }
+            DisplayItem::LinearGradient {
+                rect,
+                radii,
+                direction,
+                stops,
+                repeating,
+            } => linear_gradient(
+                &mut canvas,
+                scrolled(rect),
+                *radii,
+                *direction,
+                stops,
+                *repeating,
+                clip,
+            ),
+            DisplayItem::Text {
+                x,
+                baseline,
+                text,
+                size,
+                face,
+                color,
+                letter_spacing,
+                ..
+            } => {
+                if baseline - scroll_y + size < clip.y
+                    || baseline - scroll_y - size > clip.y + clip.height
+                {
+                    continue;
+                }
+                let (cx0, cy0) = (clip.x.round() as i32, clip.y.round() as i32);
+                let (cx1, cy1) = (
+                    (clip.x + clip.width).round() as i32,
+                    (clip.y + clip.height).round() as i32,
+                );
+                let shaped = super::text::shape(text, *face, *size);
+                for (i, glyph) in shaped.glyphs.iter().enumerate() {
+                    let bitmap = super::text::glyph(glyph.font, glyph.id, *size);
+                    let pen = x + glyph.x + letter_spacing * i as f32;
+                    let left = pen.round() as i32 + bitmap.left;
+                    let top = (baseline - scroll_y - glyph.y).round() as i32 + bitmap.top;
+                    for row in 0..bitmap.height {
+                        let y = top + row as i32;
+                        if !(cy0..cy1).contains(&y) || y < 0 || y as usize >= canvas.height {
+                            continue;
+                        }
+                        for col in 0..bitmap.width {
+                            let x = left + col as i32;
+                            if (cx0..cx1).contains(&x) && x >= 0 && (x as usize) < canvas.width {
+                                let coverage =
+                                    f32::from(bitmap.coverage[row * bitmap.width + col]) / 255.;
+                                if coverage > 0. {
+                                    canvas.blend(x as usize, y as usize, *color, coverage);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(canvas.into_image())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(items: Vec<DisplayItem>) -> DisplayList {
+        DisplayList {
+            items,
+            boxes: Vec::new(),
+            content_height: 100.,
+            width: 100,
+            images: Vec::new(),
+        }
+    }
+
+    /// Images decode on first paint: one scrolled out of view is never decoded, and
+    /// one in view paints its pixels.
+    #[test]
+    fn only_painted_images_are_decoded() {
+        let mut png = Vec::new();
+        RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let image = |y: f32| DisplayItem::Image {
+            rect: Rect {
+                x: 0.,
+                y,
+                width: 4.,
+                height: 4.,
+            },
+            image: (y > 0.) as usize,
+        };
+        let mut display = list(vec![image(0.), image(500.)]);
+        display.content_height = 600.;
+        for _ in 0..2 {
+            let data = super::super::images::ImageData::from_bytes(&png).unwrap();
+            assert_eq!((data.width(), data.height()), (4, 4));
+            assert!(!data.is_decoded());
+            display.images.push(Arc::new(data));
+        }
+        let out = rasterize(&display, 100, 0.).unwrap();
+        assert_eq!(out.get_pixel(1, 1).0, [255, 0, 0, 255]);
+        assert!(display.images[0].is_decoded());
+        assert!(!display.images[1].is_decoded());
+    }
+
+    #[test]
+    fn rounded_corners_are_antialiased_and_transparent_outside() {
+        let r = Rect {
+            x: 10.,
+            y: 10.,
+            width: 40.,
+            height: 40.,
+        };
+        let img = rasterize(
+            &list(vec![DisplayItem::RoundedRect {
+                rect: r,
+                radii: [(20., 20.); 4],
+                color: [0, 0, 0, 255],
+            }]),
+            100,
+            0.,
+        )
+        .unwrap();
+        assert_eq!(img.get_pixel(30, 30).0, [0, 0, 0, 255]);
+        assert_eq!(
+            img.get_pixel(11, 11).0,
+            [255, 255, 255, 255],
+            "corner outside the circle"
+        );
+        let edge = img.get_pixel(16, 16).0[0];
+        assert!(
+            edge > 0 && edge < 255 || edge == 0,
+            "anti-aliased or covered"
+        );
+    }
+
+    #[test]
+    fn opacity_groups_composite_once() {
+        let r = Rect {
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        let items = vec![
+            DisplayItem::PushOpacity { opacity: 0.5 },
+            DisplayItem::Rect {
+                rect: r,
+                color: [0, 0, 0, 255],
+            },
+            DisplayItem::Rect {
+                rect: r,
+                color: [0, 0, 0, 255],
+            },
+            DisplayItem::PopOpacity,
+        ];
+        let img = rasterize(&list(items), 20, 0.).unwrap();
+        // Overlapping opaque rects in one group are not double-darkened.
+        assert_eq!(img.get_pixel(5, 5).0[0], 128);
+    }
+
+    #[test]
+    fn filters_process_their_layer() {
+        let r = Rect {
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        let items = vec![
+            DisplayItem::PushFilter {
+                filters: vec![
+                    super::super::FilterOp::Invert(1.),
+                    super::super::FilterOp::Grayscale(1.),
+                ],
+            },
+            DisplayItem::Rect {
+                rect: r,
+                color: [255, 0, 0, 255],
+            },
+            DisplayItem::PopFilter,
+        ];
+        let img = rasterize(&list(items), 20, 0.).unwrap();
+        let p = img.get_pixel(5, 5).0;
+        // invert(red) = cyan; grayscale(cyan) has equal channels.
+        assert!(p[0] == p[1] && p[1] == p[2] && p[0] > 150, "{p:?}");
+        assert_eq!(img.get_pixel(15, 15).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn shadows_blur_outside_the_box_and_gradients_interpolate() {
+        let r = Rect {
+            x: 30.,
+            y: 30.,
+            width: 40.,
+            height: 40.,
+        };
+        let items = vec![
+            DisplayItem::BoxShadow {
+                rect: r,
+                radii: [(0., 0.); 4],
+                offset: (0., 0.),
+                blur: 10.,
+                spread: 0.,
+                color: [0, 0, 0, 255],
+                inset: false,
+            },
+            DisplayItem::LinearGradient {
+                rect: r,
+                radii: [(0., 0.); 4],
+                direction: (1., 0.),
+                stops: vec![(0., [255, 0, 0, 255]), (1., [0, 0, 255, 255])],
+                repeating: false,
+            },
+        ];
+        let img = rasterize(&list(items), 100, 0.).unwrap();
+        let near = img.get_pixel(27, 50).0[0];
+        let far = img.get_pixel(5, 50).0[0];
+        assert!(
+            near < 250 && far == 255,
+            "shadow fades out: near={near} far={far}"
+        );
+        let left = img.get_pixel(31, 50).0;
+        let right = img.get_pixel(68, 50).0;
+        assert!(
+            left[0] > 200 && left[2] < 50 && right[2] > 200 && right[0] < 50,
+            "{left:?} {right:?}"
+        );
+    }
+}

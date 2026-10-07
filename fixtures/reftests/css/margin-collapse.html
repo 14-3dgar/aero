@@ -1,0 +1,12 @@
+<!doctype html><title>Adjoining vertical margins collapse (siblings, parent/child, negative)</title>
+<link rel=match href=margin-collapse-ref.html>
+<style>
+  body { margin: 0 }
+  .a { height: 20px; background: green; margin-bottom: 30px }
+  .b { margin-top: 10px }
+  .b .c { margin-top: 20px; height: 20px; background: navy; margin-bottom: 15px }
+  .d { margin-top: -5px; height: 20px; background: green }
+  .e { border-top: 1px solid green; margin-top: 10px }
+  .e .f { margin-top: 10px; height: 10px; background: navy }
+</style>
+<div class=a></div><div class=b><div class=c></div></div><div class=d></div><div class=e><div class=f></div></div>

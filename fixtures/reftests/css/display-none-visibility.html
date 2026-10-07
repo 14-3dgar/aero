@@ -1,0 +1,10 @@
+<!doctype html><title>display:none removes boxes; visibility:hidden keeps their space</title>
+<link rel=match href=display-none-visibility-ref.html>
+<style>
+  body { margin: 0 }
+  div { height: 20px; background: green; width: 100px }
+  .none { display: none }
+  .hidden { visibility: hidden }
+  .hidden span { visibility: visible }
+</style>
+<div class=none></div><div></div><div class=hidden></div><div></div>

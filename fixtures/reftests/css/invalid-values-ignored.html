@@ -1,0 +1,11 @@
+<!doctype html><title>Invalid declarations and selectors are dropped, not applied</title>
+<link rel=match href=green-square-ref.html>
+<style>
+  body { margin: 0 }
+  div { width: 100px; height: 100px; background-color: green }
+  div { background-color: 12px; width: -50px; height: red; colr: red; margin: 1px 2px 3px 4px 5px }
+  div, p:unknown-pseudo { background-color: red }
+  div { background-color: rgb(300 0 0 / ; }
+  @media garbage-query! { div { background-color: red } }
+</style>
+<div></div>

@@ -1,0 +1,9 @@
+<!doctype html><title>border-box and content-box produce equal boxes for equivalent sizes</title>
+<link rel=match href=box-sizing-ref.html>
+<style>
+  body { margin: 0 }
+  div { background: green; border: 5px solid navy; padding: 10px }
+  .bb { box-sizing: border-box; width: 130px; height: 80px }
+  .cb { box-sizing: content-box; width: 100px; height: 50px }
+</style>
+<div class=bb></div><div class=cb></div>

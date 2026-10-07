@@ -1,0 +1,50 @@
+[package]
+name = "aero"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "aero"
+
+[[bin]]
+name = "aero-js-spike"
+path = "src/bin/js_spike.rs"
+required-features = ["script"]
+
+[[bin]]
+name = "aero-script"
+path = "src/bin/script.rs"
+required-features = ["script"]
+
+[features]
+default = []
+desktop = ["dep:gpui", "dep:smallvec"]
+script = ["dep:mozjs"]
+
+[dependencies]
+aero-style = { path = "../aero-style" }
+cssparser = "0.38"
+anyhow = "1"
+html5ever = "=0.40.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+base64 = "0.22"
+woff2-patched = "0.4"
+flate2 = "1"
+# Browser-process networking (src/net.rs): rustls with webpki roots, gzip/brotli, cookies.
+ureq = { version = "3", features = ["gzip", "brotli", "cookies"] }
+encoding_rs = "0.8"
+rustybuzz = "0.20"
+fontdb = "0.23"
+ttf-parser = "0.25"
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+unicode-segmentation = "1"
+stacker = "0.1"
+resvg = { version = "0.45", default-features = false, features = ["text"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+clap = { version = "4", features = ["derive"] }
+gpui = { version = "=0.2.2", optional = true }
+smallvec = { version = "1", optional = true }
+mozjs = { version = "=0.26.7", optional = true }

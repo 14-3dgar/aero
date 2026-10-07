@@ -1,0 +1,9 @@
+<!doctype html><title>Percent widths, margins and padding resolve against the containing block width</title>
+<link rel=match href=percentages-ref.html>
+<style>
+  body { margin: 0 }
+  .cb { width: 200px; background: white }
+  .child { width: 50%; margin-left: 25%; padding-top: 10%; height: 20px; background: green }
+  .nested { width: 50%; height: 10px; background: navy }
+</style>
+<div class=cb><div class=child><div class=nested></div></div></div>

@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DOM cloning and replacement</title>
+<style>
+  body { margin: 32px; font-family: sans-serif; }
+  h1 { color: #243c73; }
+  section { padding: 16px; margin: 16px 0; background: #edf0f7; }
+  #tree-result { padding: 16px; background: #dff3e8; }
+</style>
+<h1>Cloning, templates and child replacement</h1>
+<section id="source" class="card"><b>bold</b> trailing<!--note--></section>
+<template id="tmpl"><p class="item">one</p><template><i>nested</i></template></template>
+<script defer src="tree.js"></script>

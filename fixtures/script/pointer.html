@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Retained pointer input</title>
+<style>
+  body { margin: 0; font-family: sans-serif; height: 1200px; }
+  h1 { margin: 18px 24px; }
+  #count { position: absolute; left: 24px; top: 90px; width: 180px; height: 48px; }
+  #cover { position: absolute; left: 24px; top: 90px; width: 180px; height: 48px;
+           pointer-events: none; z-index: 10; }
+  #cancel { position: absolute; left: 24px; top: 160px; width: 220px; height: 48px;
+            transform: translateX(30px); background: #e8eef9; display: block; padding: 8px; }
+  #status { position: absolute; left: 24px; top: 235px; font-size: 24px; }
+  #fixed { position: fixed; right: 24px; top: 24px; width: 180px; height: 48px; }
+  #next { position: absolute; left: 24px; top: 295px; display: block; padding: 12px; }
+</style>
+<h1>Pointer input in a retained document</h1>
+<button id="count"><span>Count: 0</span></button><div id="cover"></div>
+<a id="cancel" href="dom.html">Cancel this navigation</a>
+<p id="status">Ready for input</p>
+<button id="fixed">Fixed: 0</button>
+<a id="next" href="dom.html">Open the next local document</a>
+<script>
+  const count = document.getElementById('count');
+  const fixed = document.getElementById('fixed');
+  const status = document.getElementById('status');
+  let clicks = 0, fixedClicks = 0;
+  count.addEventListener('click', e => {
+    count.firstChild.textContent = 'Count: ' + ++clicks;
+    status.textContent = 'Target: ' + e.target.tagName + ' at ' + e.clientX + ', ' + e.clientY;
+  });
+  fixed.addEventListener('click', () => { fixed.textContent = 'Fixed: ' + ++fixedClicks; });
+  document.getElementById('cancel').addEventListener('click', e => {
+    e.preventDefault(); status.textContent = 'Navigation cancelled';
+  });
+</script>

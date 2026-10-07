@@ -1,0 +1,14 @@
+<!doctype html><title>flex-grow distributes free space; flex-shrink removes overflow proportionally to base size</title>
+<link rel=match href=flex-grow-shrink-ref.html>
+<style>
+  body { margin: 0 }
+  .row { display: flex; width: 300px; height: 20px }
+  .a { flex: 1; background: green }
+  .b { flex: 2; background: navy }
+  .fixed { width: 60px; flex-shrink: 0; background: green }
+  .s1 { width: 200px; background: navy }
+  .s2 { width: 100px; background: green }
+</style>
+<div class=row><div class=a></div><div class=b></div></div>
+<div class=row><div class=fixed></div><div class=a></div></div>
+<div class=row><div class=s1></div><div class=s2></div><div class=s2></div></div>

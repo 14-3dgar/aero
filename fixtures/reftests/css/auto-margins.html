@@ -1,0 +1,10 @@
+<!doctype html><title>Auto horizontal margins center a fixed-width block; max-width clamps</title>
+<link rel=match href=auto-margins-ref.html>
+<style>
+  body { margin: 0 }
+  .wrap { width: 300px }
+  .center { width: 100px; margin: 0 auto; height: 20px; background: green }
+  .right { width: 100px; margin-left: auto; height: 20px; background: navy }
+  .clamped { max-width: 50px; margin: 0 auto; height: 20px; background: green }
+</style>
+<div class=wrap><div class=center></div><div class=right></div><div class=clamped></div></div>

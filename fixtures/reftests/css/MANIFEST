@@ -1,0 +1,39 @@
+# Aero CSS reftests. Format: <test file> <expectation> [reason]
+# expectation: pass | fail (known failure, keep visible) | skip (unsupported feature)
+# Each test names its reference with <link rel=match href=...>. Viewport 400x300.
+cascade-specificity.html pass
+cascade-important.html pass
+cascade-inline.html pass
+invalid-values-ignored.html pass
+inheritance.html pass
+box-sizing.html pass
+percentages.html pass
+margin-collapse.html pass
+auto-margins.html pass
+relative-units.html pass
+media-queries.html pass
+display-none-visibility.html pass
+overflow-hidden.html pass
+relative-position.html pass
+shorthands.html pass
+float-left-right.html pass
+float-wrap.html pass
+float-clear.html pass
+absolute-position.html pass
+flex-grow-shrink.html pass
+flex-justify-align.html pass
+flex-column-wrap.html pass
+var-calc.html pass
+generated-content.html pass
+table-basic.html pass
+z-index.html pass
+table-anonymous-cell.html pass
+grid-tracks.html pass
+grid-areas.html pass
+transform.html pass
+aspect-outline.html pass
+border-styles.html pass
+abspos-static-flex.html pass
+container-queries.html pass
+percent-height-items.html pass
+svg-paint.html pass

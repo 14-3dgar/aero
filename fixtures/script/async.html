@@ -1,0 +1,45 @@
+<!doctype html>
+<title>Async classic scripts</title>
+<style>body {font:18px sans-serif;padding:24px} #result {color:#167b3a}</style>
+<body>
+<h1>Async classic scripts</h1><p id=result>Waiting</p>
+<script>
+  let asyncTrace = [], asyncOrderStage = 0;
+  globalThis.asyncAssert = (condition, label) => {if(!condition) throw Error(label);};
+  globalThis.asyncMake = (id, ordered=false) => {
+    const script=document.createElement('script');script.id=id;
+    if(ordered) script.async=false;
+    script.src='async-source.js';
+    script.addEventListener('load',()=>{
+      asyncAssert(document.currentScript===null,'load currentScript');
+      asyncTrace.push('load-'+id);
+    });
+    script.addEventListener('error',()=>{throw Error('unexpected resource error: '+id);});
+    return script;
+  };
+  document.body.appendChild(asyncMake('dynamic-one'));
+  document.body.appendChild(asyncMake('dynamic-two'));
+  document.body.appendChild(asyncMake('ordered-one',true));
+  document.body.appendChild(asyncMake('ordered-two',true));
+  const shadowHost=document.createElement('div'),shadowRoot=shadowHost.attachShadow({mode:'closed'});
+  const shadowScript=asyncMake('shadow');shadowRoot.appendChild(shadowScript);document.body.appendChild(shadowHost);
+  document.addEventListener('DOMContentLoaded',()=>{
+    asyncTrace.push('dcl');
+    document.body.appendChild(asyncMake('dcl-source'));
+  });
+  globalThis.addEventListener('load',()=>{
+    for(const id of ['dynamic-one','dynamic-two','ordered-one','ordered-two','shadow','dcl-source','parser-one','parser-two']) {
+      asyncAssert(asyncTrace.filter(value=>value===id).length===1,'source count '+id);
+      asyncAssert(asyncTrace.indexOf(id)<asyncTrace.indexOf('micro-'+id),'source checkpoint '+id);
+      if(!id.startsWith('parser')) asyncAssert(asyncTrace.indexOf('micro-'+id)<asyncTrace.indexOf('load-'+id),'load checkpoint '+id);
+    }
+    asyncAssert(asyncOrderStage===2,'ordered dependency');
+    asyncAssert(asyncTrace.includes('dcl'),'DOMContentLoaded');
+    document.body.setAttribute('data-async-trace',asyncTrace.join(','));
+    document.body.setAttribute('data-async','complete');
+    document.getElementById('result').textContent='Async scripts PASS';
+  });
+</script>
+<script async id=parser-one src=async-source.js></script>
+<script async defer id=parser-two src=async-source.js></script>
+<p id=later>Parsing continues while scripts load.</p>

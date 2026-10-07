@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Aero retained JavaScript</title>
+<style>
+body { margin: 32px; font-family: sans-serif; color: #233044; background: #f5f7fa }
+main { max-width: 640px; padding: 28px; background: white; border: 1px solid #dbe2ea; border-radius: 12px }
+h1 { font-size: 28px; margin-top: 0 }
+button { padding: 12px 22px; font-size: 18px; background: #dcecff; border: 1px solid #5082bd; border-radius: 6px }
+#motion { width: 32px; height: 32px; background: #397acc; margin-top: 20px }
+</style>
+<main>
+<h1>A living document</h1>
+<p id="ready">Waiting for document readiness.</p>
+<button id="counter">Clicks: 0</button>
+<p id="timer">Timer: 0</p>
+<div id="motion"></div>
+<p>Resize or scroll: script state stays alive. Reload starts a new document.</p>
+</main>
+<script>
+const counter = document.getElementById('counter');
+let clicks = 0, ticks = 0;
+counter.addEventListener('click', () => counter.textContent = 'Clicks: ' + ++clicks);
+document.addEventListener('DOMContentLoaded', () => document.getElementById('ready').textContent = 'Document ready. Listeners and timers are retained.');
+setInterval(() => document.getElementById('timer').textContent = 'Timer: ' + ++ticks, 1000);
+const animate = now => {
+  document.getElementById('motion').setAttribute('style', 'margin-left:' + Math.floor((now / 8) % 400) + 'px');
+  requestAnimationFrame(animate);
+};
+requestAnimationFrame(animate);
+</script>

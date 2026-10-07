@@ -1,0 +1,11 @@
+<!doctype html><title>Grid: template areas, named placement, centered item</title>
+<link rel=match href=grid-areas-ref.html>
+<style>
+  body { margin: 0 }
+  .g { display: grid; width: 300px; height: 100px; grid-template-areas: "head head" "nav main"; grid-template-columns: 100px 1fr; grid-template-rows: 30px 1fr }
+  header { grid-area: head; background: navy }
+  nav { grid-area: nav; background: green }
+  main { grid-area: main; display: grid; place-items: center }
+  main span { display: block; width: 50px; height: 20px; background: navy }
+</style>
+<div class=g><main><span></span></main><nav></nav><header></header></div>

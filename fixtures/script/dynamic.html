@@ -1,0 +1,7 @@
+<!doctype html>
+<meta charset="utf-8"><title>Aero dynamic scripts</title>
+<style>body {font:18px sans-serif;background:#111c26;color:#ebf4ee;padding:24px} #result {padding:24px;background:#183d31;border-radius:12px}</style>
+<body><h1>Dynamic classic scripts</h1><p id="result">Checking script preparation…</p>
+<script id="empty"></script><script id="data" type="application/json">globalThis.dataExecutions=(globalThis.dataExecutions||0)+1</script>
+<template id="template"><script>globalThis.templateExecutions=(globalThis.templateExecutions||0)+1</script></template>
+<script id="fixture" src="dynamic.js" defer></script>

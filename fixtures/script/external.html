@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>External classic scripts</title>
+<base href="external/">
+<style>
+  body { margin: 32px; font-family: sans-serif; }
+  h1 { color: #243c73; }
+  #result { padding: 16px; background: #dff3e8; font-size: 20px; }
+  button { padding: 12px 24px; font-size: 20px; }
+</style>
+<h1>External scripts in the real Aero document</h1>
+<script id="blocking" src="blocking.js">throw Error('inline body must be ignored')</script>
+<script id="deferred" defer src="deferred.js"></script>
+<p id="later">This element appears after the blocking script.</p>
+<p id="result">Waiting for deferred initialization</p>
+<button id="count"><span>Count: 0</span></button>
+<script>
+  document.addEventListener('DOMContentLoaded', () => externalOrder.push('DOMContentLoaded'));
+  window.addEventListener('load', () => {
+    externalOrder.push('load');
+    document.getElementById('result').textContent = 'PASS: ' + externalOrder.join(', ');
+  });
+</script>

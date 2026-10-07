@@ -1,0 +1,12 @@
+<!doctype html><title>Column direction stacks items; wrap breaks rows; order reorders</title>
+<link rel=match href=flex-column-wrap-ref.html>
+<style>
+  body { margin: 0 }
+  .col { display: flex; flex-direction: column; width: 100px }
+  .col div { height: 20px; background: green }
+  .col .n { background: navy; order: -1; width: 50px; align-self: flex-end }
+  .wrap { display: flex; flex-wrap: wrap; width: 250px; row-gap: 10px }
+  .wrap div { width: 100px; height: 20px; background: green }
+</style>
+<div class=col><div></div><div class=n></div></div>
+<div class=wrap><div></div><div></div><div></div></div>

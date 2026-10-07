@@ -1,0 +1,54 @@
+<!doctype html>
+<title>Ordered dynamic external scripts</title>
+<style>body {font: 18px sans-serif; padding: 24px} #result {color: #167b3a}</style>
+<body>
+<h1>Ordered dynamic external scripts</h1>
+<p id=result>Waiting</p>
+<script>
+  globalThis.orderedTrace = [];
+  globalThis.orderedAssert = (condition, label) => {if (!condition) throw Error(label);};
+  globalThis.orderedMake = (id, src) => {
+    const script = document.createElement('script');
+    script.id = id; script.async = false; script.src = src;
+    script.addEventListener('load', () => {
+      orderedAssert(document.currentScript === null, 'load currentScript');
+      orderedTrace.push('load-' + id);
+    });
+    script.addEventListener('error', () => {throw Error('unexpected script error: ' + id);});
+    return script;
+  };
+  globalThis.orderedBase = document.createElement('base');
+  orderedBase.setAttribute('href', '.'); document.head.appendChild(orderedBase);
+  globalThis.orderedOne = orderedMake('one', 'ordered-one.js');
+  globalThis.orderedTwo = orderedMake('two', 'ordered-two.js'); orderedTwo.defer = true;
+  document.body.appendChild(orderedOne); document.body.appendChild(orderedTwo);
+  orderedAssert(orderedTrace.length === 0, 'external source ran during insertion');
+  orderedOne.src = 'must-not-load.js'; orderedOne.async = true;
+  orderedTwo.remove(); document.body.appendChild(orderedTwo.cloneNode(true));
+  orderedBase.setAttribute('href', 'must-not-use/');
+  orderedTrace.push('returned');
+  Promise.resolve().then(() => orderedTrace.push('caller-microtask'));
+  document.addEventListener('DOMContentLoaded', () => {
+    orderedTrace.push('dcl');
+    orderedBase.setAttribute('href', '.');
+    const host = document.createElement('div'), root = host.attachShadow({mode:'closed'});
+    globalThis.orderedShadow = orderedMake('shadow', 'ordered-shadow.js');
+    root.appendChild(orderedShadow); document.body.appendChild(host);
+    orderedBase.setAttribute('href', 'must-not-use/');
+  });
+  globalThis.addEventListener('load', () => {
+    orderedAssert(orderedTrace.includes('load-shadow'), 'window load before shadow source');
+    orderedAssert(orderedTrace.includes('load-nested'), 'window load before nested source');
+    orderedAssert(orderedTrace.filter(value => value === 'one').length === 1, 'started source repeated');
+    orderedAssert(orderedTrace.filter(value => value === 'two').length === 1, 'clone/move repeated source');
+    for (const id of ['one', 'two', 'shadow', 'nested']) {
+      orderedAssert(orderedTrace.indexOf(id) < orderedTrace.indexOf('micro-' + id), 'source microtask order');
+      orderedAssert(orderedTrace.indexOf('micro-' + id) < orderedTrace.indexOf('load-' + id), 'load microtask order');
+    }
+    orderedAssert(orderedTrace.indexOf('one') < orderedTrace.indexOf('two'), 'ordered source dependency');
+    document.body.setAttribute('data-ordered-trace', orderedTrace.join(','));
+    document.body.setAttribute('data-ordered', 'complete');
+    document.getElementById('result').textContent = 'Ordered external scripts PASS';
+  });
+</script>
+<script>orderedTrace.push('parser-after')</script>

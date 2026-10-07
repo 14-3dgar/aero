@@ -1,0 +1,80 @@
+(() => {
+  const assert = (condition, message) => { if (!condition) throw Error(message); };
+  const source = document.getElementById('source');
+  let originalEvents = 0;
+  source.addEventListener('check', () => originalEvents++);
+  const shallow = source.cloneNode();
+  assert(shallow !== source && shallow.ownerDocument === document, 'clone identity/owner');
+  assert(shallow.className === 'card' && shallow.children.length === 0, 'shallow attributes');
+  assert(!shallow.isConnected && shallow.parentNode === null, 'detached clone');
+  const copy = source.cloneNode(true);
+  assert(copy.firstChild !== source.firstChild && copy.textContent === source.textContent, 'deep children');
+  copy.firstElementChild.textContent = 'changed clone';
+  assert(source.firstElementChild.textContent === 'bold', 'clone shares child storage');
+  copy.setAttribute('class', 'copy');
+  assert(source.className === 'card', 'clone shares attributes');
+  copy.dispatchEvent(new Event('check'));
+  assert(originalEvents === 0, 'cloned event listener');
+  document.body.appendChild(copy);
+  assert(document.getElementById('source') === source, 'duplicate ID tree order');
+  source.remove();
+  assert(document.getElementById('source') === copy, 'duplicate ID after detach');
+  assert(copy.matches('.copy') && !copy.matches('.card'), 'matches mutation');
+  assert(copy.firstElementChild.closest('.copy') === copy, 'closest ancestor');
+  assert(copy.closest('.copy') === copy && copy.closest('.absent') === null, 'closest self/missing');
+  assert(source.firstElementChild.closest('.card') === source, 'closest detached tree');
+  let invalid = false;
+  try { copy.matches('['); } catch (_) { invalid = true; }
+  assert(invalid, 'invalid selector accepted');
+  assert(document.ownerDocument === null && copy.parentElement === document.body, 'owner/parentElement');
+
+  const template = document.getElementById('tmpl');
+  assert(template instanceof HTMLTemplateElement && template.content instanceof DocumentFragment, 'template wrappers');
+  assert(!template.content.isConnected, 'template content connected');
+  const empty = template.cloneNode(false);
+  assert(empty.content !== template.content && empty.content.childNodes.length === 0, 'shallow template clone');
+  const deep = template.cloneNode(true);
+  assert(deep.content !== template.content && deep.content.querySelector('.item').textContent === 'one', 'deep template clone');
+  const nested = deep.content.querySelector('template');
+  nested.content.firstChild.textContent = 'changed nested';
+  assert(template.content.querySelector('template').content.firstChild.textContent === 'nested', 'nested content shared');
+  const fragment = deep.content.cloneNode(true);
+  document.body.appendChild(fragment);
+  assert(fragment.childNodes.length === 0 && document.querySelector('.item').textContent === 'one', 'fragment insertion');
+
+  const parent = document.createElement('div');
+  const a = document.createElement('a'), b = document.createElement('b'), c = document.createElement('i');
+  parent.append(a, document.createTextNode('gap'), b, c);
+  assert(parent.childElementCount === 3 && parent.firstElementChild === a && parent.lastElementChild === c, 'element children');
+  assert(a.nextElementSibling === b && c.previousElementSibling === b, 'element sibling navigation');
+  assert(parent.replaceChild(c, a) === a && a.parentNode === null && parent.firstElementChild === c, 'sibling replacement');
+  const replacement = document.createDocumentFragment();
+  const x = document.createElement('span'), y = document.createElement('strong');
+  replacement.appendChild(x); replacement.appendChild(y);
+  assert(parent.replaceChild(replacement, b) === b, 'fragment replacement return');
+  assert(replacement.childNodes.length === 0 && parent.lastElementChild === y && x.nextElementSibling === y, 'fragment replacement order');
+  assert(parent.replaceChild(y, y) === y && parent.lastElementChild === y, 'same-child replacement');
+  const before = [...parent.childNodes];
+  invalid = false;
+  try { parent.replaceChild(parent, y); } catch (_) { invalid = true; }
+  assert(invalid && before.every((node, i) => parent.childNodes[i] === node), 'failed cycle replacement changed tree');
+  invalid = false;
+  try { parent.replaceChild(x, a); } catch (_) { invalid = true; }
+  assert(invalid && x.parentNode === parent && y.parentNode === parent, 'invalid reference changed tree');
+  const blank = document.createDocumentFragment();
+  parent.replaceChild(blank, y);
+  assert(y.parentNode === null && parent.lastElementChild === x, 'empty fragment replacement');
+
+  const comment = document.createComment('comment');
+  assert(comment instanceof Comment && comment.nodeValue === 'comment', 'comment binding');
+  comment.nodeValue = 'updated';
+  assert(comment.cloneNode().data === 'updated', 'comment clone/value');
+  const text = document.createTextNode('text');
+  text.nodeValue = null;
+  assert(text.data === '', 'nullable node value');
+  document.body.setAttribute('data-tree', 'passed');
+  const result = document.createElement('p');
+  result.id = 'tree-result';
+  result.textContent = 'PASS: independent clones, nested templates, selector matching and atomic child replacement';
+  document.body.appendChild(result);
+})();

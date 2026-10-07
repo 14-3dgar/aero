@@ -1,0 +1,11 @@
+<!doctype html><title>clear moves a block below floats; BFC roots sit beside floats and contain them</title>
+<link rel=match href=float-clear-ref.html>
+<style>
+  body { margin: 0 }
+  .f { float: left; width: 100px; height: 50px; background: green }
+  .bfc { overflow: hidden; height: 30px; background: navy }
+  .clear { clear: left; height: 20px; background: green }
+  .wrap { overflow: hidden; background: navy; width: 300px }
+  .wrap .f { height: 40px }
+</style>
+<div class=f></div><div class=bfc></div><div class=clear></div><div class=wrap><div class=f></div></div>

@@ -1,0 +1,4 @@
+.hero { height: 120px; background: #1f2a44 url("../img/gradient.png") center / cover no-repeat; color: white; font: bold 28px sans-serif; display: flex; align-items: center; justify-content: center; border-radius: 10px; }
+.tiles { height: 70px; margin-top: 12px; background-image: url(../img/dot.webp); background-size: 20px; border: 1px solid #ccc; }
+.icon { padding-left: 24px; background: url(../img/dot.webp) no-repeat left center / 16px 16px; }
+.strip { height: 30px; margin-top: 12px; background: url(../img/photo.jpg) repeat-x 10px 0 / auto 30px; }

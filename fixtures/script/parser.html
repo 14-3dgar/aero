@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>Parser-time JavaScript</title>
+<style>body{max-width:700px;margin:48px auto;font:20px sans-serif;background:#f5f7fb;color:#223}h1{color:#13704a}.result{padding:24px;background:#d7f5e5;border:2px solid #13704a}</style>
+<h1>JavaScript runs while HTML parses</h1>
+<p id="result" class="result">Waiting for the parser…</p>
+<script id="first-script">
+if (document.currentScript !== document.getElementById('first-script')) throw Error('currentScript mismatch');
+if (document.getElementById('later')) throw Error('parser ran ahead');
+var result = document.getElementById('result');
+result.textContent = 'Synchronous DOM mutation passed.';
+Promise.resolve().then(() => {
+  if (document.currentScript !== document.getElementById('first-script')) throw Error('classic checkpoint currentScript');
+  if (document.getElementById('later')) throw Error('checkpoint ran late');
+  result.setAttribute('data-checkpoint', 'done');
+});
+</script>
+<template><script>throw Error('template script executed');</script></template>
+<script type="application/json">{"inert":true}</script>
+<script nomodule>throw Error('nomodule script executed');</script>
+<p id="later">This paragraph is parsed after the first script and its promise callback.</p>
+<script>
+if (result.getAttribute('data-checkpoint') !== 'done') throw Error('checkpoint missing');
+if (!document.getElementById('later')) throw Error('parser failed to resume');
+result.textContent = 'PASS: parsing paused, the DOM changed, promises ran, and parsing resumed.';
+result.setAttribute('data-complete','true');
+</script>

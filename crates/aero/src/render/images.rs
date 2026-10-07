@@ -1,0 +1,1020 @@
+//! Images for one render, keyed by the element that displays them. Raster images
+//! decode lazily: layout needs only their header dimensions, background threads
+//! decode them while styling and layout run, and raster waits only for images it
+//! paints.
+use crate::dom::{Document, NodeId};
+use crate::style::DomElement;
+use crate::subresource::Subresources;
+use aero_style::Element as _;
+use image::RgbaImage;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+/// An image whose dimensions are known and whose pixels decode on first use.
+pub struct ImageData {
+    width: u32,
+    height: u32,
+    /// What the pixels come from, until they are decoded.
+    source: std::sync::Mutex<Option<Source>>,
+    pixels: OnceLock<Option<RgbaImage>>,
+}
+
+enum Source {
+    Encoded(Arc<[u8]>),
+    Svg(Box<resvg::usvg::Tree>),
+}
+
+impl ImageData {
+    pub fn decoded(image: RgbaImage) -> Self {
+        Self {
+            width: image.width(),
+            height: image.height(),
+            source: Default::default(),
+            pixels: OnceLock::from(Some(image)),
+        }
+    }
+
+    /// Reads the dimensions from the header, or parses an SVG document for its size;
+    /// `None` for unsupported, malformed or oversized images.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (width, height, source) = if looks_like_svg(bytes) {
+            let tree = resvg::usvg::Tree::from_data(bytes, svg_options()).ok()?;
+            let size = tree.size();
+            let (w, h) = (size.width().ceil() as u32, size.height().ceil() as u32);
+            (w, h, Source::Svg(Box::new(tree)))
+        } else {
+            let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()?;
+            (w, h, Source::Encoded(bytes.into()))
+        };
+        within_limits(width, height).then(|| Self {
+            width,
+            height,
+            source: std::sync::Mutex::new(Some(source)),
+            pixels: OnceLock::new(),
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The pixels, decoding them first if no other thread has (a concurrent decode is
+    /// waited for). `None` if the data turns out not to decode.
+    pub fn pixels(&self) -> Option<&RgbaImage> {
+        self.pixels
+            .get_or_init(|| {
+                let image = match self.source.lock().ok()?.take()? {
+                    Source::Encoded(bytes) => decode(&bytes)?,
+                    Source::Svg(tree) => render_svg(&tree, self.width, self.height)?,
+                };
+                (image.dimensions() == (self.width, self.height)).then_some(image)
+            })
+            .as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_decoded(&self) -> bool {
+        self.pixels.get().is_some()
+    }
+
+    /// Decoded size in bytes, for cache accounting.
+    fn size(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+}
+
+impl std::fmt::Debug for ImageData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ImageData({}x{})", self.width, self.height)
+    }
+}
+
+fn within_limits(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_DIMENSION
+        && height <= MAX_DIMENSION
+        && u64::from(width) * u64::from(height) <= MAX_PIXELS
+}
+
+/// Decodes `images` on background threads, so they are ready (or under way) when
+/// raster needs them.
+fn decode_in_background(images: Vec<Arc<ImageData>>) {
+    if images.is_empty() {
+        return;
+    }
+    // Detached, so the caller goes on with style and layout meanwhile.
+    let spawned = std::thread::Builder::new()
+        .name("aero-image-decode".into())
+        .spawn(move || {
+            super::parallel_map(&images, |image| {
+                image.pixels();
+            });
+        });
+    // Without threads, images decode when painted.
+    drop(spawned);
+}
+
+/// Decoding limits for untrusted image data.
+const MAX_DIMENSION: u32 = 16_384;
+const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct ImageCache {
+    by_node: HashMap<NodeId, Arc<ImageData>>,
+    /// CSS images keyed by the URL string as it appears in computed styles.
+    by_url: HashMap<String, Arc<ImageData>>,
+    /// Inline `<svg>` roots and their rasterizations by used size.
+    svgs: HashMap<NodeId, SvgImage>,
+    rasterized: std::sync::Mutex<HashMap<(NodeId, u32, u32), Arc<ImageData>>>,
+    /// Elements whose image failed to load or decode (they render as broken images).
+    pub broken: Vec<NodeId>,
+}
+
+impl ImageCache {
+    pub fn get(&self, node: NodeId) -> Option<&Arc<ImageData>> {
+        self.by_node.get(&node)
+    }
+
+    pub fn css(&self, url: &str) -> Option<&Arc<ImageData>> {
+        self.by_url.get(url)
+    }
+}
+
+/// Loads `url()` background images referenced by computed styles.
+pub fn load_css_images(
+    cache: &mut ImageCache,
+    styled: &crate::style::StyledDocument<'_>,
+    resources: &mut Subresources<'_>,
+) {
+    let styles = styled
+        .tree
+        .styles
+        .values()
+        .chain(styled.tree.pseudo_styles.values());
+    let mut urls: Vec<String> = Vec::new();
+    let mut bytes = Vec::new();
+    for style in styles {
+        for image in style
+            .background_image
+            .iter()
+            .chain(style.mask_image.iter())
+            .chain(style.list_style_image.iter())
+        {
+            let aero_style::ComputedImage::Url(raw) = image else {
+                continue;
+            };
+            if cache.by_url.contains_key(&**raw) || urls.iter().any(|u| **u == **raw) {
+                continue;
+            }
+            let Some(url) = resources.resolve(raw, None) else {
+                continue;
+            };
+            if let Some(data) = resources.get(&url) {
+                urls.push(raw.to_string());
+                bytes.push(data);
+            }
+        }
+    }
+    let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
+    for (url, image) in urls.into_iter().zip(load_all_cached(&inputs)) {
+        if let Some(image) = image {
+            cache.by_url.insert(url, image);
+        }
+    }
+}
+
+/// SVG parsing options with the bundled fonts for `<text>` (no system font access).
+fn svg_options() -> &'static resvg::usvg::Options<'static> {
+    static OPTIONS: std::sync::OnceLock<resvg::usvg::Options<'static>> = std::sync::OnceLock::new();
+    OPTIONS.get_or_init(|| {
+        let mut options = resvg::usvg::Options::default();
+        let db = options.fontdb_mut();
+        for data in super::text::bundled_font_data() {
+            db.load_font_data(data.to_vec());
+        }
+        db.set_sans_serif_family("DejaVu Sans");
+        db.set_serif_family("DejaVu Serif");
+        db.set_monospace_family("DejaVu Sans Mono");
+        options.font_family = "DejaVu Sans".into();
+        options
+    })
+}
+
+/// Rasterizes a parsed SVG document at its intrinsic `width`×`height`.
+fn render_svg(tree: &resvg::usvg::Tree, width: u32, height: u32) -> Option<RgbaImage> {
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        tree,
+        resvg::tiny_skia::Transform::identity(),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia pixels are premultiplied; images here are straight alpha.
+    let mut data = pixmap.take();
+    for px in data.chunks_exact_mut(4) {
+        let a = u32::from(px[3]);
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    RgbaImage::from_raw(width, height, data)
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    head.contains("<svg") || (head.trim_start().starts_with("<?xml") && head.contains("svg"))
+}
+
+/// Decodes a raster image or rasterizes an SVG document at its intrinsic size.
+pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {
+    if looks_like_svg(bytes) {
+        let data = ImageData::from_bytes(bytes)?;
+        return data.pixels().cloned();
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_PIXELS * 4);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    within_limits(image.width(), image.height()).then(|| image.into_rgba8())
+}
+
+/// [`ImageData`] for each input, reusing earlier results for identical bytes: resource
+/// discovery rounds and re-renders in a persistent renderer would otherwise decode
+/// every image again. New images start decoding in the background. The cache is per
+/// thread, bounded by decoded size (cleared when full); failures are cached too.
+fn load_all_cached(inputs: &[&[u8]]) -> Vec<Option<Arc<ImageData>>> {
+    use std::hash::{Hash, Hasher};
+    const MAX_CACHED_BYTES: usize = 256 << 20;
+    /// Images by (byte hash, length), and their total decoded size in bytes.
+    type Cache = (HashMap<(u64, usize), Option<Arc<ImageData>>>, usize);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Cache> = Default::default();
+    }
+    let keys: Vec<(u64, usize)> = inputs
+        .iter()
+        .map(|bytes| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            (hasher.finish(), bytes.len())
+        })
+        .collect();
+    let misses: Vec<usize> = CACHE.with(|c| {
+        let (map, _) = &*c.borrow();
+        (0..inputs.len())
+            .filter(|&i| !map.contains_key(&keys[i]) && !keys[..i].contains(&keys[i]))
+            .collect()
+    });
+    // Probing is cheap for raster images, but SVG documents are parsed for their size.
+    let probed = super::parallel_map(&misses, |&i| ImageData::from_bytes(inputs[i]).map(Arc::new));
+    let mut fresh = Vec::new();
+    let results = CACHE.with(|c| {
+        let (map, total) = &mut *c.borrow_mut();
+        let mut found: HashMap<(u64, usize), Option<Arc<ImageData>>> = HashMap::new();
+        for (&i, image) in misses.iter().zip(probed) {
+            fresh.extend(image.clone());
+            let size = image.as_ref().map_or(0, |i| i.size());
+            if size <= MAX_CACHED_BYTES / 4 {
+                if *total + size > MAX_CACHED_BYTES {
+                    map.clear();
+                    *total = 0;
+                }
+                map.insert(keys[i], image.clone());
+                *total += size;
+            }
+            found.insert(keys[i], image);
+        }
+        keys.iter()
+            .map(|k| found.get(k).or_else(|| map.get(k)).cloned().flatten())
+            .collect()
+    });
+    decode_in_background(fresh);
+    results
+}
+
+/// Loads document images for a 1280px-wide viewport; see [`load_document_images_for`].
+pub fn load_document_images(doc: &Document, resources: &mut Subresources<'_>) -> ImageCache {
+    load_document_images_for(doc, resources, 1280.)
+}
+
+/// Loads `<img>` (choosing among `srcset`/`<picture>` sources for `viewport_width`) and
+/// `<video poster>` images available in `resources`; others are recorded as missing there.
+pub fn load_document_images_for(
+    doc: &Document,
+    resources: &mut Subresources<'_>,
+    viewport_width: f32,
+) -> ImageCache {
+    let device = aero_style::Device {
+        viewport_width,
+        ..aero_style::Device::default()
+    };
+    // Find every image first, then decode them together.
+    let mut uses: Vec<(NodeId, usize)> = Vec::new();
+    let mut urls: HashMap<String, usize> = HashMap::new();
+    let mut bytes = Vec::new();
+    let mut pending = vec![doc.root];
+    while let Some(id) = pending.pop() {
+        if let Some(e) = DomElement::new(doc, id)
+            && e.is_html()
+            && let Some(src) = match e.local_name() {
+                "img" => select_image_source(doc, id, e, &device),
+                // The poster frame stands in for video until media playback exists.
+                "video" => e.attr("poster").map(str::to_owned),
+                _ => None,
+            }
+            .filter(|s| !s.trim().is_empty())
+            && let Some(url) = resources.resolve(&src, None)
+        {
+            let key = url.to_string();
+            let index = match urls.get(&key) {
+                Some(&index) => Some(index),
+                None => resources.get(&url).map(|data| {
+                    bytes.push(data);
+                    urls.insert(key, bytes.len() - 1);
+                    bytes.len() - 1
+                }),
+            };
+            if let Some(index) = index {
+                uses.push((id, index));
+            }
+        }
+        let mut child = doc.node(id).last_child;
+        while let Some(c) = child {
+            pending.push(c);
+            child = doc.node(c).previous_sibling;
+        }
+    }
+    let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
+    let decoded = load_all_cached(&inputs);
+    let mut cache = ImageCache::default();
+    for (id, index) in uses {
+        match &decoded[index] {
+            Some(image) => {
+                cache.by_node.insert(id, image.clone());
+            }
+            None => cache.broken.push(id),
+        }
+    }
+    cache
+}
+
+/// The URL an `<img>` loads (HTML §4.8.4.3): the first matching `<source>` of an
+/// enclosing `<picture>`, else the image's own `srcset`/`src`.
+fn select_image_source(
+    doc: &Document,
+    id: NodeId,
+    img: DomElement<'_>,
+    device: &aero_style::Device,
+) -> Option<String> {
+    if let Some(parent) = doc.node(id).parent
+        && DomElement::new(doc, parent).is_some_and(|p| p.local_name() == "picture")
+    {
+        for source in doc.children(parent) {
+            if source == id {
+                break;
+            }
+            let Some(s) = DomElement::new(doc, source).filter(|s| s.local_name() == "source")
+            else {
+                continue;
+            };
+            let media_ok = s
+                .attr("media")
+                .is_none_or(|m| aero_style::stylesheet::media_matches(m, device));
+            // Formats Aero cannot decode are skipped, as browsers skip unsupported types.
+            let type_ok = s.attr("type").is_none_or(|t| {
+                !matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "image/avif" | "image/jxl" | "image/heic"
+                )
+            });
+            if media_ok
+                && type_ok
+                && let Some(url) = s
+                    .attr("srcset")
+                    .and_then(|set| choose_candidate(set, None, s.attr("sizes"), device))
+            {
+                return Some(url);
+            }
+        }
+    }
+    match img.attr("srcset") {
+        Some(set) => choose_candidate(set, img.attr("src"), img.attr("sizes"), device),
+        None => img.attr("src").map(str::to_owned),
+    }
+}
+
+/// Picks from a `srcset` (plus `src` as a 1x candidate) the smallest image whose
+/// density is at least the device pixel ratio, or else the densest one.
+fn choose_candidate(
+    srcset: &str,
+    src: Option<&str>,
+    sizes: Option<&str>,
+    device: &aero_style::Device,
+) -> Option<String> {
+    let slot = sizes.map_or(device.viewport_width, |s| source_size(s, device));
+    let mut candidates: Vec<(String, f32)> = parse_srcset(srcset)
+        .into_iter()
+        .map(|(url, descriptor)| {
+            let density = match descriptor {
+                Descriptor::Width(w) => w / slot.max(1.),
+                Descriptor::Density(x) => x,
+            };
+            (url, density)
+        })
+        .collect();
+    if let Some(src) = src.filter(|s| !s.trim().is_empty())
+        && !candidates.iter().any(|(_, d)| *d == 1.)
+    {
+        candidates.push((src.to_owned(), 1.));
+    }
+    let ratio = device.device_pixel_ratio;
+    candidates
+        .iter()
+        .filter(|(_, d)| *d >= ratio)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .or_else(|| candidates.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
+        .map(|(url, _)| url.clone())
+}
+
+enum Descriptor {
+    Width(f32),
+    Density(f32),
+}
+
+/// Splits a `srcset` into URLs and descriptors (HTML §4.8.4.3.10, without the
+/// height descriptor); invalid candidates are dropped.
+fn parse_srcset(srcset: &str) -> Vec<(String, Descriptor)> {
+    let mut out = Vec::new();
+    let mut rest = srcset;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return out;
+        }
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (mut url, after) = rest.split_at(end);
+        // A URL ending in commas has no descriptors.
+        let descriptors = if url.ends_with(',') {
+            url = url.trim_end_matches(',');
+            rest = after;
+            ""
+        } else {
+            let stop = after.find(',').unwrap_or(after.len());
+            rest = &after[stop..];
+            &after[..stop]
+        };
+        let mut descriptor = Some(Descriptor::Density(1.));
+        for d in descriptors.split_ascii_whitespace() {
+            let (number, unit) = d.split_at(d.len() - 1);
+            descriptor = match (unit, number.parse::<f32>()) {
+                ("w", Ok(w)) if w > 0. => Some(Descriptor::Width(w)),
+                ("x", Ok(x)) if x > 0. => Some(Descriptor::Density(x)),
+                ("h", Ok(_)) => descriptor,
+                _ => None,
+            };
+        }
+        if let Some(descriptor) = descriptor
+            && !url.is_empty()
+        {
+            out.push((url.to_owned(), descriptor));
+        }
+    }
+}
+
+/// The source size from a `sizes` attribute: the first entry whose media condition
+/// matches (the last entry has none). Lengths in px, vw, em/rem (16px); `auto` and
+/// anything else is 100vw.
+fn source_size(sizes: &str, device: &aero_style::Device) -> f32 {
+    for entry in sizes.split(',') {
+        let entry = entry.trim();
+        let (condition, length) = match entry.rfind(')') {
+            Some(close) => (Some(&entry[..=close]), entry[close + 1..].trim()),
+            None => (None, entry),
+        };
+        if condition.is_some_and(|c| !aero_style::stylesheet::media_matches(c, device)) {
+            continue;
+        }
+        let number = |suffix: &str| length.strip_suffix(suffix)?.trim().parse::<f32>().ok();
+        return number("px")
+            .or_else(|| number("vw").map(|v| v * device.viewport_width / 100.))
+            .or_else(|| number("rem").map(|v| v * 16.))
+            .or_else(|| number("em").map(|v| v * 16.))
+            .unwrap_or(device.viewport_width);
+    }
+    device.viewport_width
+}
+
+/// An inline `<svg>` element kept as a parsed tree so it can be rasterized at its used size.
+pub struct SvgImage {
+    tree: Arc<resvg::usvg::Tree>,
+    /// Intrinsic size from the `width`/`height` attributes and `viewBox` (300×150 default,
+    /// keeping the `viewBox` ratio).
+    pub size: (f32, f32),
+    /// Whether the width is natural (attributes), not a default; without one, an
+    /// auto-width SVG with a ratio fills the available width like browsers do.
+    natural_width: bool,
+    /// How the `viewBox` maps onto the used box; `None` without a `viewBox`, when the tree
+    /// is in CSS pixels and is drawn unscaled (clipped to the box).
+    fit: Option<ViewBoxFit>,
+}
+
+/// `preserveAspectRatio` (SVG 2 §8.6) of an outer `<svg>`. The tree is parsed once in
+/// `viewBox` units and mapped onto each used size at raster time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewBoxFit {
+    width: f32,
+    height: f32,
+    /// Alignment fractions (0, 0.5 or 1) along x and y; `None` for `none` (stretch).
+    align: Option<(f32, f32)>,
+    slice: bool,
+}
+
+impl ViewBoxFit {
+    fn parse(width: f32, height: f32, value: Option<&str>) -> Self {
+        let mut words = value.unwrap_or("").split_ascii_whitespace();
+        let align = words.next().unwrap_or("xMidYMid");
+        let slice = words.next() == Some("slice");
+        let frac = |s: &str| match s {
+            "Min" => 0.,
+            "Max" => 1.,
+            _ => 0.5,
+        };
+        let align = (align != "none" && align.len() == 8 && align.starts_with('x'))
+            .then(|| (frac(&align[1..4]), frac(&align[5..8])))
+            .or((align != "none").then_some((0.5, 0.5)));
+        Self {
+            width,
+            height,
+            align,
+            slice,
+        }
+    }
+
+    /// The transform from `viewBox` units (origin at the box's min corner) to a `w`×`h` box.
+    fn transform(&self, w: f32, h: f32) -> resvg::tiny_skia::Transform {
+        let (sx, sy) = (w / self.width, h / self.height);
+        let Some((ax, ay)) = self.align else {
+            return resvg::tiny_skia::Transform::from_scale(sx, sy);
+        };
+        let s = if self.slice { sx.max(sy) } else { sx.min(sy) };
+        resvg::tiny_skia::Transform::from_row(
+            s,
+            0.,
+            0.,
+            s,
+            (w - self.width * s) * ax,
+            (h - self.height * s) * ay,
+        )
+    }
+}
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+fn escape(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// CSS declarations for the SVG painting properties of `style` that differ from
+/// `parent` (all of them for a root). Values equal to the parent's are left to SVG
+/// inheritance, so `<use>`d content still inherits from the referencing element.
+fn svg_paint_css(
+    style: &aero_style::ComputedStyle,
+    parent: Option<&aero_style::ComputedStyle>,
+) -> String {
+    use aero_style::properties::Paint;
+    let paint = |p: &Paint| match p {
+        Paint::Color(aero_style::values::Color::CurrentColor) => {
+            let c = style.color;
+            format!("rgba({},{},{},{})", c.r, c.g, c.b, c.a as f32 / 255.)
+        }
+        Paint::Color(aero_style::values::Color::Rgba(c)) => {
+            format!("rgba({},{},{},{})", c.r, c.g, c.b, c.a as f32 / 255.)
+        }
+        Paint::None => "none".into(),
+        Paint::Url(u) => format!("url({u})"),
+    };
+    let mut css = String::new();
+    let differs = |f: &dyn Fn(&aero_style::ComputedStyle) -> String| {
+        let value = f(style);
+        (parent.map(f).as_ref() != Some(&value)).then_some(value)
+    };
+    for (name, value) in [
+        ("fill", differs(&|s| paint(&s.fill))),
+        ("stroke", differs(&|s| paint(&s.stroke))),
+        ("stroke-width", differs(&|s| s.stroke_width.to_string())),
+        ("fill-opacity", differs(&|s| s.fill_opacity.to_string())),
+        ("stroke-opacity", differs(&|s| s.stroke_opacity.to_string())),
+    ] {
+        if let Some(value) = value {
+            css.push_str(&format!("{name}:{value};"));
+        }
+    }
+    css
+}
+
+/// Serializes an SVG subtree to XML (for the resvg rasterizer), with the computed
+/// painting properties from `styled` (author CSS such as `fill: currentColor`).
+fn serialize_svg(
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+    id: NodeId,
+    root_extra: &str,
+    out: &mut String,
+    depth: usize,
+) {
+    use crate::dom::NodeKind;
+    if depth > 256 {
+        return;
+    }
+    match &doc.node(id).kind {
+        NodeKind::Element(e) => {
+            out.push('<');
+            out.push_str(&e.name.local);
+            if depth == 0 {
+                out.push_str(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+                out.push_str(root_extra);
+            }
+            let mut paint_css = DomElement::new(doc, id)
+                .and_then(|el| {
+                    let style = styled.tree.get(el)?;
+                    let parent = (depth > 0)
+                        .then(|| el.parent_element().and_then(|p| styled.tree.get(p)))
+                        .flatten();
+                    Some(svg_paint_css(style, parent))
+                })
+                .unwrap_or_default();
+            for a in &e.attrs {
+                if depth == 0
+                    && matches!(
+                        &*a.name.local,
+                        "xmlns" | "color" | "width" | "height" | "preserveAspectRatio"
+                    )
+                {
+                    // The root's viewport comes from `root_extra` (see `load_inline_svgs`).
+                    continue;
+                }
+                if a.name.ns.is_empty() && &*a.name.local == "style" && !paint_css.is_empty() {
+                    // The cascade already applied this; the computed values follow it.
+                    out.push_str(" style=\"");
+                    escape(&a.value, out);
+                    out.push(';');
+                    escape(&std::mem::take(&mut paint_css), out);
+                    out.push('"');
+                    continue;
+                }
+                out.push(' ');
+                match &*a.name.ns {
+                    "http://www.w3.org/1999/xlink" => out.push_str("xlink:"),
+                    "http://www.w3.org/XML/1998/namespace" => out.push_str("xml:"),
+                    _ => {}
+                }
+                out.push_str(&a.name.local);
+                out.push_str("=\"");
+                escape(&a.value, out);
+                out.push('"');
+            }
+            if !paint_css.is_empty() {
+                out.push_str(" style=\"");
+                escape(&paint_css, out);
+                out.push('"');
+            }
+            out.push('>');
+            let mut child = doc.node(id).first_child;
+            while let Some(c) = child {
+                serialize_svg(doc, styled, c, "", out, depth + 1);
+                child = doc.node(c).next_sibling;
+            }
+            out.push_str("</");
+            out.push_str(&e.name.local);
+            out.push('>');
+        }
+        NodeKind::Text(t) => escape(t, out),
+        _ => {}
+    }
+}
+
+fn svg_length(value: Option<&str>) -> Option<f32> {
+    let v = value?.trim();
+    let v = v.strip_suffix("px").unwrap_or(v);
+    v.parse::<f32>().ok().filter(|n| *n > 0.)
+}
+
+/// Parses inline `<svg>` elements that are children of HTML content.
+pub fn load_inline_svgs(
+    cache: &mut ImageCache,
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+) {
+    use crate::dom::NodeKind;
+    let mut by_id: Option<HashMap<String, NodeId>> = None;
+    let mut pending = vec![doc.root];
+    while let Some(id) = pending.pop() {
+        let Some(e) = DomElement::new(doc, id) else {
+            let mut child = doc.node(id).last_child;
+            while let Some(c) = child {
+                pending.push(c);
+                child = doc.node(c).previous_sibling;
+            }
+            continue;
+        };
+        let NodeKind::Element(element) = &doc.node(id).kind else {
+            continue;
+        };
+        if &*element.name.ns == SVG_NS {
+            if &*element.name.local == "svg" {
+                // Sprite references (`<use href="#icon">`) to elements outside this subtree.
+                let mut defs = String::new();
+                let mut stack = vec![id];
+                let mut inside = std::collections::HashSet::new();
+                let mut wanted = Vec::new();
+                while let Some(n) = stack.pop() {
+                    inside.insert(n);
+                    if let Some(el) = DomElement::new(doc, n)
+                        && el.local_name() == "use"
+                        && let Some(href) = el.attr("href").or_else(|| xlink_href(doc, n))
+                        && let Some(target) = href.strip_prefix('#')
+                    {
+                        wanted.push(target.to_owned());
+                    }
+                    let mut child = doc.node(n).first_child;
+                    while let Some(c) = child {
+                        stack.push(c);
+                        child = doc.node(c).next_sibling;
+                    }
+                }
+                if !wanted.is_empty() {
+                    let index = by_id.get_or_insert_with(|| ids(doc));
+                    for target in wanted {
+                        if let Some(&node) = index.get(&target)
+                            && !inside.contains(&node)
+                        {
+                            serialize_svg(doc, styled, node, "", &mut defs, 1);
+                        }
+                    }
+                }
+                let color = styled
+                    .tree
+                    .get(e)
+                    .map(|s| s.color)
+                    .unwrap_or(aero_style::Rgba::BLACK);
+                let width = svg_length(e.attr("width"));
+                let height = svg_length(e.attr("height"));
+                let view_box: Option<Vec<f32>> = e.attr("viewBox").map(|v| {
+                    v.split([' ', ','])
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|s| s.parse().ok())
+                        .collect()
+                });
+                let ratio = view_box
+                    .as_ref()
+                    .filter(|v| v.len() == 4 && v[3] > 0.)
+                    .map(|v| v[2] / v[3]);
+                let size = match (width, height, ratio) {
+                    (Some(w), Some(h), _) => (w, h),
+                    (Some(w), None, Some(r)) => (w, w / r),
+                    (None, Some(h), Some(r)) => (h * r, h),
+                    (Some(w), None, None) => (w, 150.),
+                    (None, Some(h), None) => (300., h),
+                    (None, None, Some(r)) => (300., 300. / r),
+                    (None, None, None) => (300., 150.),
+                };
+                let natural_width = width.is_some() || (height.is_some() && ratio.is_some());
+                // With a viewBox the tree is parsed at the viewBox size (an identity mapping
+                // apart from its origin), and `ViewBoxFit` maps it to whatever box layout picks.
+                let fit = view_box
+                    .as_ref()
+                    .filter(|v| v.len() == 4 && v[2] > 0. && v[3] > 0.)
+                    .map(|v| ViewBoxFit::parse(v[2], v[3], e.attr("preserveAspectRatio")));
+                let (vw, vh) = fit.map_or(size, |f| (f.width, f.height));
+                let extra = format!(
+                    " width=\"{vw}\" height=\"{vh}\" color=\"rgb({},{},{})\"",
+                    color.r, color.g, color.b
+                );
+                let mut xml = String::new();
+                serialize_svg(doc, styled, id, &extra, &mut xml, 0);
+                if !defs.is_empty()
+                    && let Some(close) = xml.rfind("</svg>")
+                {
+                    xml.insert_str(close, &format!("<defs>{defs}</defs>"));
+                }
+                if let Some(tree) = parse_inline_svg(&xml) {
+                    cache.svgs.insert(
+                        id,
+                        SvgImage {
+                            tree,
+                            size,
+                            natural_width,
+                            fit,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        let mut child = doc.node(id).last_child;
+        while let Some(c) = child {
+            pending.push(c);
+            child = doc.node(c).previous_sibling;
+        }
+    }
+}
+
+/// Parses serialized inline SVG, reusing trees across renders: script turns and
+/// container-query passes re-render documents whose SVG icons have not changed.
+/// Hits are confirmed by comparing the markup.
+fn parse_inline_svg(xml: &str) -> Option<Arc<resvg::usvg::Tree>> {
+    use std::hash::BuildHasher;
+    type Cache = aero_style::FxHashMap<u64, Vec<(Box<str>, Arc<resvg::usvg::Tree>)>>;
+    thread_local! {
+        static CACHE: std::cell::RefCell<(Cache, usize)> = Default::default();
+    }
+    let key = aero_style::FxBuildHasher.hash_one(xml);
+    let hit = CACHE.with(|c| {
+        c.borrow()
+            .0
+            .get(&key)
+            .and_then(|bucket| bucket.iter().find(|(text, _)| **text == *xml))
+            .map(|(_, tree)| tree.clone())
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let tree = Arc::new(resvg::usvg::Tree::from_str(xml, svg_options()).ok()?);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let (map, len) = &mut *c;
+        if *len >= 2_000 {
+            map.clear();
+            *len = 0;
+        }
+        map.entry(key).or_default().push((xml.into(), tree.clone()));
+        *len += 1;
+    });
+    Some(tree)
+}
+
+fn xlink_href(doc: &Document, id: NodeId) -> Option<&str> {
+    match &doc.node(id).kind {
+        crate::dom::NodeKind::Element(e) => e
+            .attrs
+            .iter()
+            .find(|a| &*a.name.local == "href")
+            .map(|a| a.value.as_ref()),
+        _ => None,
+    }
+}
+
+fn ids(doc: &Document) -> HashMap<String, NodeId> {
+    let mut map = HashMap::new();
+    let mut pending = vec![doc.root];
+    while let Some(id) = pending.pop() {
+        if let Some(e) = DomElement::new(doc, id)
+            && let Some(v) = e.attr("id")
+        {
+            map.entry(v.to_owned()).or_insert(id);
+        }
+        let mut child = doc.node(id).last_child;
+        while let Some(c) = child {
+            pending.push(c);
+            child = doc.node(c).previous_sibling;
+        }
+    }
+    map
+}
+
+impl ImageCache {
+    pub fn svg_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.svgs.get(&node).map(|s| s.size)
+    }
+
+    /// Whether an inline SVG has a natural width (see [`SvgImage::natural_width`]).
+    pub fn svg_natural_width(&self, node: NodeId) -> bool {
+        self.svgs.get(&node).is_none_or(|s| s.natural_width)
+    }
+
+    /// The inline SVG rasterized at `width`×`height` px (cached).
+    pub fn svg_bitmap(&self, node: NodeId, width: f32, height: f32) -> Option<Arc<ImageData>> {
+        let svg = self.svgs.get(&node)?;
+        let (w, h) = (width.round().max(1.) as u32, height.round().max(1.) as u32);
+        if w > MAX_DIMENSION || h > MAX_DIMENSION || u64::from(w) * u64::from(h) > MAX_PIXELS {
+            return None;
+        }
+        let key = (node, w, h);
+        if let Some(hit) = self.rasterized.lock().ok()?.get(&key) {
+            return Some(hit.clone());
+        }
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+        // Without a viewBox, user units are CSS pixels: no scaling, the box clips.
+        let transform = svg
+            .fit
+            .map_or(resvg::tiny_skia::Transform::identity(), |f| {
+                f.transform(w as f32, h as f32)
+            });
+        resvg::render(&svg.tree, transform, &mut pixmap.as_mut());
+        let mut data = pixmap.take();
+        for px in data.chunks_exact_mut(4) {
+            let a = u32::from(px[3]);
+            if a > 0 && a < 255 {
+                for c in &mut px[..3] {
+                    *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        let image = Arc::new(ImageData::decoded(RgbaImage::from_raw(w, h, data)?));
+        self.rasterized.lock().ok()?.insert(key, image.clone());
+        Some(image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_box_fit_follows_preserve_aspect_ratio() {
+        let map = |par: Option<&str>| {
+            let t = ViewBoxFit::parse(32., 32., par).transform(60., 30.);
+            (t.sx, t.sy, t.tx, t.ty)
+        };
+        // Default `xMidYMid meet`: uniform scale, centred along the spare axis.
+        assert_eq!(map(None), (30. / 32., 30. / 32., 15., 0.));
+        assert_eq!(map(Some("none")), (60. / 32., 30. / 32., 0., 0.));
+        assert_eq!(map(Some("xMaxYMax meet")), (30. / 32., 30. / 32., 30., 0.));
+        assert_eq!(
+            map(Some("xMinYMid slice")),
+            (60. / 32., 60. / 32., 0., -15.)
+        );
+    }
+
+    #[test]
+    fn srcset_candidates_follow_sizes_and_density() {
+        let device = aero_style::Device {
+            viewport_width: 1000.,
+            ..aero_style::Device::default()
+        };
+        let set = "a.jpg 240w, b.jpg 480w,c.jpg 640w, d.jpg 1024w";
+        // A 50vw slot (500px) needs at least 500w.
+        let pick = |sizes| choose_candidate(set, None, sizes, &device);
+        assert_eq!(
+            pick(Some("(min-width: 768px) 50vw, 100vw")).as_deref(),
+            Some("c.jpg")
+        );
+        assert_eq!(
+            pick(Some("(max-width: 600px) 200px, 100vw")).as_deref(),
+            Some("d.jpg")
+        );
+        assert_eq!(pick(Some("200px")).as_deref(), Some("a.jpg"));
+        assert_eq!(
+            choose_candidate("x2.png 2x, x1.png", Some("src.png"), None, &device).as_deref(),
+            Some("x1.png")
+        );
+        assert_eq!(
+            choose_candidate("data:image/png;base64,AAAA, z.png 3x", None, None, &device)
+                .as_deref(),
+            Some("data:image/png;base64,AAAA")
+        );
+    }
+
+    #[test]
+    fn picture_sources_match_media_and_type() {
+        let doc = crate::parser::parse(
+            b"<picture><source type=image/avif srcset=a.avif><source media='(max-width: 500px)' srcset=small.jpg>\
+              <source srcset='big.webp 1x'><img src=fallback.jpg></picture>",
+        )
+        .unwrap();
+        let img = doc.find_element("img").unwrap();
+        let e = DomElement::new(&doc, img).unwrap();
+        let device = aero_style::Device {
+            viewport_width: 1000.,
+            ..aero_style::Device::default()
+        };
+        assert_eq!(
+            select_image_source(&doc, img, e, &device).as_deref(),
+            Some("big.webp")
+        );
+    }
+}

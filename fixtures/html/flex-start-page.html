@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Start page</title>
+<style>
+  html, body { height: 100%; }
+  body { margin: 0; font-family: Arial, sans-serif; color: #202124; display: flex; flex-direction: column; min-height: 600px; }
+  header { display: flex; justify-content: flex-end; align-items: center; gap: 15px; padding: 6px 16px; height: 48px; font-size: 13px; }
+  header a { color: #202124; text-decoration: none; }
+  header .apps { width: 24px; height: 24px; background: #5f6368; border-radius: 4px; opacity: .6; }
+  header .avatar { width: 32px; height: 32px; border-radius: 50%; background: linear-gradient(135deg, #1a73e8, #a142f4); color: white; display: flex; align-items: center; justify-content: center; font-weight: bold; }
+  main { flex: 1; display: flex; flex-direction: column; align-items: center; padding-top: 120px; }
+  .logo { font: bold 64px/1 Georgia, serif; color: #4285f4; margin-bottom: 26px; letter-spacing: -2px; }
+  .logo span { color: #ea4335; }
+  .search { display: flex; align-items: center; width: 560px; max-width: 90%; height: 44px; border: 1px solid #dfe1e5; border-radius: 24px; padding: 0 14px; background: white; box-shadow: 0 1px 6px rgba(32,33,36,.28); }
+  .search .icon { width: 12px; height: 12px; border: 2px solid #9aa0a6; border-radius: 50%; margin-right: 13px; }
+  .search .field { flex: 1; color: #70757a; font-size: 16px; }
+  .search .mic { width: 10px; height: 18px; background: linear-gradient(#4285f4 50%, #ea4335 50%); border-radius: 5px; margin-left: 10px; }
+  .buttons { display: flex; gap: 12px; margin-top: 29px; }
+  .buttons span { background: #f8f9fa; border: 1px solid #f8f9fa; border-radius: 4px; padding: 0 16px; height: 36px; line-height: 36px; font-size: 14px; color: #3c4043; }
+  footer { background: #f2f2f2; color: #70757a; font-size: 14px; }
+  footer .region { padding: 15px 30px; border-bottom: 1px solid #dadce0; }
+  footer .links { display: flex; justify-content: space-between; flex-wrap: wrap; padding: 0 20px; }
+  footer .links div { display: flex; }
+  footer .links a { color: #70757a; text-decoration: none; padding: 15px; }
+</style>
+<header>
+  <a href="#">Mail</a><a href="#">Images</a><div class="apps"></div><div class="avatar">A</div>
+</header>
+<main>
+  <div class="logo">Ae<span>r</span>o</div>
+  <div class="search"><div class="icon"></div><div class="field">Search the web</div><div class="mic"></div></div>
+  <div class="buttons"><span>Search</span><span>Feeling lucky</span></div>
+</main>
+<footer>
+  <div class="region">Somewhere</div>
+  <div class="links">
+    <div><a href="#">About</a><a href="#">Advertising</a><a href="#">Business</a><a href="#">How search works</a></div>
+    <div><a href="#">Privacy</a><a href="#">Terms</a><a href="#">Settings</a></div>
+  </div>
+</footer>
+</html>

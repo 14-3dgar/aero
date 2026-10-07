@@ -1,0 +1,17 @@
+<!doctype html><title>Percentage heights of grid and flex items; SVG aspect ratios</title>
+<link rel=match href=percent-height-items-ref.html>
+<style>
+  body { margin: 0 }
+  .g { display: grid; height: 27px; width: 300px; place-items: center start }
+  .g svg { width: auto; height: 100%; display: block }
+  .h { display: grid; height: 40px; width: 200px }
+  .h div { height: 50%; background: green }
+  .f { display: flex; height: 40px; width: 200px }
+  .f svg { height: 100%; width: auto }
+  svg rect { fill: green }
+  .v { width: 120px }
+</style>
+<div class=g><svg viewBox="0 0 104 27"><rect width="104" height="27"/></svg></div>
+<div class=h><div></div></div>
+<div class=f><svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg></div>
+<div class=v><svg viewBox="0 0 4 1" style="display: block"><rect width="4" height="1"/></svg></div>

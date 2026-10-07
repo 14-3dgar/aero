@@ -1,0 +1,546 @@
+//! HTML5 tree building directly into Aero's arena, with bounded input and diagnostics.
+use crate::dom::{Document, Element, NodeId, NodeKind};
+use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::{Attribute, QualName, parse_document};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
+
+pub const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_NODES: usize = 100_000;
+#[cfg(feature = "script")]
+const MAX_FRAGMENT_DEPTH: usize = 512;
+
+#[cfg(feature = "script")]
+fn check_fragment_tree(document: &Document) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        document.len() < MAX_NODES,
+        "HTML fragment exceeds node limit"
+    );
+    let mut pending = vec![(document.root, 0)];
+    while let Some((node, depth)) = pending.pop() {
+        anyhow::ensure!(
+            depth <= MAX_FRAGMENT_DEPTH,
+            "HTML fragment exceeds depth limit"
+        );
+        pending.extend(document.children(node).map(|child| (child, depth + 1)));
+        if let NodeKind::Element(element) = &document.node(node).kind
+            && let Some(fragment) = element.template
+        {
+            pending.push((fragment, depth + 1));
+        }
+    }
+    Ok(())
+}
+
+pub fn parse(bytes: &[u8]) -> anyhow::Result<Document> {
+    parse_chunked(bytes, 4096)
+}
+
+pub fn parse_chunked(bytes: &[u8], chunk_size: usize) -> anyhow::Result<Document> {
+    anyhow::ensure!(
+        bytes.len() <= MAX_HTML_BYTES,
+        "HTML exceeds {MAX_HTML_BYTES} byte limit"
+    );
+    anyhow::ensure!(chunk_size > 0, "chunk size must be positive");
+    let mut parser = parse_document(
+        Sink(Rc::new(RefCell::new(Document::new())), true),
+        Default::default(),
+    )
+    .from_utf8();
+    for chunk in bytes.chunks(chunk_size.min(4096)) {
+        parser.process(chunk.into());
+        anyhow::ensure!(
+            parser.inner_sink.tokenizer.sink.sink.0.borrow().len() <= MAX_NODES,
+            "HTML exceeds {MAX_NODES} node limit"
+        );
+    }
+    let document = Rc::try_unwrap(parser.finish())
+        .unwrap_or_else(|_| panic!("sole parser document owner"))
+        .into_inner();
+    anyhow::ensure!(
+        document.len() <= MAX_NODES,
+        "HTML exceeds {MAX_NODES} node limit"
+    );
+    Ok(document)
+}
+
+/// Parse into a separate arena so rejected fragment mutations leave the live
+/// document untouched. Context namespace, attributes, quirks and form ancestry
+/// feed the HTML5 fragment algorithm; scripts are parsed without execution.
+#[cfg(feature = "script")]
+pub(crate) fn parse_fragment(
+    document: &Document,
+    context: NodeId,
+    text: &str,
+) -> anyhow::Result<(Document, NodeId)> {
+    parse_fragment_context(document, context, text, false)
+}
+
+#[cfg(feature = "script")]
+pub(crate) fn parse_fragment_context(
+    document: &Document,
+    context: NodeId,
+    text: &str,
+    body_context: bool,
+) -> anyhow::Result<(Document, NodeId)> {
+    anyhow::ensure!(
+        text.len() <= MAX_HTML_BYTES,
+        "HTML fragment exceeds byte limit"
+    );
+    let context = document
+        .shadow_data(context)
+        .map_or(context, |data| data.host);
+    let (name, attrs) = match &document.node(context).kind {
+        NodeKind::Element(element) if !body_context => {
+            (element.name.clone(), element.attrs.clone())
+        }
+        NodeKind::Element(_) | NodeKind::Fragment => (
+            QualName::new(None, html5ever::ns!(html), "body".into()),
+            Vec::new(),
+        ),
+        _ => anyhow::bail!("invalid fragment context"),
+    };
+    let sink = Sink(Rc::new(RefCell::new(Document::new())), false);
+    sink.0.borrow_mut().quirks = document.quirks;
+    let context_element = html5ever::interface::create_element(&sink, name, attrs);
+    let mut ancestor = Some(context);
+    let mut form = None;
+    while let Some(node) = ancestor {
+        if let NodeKind::Element(element) = &document.node(node).kind
+            && element.name.ns == html5ever::ns!(html)
+            && &*element.name.local == "form"
+        {
+            form = Some(if node == context {
+                context_element
+            } else {
+                html5ever::interface::create_element(
+                    &sink,
+                    element.name.clone(),
+                    element.attrs.clone(),
+                )
+            });
+            break;
+        }
+        ancestor = document.node(node).parent;
+    }
+    let mut options = html5ever::ParseOpts::default();
+    options.tree_builder.quirks_mode = document.quirks;
+    let mut parser =
+        html5ever::driver::parse_fragment_for_element(sink, options, context_element, true, form);
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + 4096).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        parser.process(StrTendril::from(&text[start..end]));
+        check_fragment_tree(&parser.tokenizer.sink.sink.0.borrow())?;
+        start = end;
+    }
+    let mut parsed = Rc::try_unwrap(parser.finish())
+        .unwrap_or_else(|_| panic!("sole fragment document owner"))
+        .into_inner();
+    check_fragment_tree(&parsed)?;
+    let html = parsed
+        .node(parsed.root)
+        .first_child
+        .expect("fragment parser HTML root");
+    let fragment = parsed.create(NodeKind::Fragment);
+    while let Some(child) = parsed.node(html).first_child {
+        parsed.append(fragment, child).map_err(anyhow::Error::msg)?;
+    }
+    Ok((parsed, fragment))
+}
+
+/// A tokenizer driver that yields at script end tags, before consuming later HTML.
+/// Only the script experiment uses this; normal parsing retains its byte decoder.
+#[cfg(feature = "script")]
+pub(crate) struct ScriptParser {
+    parser: html5ever::driver::Parser<Sink>,
+    chunks: std::vec::IntoIter<StrTendril>,
+    ended: bool,
+}
+#[cfg(feature = "script")]
+impl ScriptParser {
+    pub fn new(bytes: &[u8], document: Rc<RefCell<Document>>) -> anyhow::Result<Self> {
+        anyhow::ensure!(bytes.len() <= MAX_HTML_BYTES, "HTML exceeds byte limit");
+        let text = String::from_utf8_lossy(bytes);
+        // Tendril slicing respects UTF-8 boundaries. Bounded chunks let us check
+        // the shared arena budget between tokenizer feeds as well as scripts.
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + 4096).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            chunks.push(StrTendril::from(&text[start..end]));
+            start = end;
+        }
+        Ok(Self {
+            parser: parse_document(Sink(document, true), Default::default()),
+            chunks: chunks.into_iter(),
+            ended: false,
+        })
+    }
+    pub fn next_script(&mut self) -> anyhow::Result<Option<NodeId>> {
+        use html5ever::interface::TokenizerResult;
+        if self.ended {
+            return Ok(None);
+        }
+        loop {
+            let result = self.parser.tokenizer.feed(&self.parser.input_buffer);
+            anyhow::ensure!(
+                self.parser.tokenizer.sink.sink.0.borrow().len() <= MAX_NODES,
+                "HTML exceeds node limit"
+            );
+            match result {
+                TokenizerResult::Script(node) => return Ok(Some(node)),
+                TokenizerResult::EncodingIndicator(_) => {}
+                TokenizerResult::Done => {
+                    if let Some(chunk) = self.chunks.next() {
+                        self.parser.input_buffer.push_back(chunk);
+                    } else {
+                        self.parser.tokenizer.end();
+                        self.ended = true;
+                        anyhow::ensure!(
+                            self.parser.tokenizer.sink.sink.0.borrow().len() <= MAX_NODES,
+                            "HTML exceeds node limit"
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "script")]
+fn parser_stylesheet(name: &QualName, attrs: &[Attribute]) -> bool {
+    let attr = |name: &str| {
+        attrs
+            .iter()
+            .find(|a| a.name.ns.is_empty() && &*a.name.local == name)
+            .map(|a| a.value.as_ref())
+    };
+    if name.ns != html5ever::ns!(html) {
+        return false;
+    }
+    match &*name.local {
+        "style" => attr("type")
+            .is_none_or(|value| value.trim().is_empty() || value.eq_ignore_ascii_case("text/css")),
+        "link" => {
+            attr("disabled").is_none()
+                && attr("rel").is_some_and(|rel| {
+                    let tokens: Vec<_> = rel.split_ascii_whitespace().collect();
+                    tokens
+                        .iter()
+                        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                        && !tokens
+                            .iter()
+                            .any(|token| token.eq_ignore_ascii_case("alternate"))
+                })
+        }
+        _ => false,
+    }
+}
+
+struct Sink(Rc<RefCell<Document>>, bool);
+#[derive(Debug)]
+struct OwnedName(QualName);
+impl html5ever::interface::ElemName for OwnedName {
+    fn ns(&self) -> &html5ever::Namespace {
+        &self.0.ns
+    }
+    fn local_name(&self) -> &html5ever::LocalName {
+        &self.0.local
+    }
+}
+
+impl Sink {
+    fn insert(&self, parent: NodeId, before: Option<NodeId>, child: NodeOrText<NodeId>) {
+        let mut doc = self.0.borrow_mut();
+        let id = match child {
+            NodeOrText::AppendNode(id) => id,
+            NodeOrText::AppendText(text) => {
+                let prev = before.map_or(doc.node(parent).last_child, |n| {
+                    doc.node(n).previous_sibling
+                });
+                if let Some(prev) = prev
+                    && matches!(doc.node(prev).kind, NodeKind::Text(_))
+                {
+                    doc.append_text(prev, &text).unwrap();
+                    return;
+                }
+                doc.create(NodeKind::Text(text.to_string()))
+            }
+        };
+        doc.insert_before(parent, id, before)
+            .expect("parser tree insertion invariant");
+    }
+}
+
+impl TreeSink for Sink {
+    type Handle = NodeId;
+    type Output = Rc<RefCell<Document>>;
+    type ElemName<'a> = OwnedName;
+    fn finish(self) -> Self::Output {
+        self.0
+    }
+    fn parse_error(&self, error: Cow<'static, str>) {
+        let mut d = self.0.borrow_mut();
+        if d.parse_errors.len() < 100 {
+            d.parse_errors.push(error.into_owned());
+        }
+    }
+    fn get_document(&self) -> NodeId {
+        self.0.borrow().root
+    }
+    fn elem_name(&self, target: &NodeId) -> OwnedName {
+        match &self.0.borrow().node(*target).kind {
+            NodeKind::Element(e) => OwnedName(e.name.clone()),
+            _ => panic!("parser requested name of non-element"),
+        }
+    }
+    fn same_node(&self, x: &NodeId, y: &NodeId) -> bool {
+        x == y
+    }
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.0.borrow_mut().quirks = mode;
+    }
+    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
+        let mut doc = self.0.borrow_mut();
+        let template = flags.template.then(|| doc.create(NodeKind::Fragment));
+        doc.create(NodeKind::Element(Element {
+            #[cfg(feature = "script")]
+            inline_style: None,
+            #[cfg(feature = "script")]
+            script: crate::script::loading::ScriptFlags::parser(),
+            #[cfg(feature = "script")]
+            parser_stylesheet: self.1 && parser_stylesheet(&name, &attrs),
+            #[cfg(feature = "script")]
+            stylesheet_disabled: false,
+            name,
+            attrs,
+            template,
+            mathml_integration: flags.mathml_annotation_xml_integration_point,
+        }))
+    }
+    #[cfg(feature = "script")]
+    fn mark_script_already_started(&self, node: &NodeId) {
+        if let NodeKind::Element(element) = &mut self
+            .0
+            .borrow_mut()
+            .get_mut(*node)
+            .expect("parser script")
+            .kind
+        {
+            element.script.started = true;
+        }
+    }
+    fn create_comment(&self, text: StrTendril) -> NodeId {
+        self.0
+            .borrow_mut()
+            .create(NodeKind::Comment(text.to_string()))
+    }
+    fn create_pi(&self, target: StrTendril, data: StrTendril) -> NodeId {
+        self.0.borrow_mut().create(NodeKind::ProcessingInstruction {
+            target: target.to_string(),
+            data: data.to_string(),
+        })
+    }
+    fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
+        self.insert(*parent, None, child);
+    }
+    fn append_before_sibling(&self, sibling: &NodeId, child: NodeOrText<NodeId>) {
+        let parent = self
+            .0
+            .borrow()
+            .node(*sibling)
+            .parent
+            .expect("sibling has parent");
+        self.insert(parent, Some(*sibling), child);
+    }
+    fn append_based_on_parent_node(
+        &self,
+        element: &NodeId,
+        previous: &NodeId,
+        child: NodeOrText<NodeId>,
+    ) {
+        if self.0.borrow().node(*element).parent.is_some() {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(previous, child);
+        }
+    }
+    fn append_doctype_to_document(
+        &self,
+        name: StrTendril,
+        public_id: StrTendril,
+        system_id: StrTendril,
+    ) {
+        let mut d = self.0.borrow_mut();
+        let root = d.root;
+        let id = d.create(NodeKind::Doctype {
+            name: name.to_string(),
+            public_id: public_id.to_string(),
+            system_id: system_id.to_string(),
+        });
+        d.append(root, id).unwrap();
+    }
+    fn get_template_contents(&self, target: &NodeId) -> NodeId {
+        match &self.0.borrow().node(*target).kind {
+            NodeKind::Element(e) => e.template.expect("template content exists"),
+            _ => panic!("not a template"),
+        }
+    }
+    fn allow_declarative_shadow_roots(&self, _parent: &NodeId) -> bool {
+        self.1
+    }
+    fn attach_declarative_shadow(
+        &self,
+        host: &NodeId,
+        template: &NodeId,
+        attrs: &[Attribute],
+    ) -> bool {
+        use crate::dom::shadow::{ShadowMode, ShadowOptions};
+        let attr = |name: &str| {
+            attrs
+                .iter()
+                .find(|attr| attr.name.ns.is_empty() && &*attr.name.local == name)
+        };
+        let Some(mode) = attr("shadowrootmode") else {
+            return false;
+        };
+        let mode = if mode.value.eq_ignore_ascii_case("open") {
+            ShadowMode::Open
+        } else if mode.value.eq_ignore_ascii_case("closed") {
+            ShadowMode::Closed
+        } else {
+            return false;
+        };
+        let mut document = self.0.borrow_mut();
+        let NodeKind::Element(element) = &document.node(*template).kind else {
+            return false;
+        };
+        let Some(root) = element.template else {
+            return false;
+        };
+        document
+            .attach_shadow_fragment(
+                *host,
+                root,
+                ShadowOptions {
+                    mode,
+                    delegates_focus: attr("shadowrootdelegatesfocus").is_some(),
+                    clonable: attr("shadowrootclonable").is_some(),
+                    serializable: attr("shadowrootserializable").is_some(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .is_ok()
+    }
+    fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
+        self.0
+            .borrow_mut()
+            .add_attributes_if_missing(*target, attrs);
+    }
+    fn remove_from_parent(&self, target: &NodeId) {
+        self.0.borrow_mut().detach(*target).unwrap();
+    }
+    fn reparent_children(&self, node: &NodeId, parent: &NodeId) {
+        let mut d = self.0.borrow_mut();
+        while let Some(child) = d.node(*node).first_child {
+            d.append(*parent, child).unwrap();
+        }
+    }
+    fn is_mathml_annotation_xml_integration_point(&self, target: &NodeId) -> bool {
+        matches!(&self.0.borrow().node(*target).kind, NodeKind::Element(e) if e.mathml_integration)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn streaming_handles_split_utf8_entities_and_malformed_tables() {
+        for html in [
+            "<p>héllo &amp; 🌍",
+            "<table>before<tr><td>x</table>after",
+            "<b><i>one</b>two</i>",
+            "<template><p>inert</template><p>live",
+            "<svg><foreignObject><p>x</p></foreignObject></svg>",
+        ] {
+            let expected = parse(html.as_bytes()).unwrap().dump();
+            for size in [1, 2, 3, 7, 1024] {
+                assert_eq!(
+                    parse_chunked(html.as_bytes(), size).unwrap().dump(),
+                    expected,
+                    "chunk {size}: {html}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn foster_parenting_and_template_content_are_real_trees() {
+        let d = parse(b"<table>before<tr><td>x</table><template><p>hidden</template>").unwrap();
+        let body = d.find_element("body").unwrap();
+        let first = d.node(body).first_child.unwrap();
+        assert!(matches!(&d.node(first).kind, NodeKind::Text(t) if t == "before"));
+        assert!(!d.text_content(body).contains("hidden"));
+        assert!(d.dump().contains("#fragment"));
+    }
+    #[test]
+    fn oversized_input_is_rejected() {
+        assert!(parse(&vec![b'a'; MAX_HTML_BYTES + 1]).is_err());
+    }
+    #[test]
+    fn declarative_roots_are_chunk_equivalent_scoped_and_leave_invalid_templates_inert() {
+        let html=br#"<!doctype html><div id=host><template shadowrootmode=OPEN shadowrootserializable>
+        <span id=inside>shadow &amp; text</span><div id=nested><template shadowrootmode=closed>closed</template></div>
+        <template><b>ordinary inert</b></template></template><p id=light>light</p>
+        <template shadowrootmode=open><em>second inert</em></template></div>
+        <div id=invalid><template shadowrootmode=invalid>inert invalid mode</template></div>
+        <button id=unsupported><template shadowrootmode=open>invalid host</template></button>"#;
+        let expected = parse(html).unwrap().dump();
+        assert!(expected.contains("#shadow-root (open)"));
+        assert!(expected.contains("#shadow-root (closed)"));
+        for chunk in [1, 2, 7, 64, 4096] {
+            let doc = parse_chunked(html, chunk).unwrap();
+            assert_eq!(doc.dump(), expected);
+            let host = doc.get_element_by_id("host").unwrap();
+            let root = doc.shadow_root(host).unwrap();
+            assert!(doc.shadow_data(root).unwrap().options.serializable);
+            assert!(doc.get_element_by_id("inside").is_none());
+            assert_eq!(
+                doc.children(host)
+                    .filter(|node| matches!(doc.node(*node).kind, NodeKind::Element(_)))
+                    .count(),
+                2
+            );
+            let unsupported = doc.get_element_by_id("unsupported").unwrap();
+            assert!(doc.shadow_root(unsupported).is_none());
+            assert_eq!(doc.children(unsupported).count(), 1);
+        }
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn ordinary_fragment_parsing_does_not_attach_declarative_roots() {
+        let doc = parse(b"<div id=context></div>").unwrap();
+        let context = doc.get_element_by_id("context").unwrap();
+        let (fragment, root) = parse_fragment(
+            &doc,
+            context,
+            "<div id=host><template shadowrootmode=open><b>inert</b></template></div>",
+        )
+        .unwrap();
+        let host = fragment.node(root).first_child.unwrap();
+        assert!(fragment.shadow_root(host).is_none());
+        let template = fragment.node(host).first_child.unwrap();
+        assert!(
+            matches!(&fragment.node(template).kind,NodeKind::Element(e) if e.template.is_some())
+        );
+    }
+}

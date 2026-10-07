@@ -1,0 +1,4 @@
+@import url("theme.css");
+body { font-family: sans-serif; margin: 24px; }
+h1 { color: var(--accent); border-bottom: 2px solid var(--accent); }
+.note { background: var(--note-bg); padding: 8px 12px; border-radius: 6px; }

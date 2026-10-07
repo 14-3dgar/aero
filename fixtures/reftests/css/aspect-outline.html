@@ -1,0 +1,8 @@
+<!doctype html><title>aspect-ratio sizes auto heights; outlines paint outside the border box without affecting layout</title>
+<link rel=match href=aspect-outline-ref.html>
+<style>
+  body { margin: 0 }
+  .a { width: 100px; aspect-ratio: 2 / 1; background: green }
+  .o { margin: 20px; width: 20px; height: 20px; background: navy; outline: 5px solid green; outline-offset: 5px }
+</style>
+<div class=a></div><div class=o></div>

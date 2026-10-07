@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Native computed style</title>
+<style>
+  body {margin:0;font:16px sans-serif;color:rgb(10,20,30)}
+  #result {padding:12px;background:#e5f6df;color:#163d20}
+  #parent {width:200px;margin-left:20px;container-type:inline-size;--Inherited:yes}
+  #box {width:50%;height:30px;padding:5px 10px;border:2px solid;color:rgb(20,40,60);
+    line-height:1.5;transform:scale(2);transform-origin:0 0;--Answer:blue;--cycle:var(--cycle)}
+  #box::before {content:"hello";display:block;width:30px;height:10px;color:rgb(2,3,4)}
+  #border {box-sizing:border-box;width:100px;height:40px;padding:5px;border:2px solid;transform:scale(3)}
+  #auto {height:12px}
+  #none {display:none;width:50%;height:auto;padding:10%}
+  #contents {display:contents;width:50%}
+  #inline {margin-left:3px;padding-left:4px}
+  #rtl {direction:rtl;margin-left:3px;margin-right:7px;padding-left:2px;padding-right:6px}
+  #query {width:10px;height:5px}
+  @container (min-width:150px) {#query {width:77px}}
+</style>
+<p id=result>Computed-style fixture running</p>
+<div id=parent><div id=box></div><div id=border></div><div id=auto></div>
+<div id=none></div><div id=contents></div><span id=inline>x</span><div id=rtl></div><div id=query></div></div>
+<script src=computed.js defer></script>

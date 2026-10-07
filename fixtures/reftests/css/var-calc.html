@@ -1,0 +1,12 @@
+<!doctype html><title>Custom properties, var() fallbacks and calc()/min()/clamp()</title>
+<link rel=match href=var-calc-ref.html>
+<style>
+  :root { --unit: 10px; --main: green; --half: 50% }
+  body { margin: 0 }
+  .a { width: calc(var(--unit) * 10 + 50px); height: var(--unit); background: var(--main) }
+  .b { width: calc(var(--half) - 2 * var(--unit)); height: 20px; background: var(--other, navy) }
+  .c { width: min(100%, 120px); height: 10px; background: green }
+  .d { width: clamp(50px, 10%, 300px); height: 10px; background: navy; margin-left: calc(100% - 90px) }
+  .e { --main: navy; height: 10px; width: 30px; background: var(--main) }
+</style>
+<div class=a></div><div class=b></div><div class=c></div><div class=d></div><div class=e></div>

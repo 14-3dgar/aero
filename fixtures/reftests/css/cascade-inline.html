@@ -1,0 +1,4 @@
+<!doctype html><title>Inline style beats id selectors; later inline declaration wins</title>
+<link rel=match href=green-square-ref.html>
+<style>body { margin: 0 } #x { width: 100px; height: 100px; background: red }</style>
+<div id=x style="background: red; background-color: green"></div>

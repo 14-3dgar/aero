@@ -1,0 +1,10 @@
+<!doctype html><title>em resolves against the element's font-size, rem against the root's</title>
+<link rel=match href=relative-units-ref.html>
+<style>
+  html { font-size: 10px }
+  body { margin: 0; font-size: 20px }
+  .em { width: 5em; height: 1em; background: green }
+  .rem { width: 5rem; height: 2rem; background: navy; font-size: 40px }
+  .pct { font-size: 50%; width: 10em; height: 1em; background: green }
+</style>
+<div class=em></div><div class=rem></div><div class=pct></div>

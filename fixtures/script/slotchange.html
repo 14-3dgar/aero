@@ -1,0 +1,3 @@
+<!doctype html><meta charset="utf-8"><title>Native slot notifications</title><body>
+<div id="parser"><b>parser light</b><template shadowrootmode="open"><script>globalThis.parserSlotCount=0; document.getElementById('parser').shadowRoot.addEventListener('slotchange',()=>++parserSlotCount);</script><slot></slot></template></div>
+<p id="result">Slot notifications pending</p><script src="slotchange.js"></script>

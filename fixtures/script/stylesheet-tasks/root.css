@@ -1,0 +1,3 @@
+@import 'nested.css';
+body { margin: 24px; font-family: sans-serif; }
+#box { box-sizing: border-box; height: 100px; padding: 20px; background: #daf4df; color: #14572c; font-size: 24px; }

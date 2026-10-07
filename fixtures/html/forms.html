@@ -1,0 +1,16 @@
+<!doctype html>
+<title>Form controls</title>
+<style> body { font-family: sans-serif; } label { display: block; margin: 6px 0; } </style>
+<form>
+  <label>Name <input name="n" placeholder="Your name"></label>
+  <label>Email <input type="email" value="ada@example.com" size="30"></label>
+  <label>Password <input type="password" value="secret"></label>
+  <label><input type="checkbox" checked> Remember me</label>
+  <label><input type="checkbox"> Unchecked</label>
+  <label><input type="radio" name="r" checked> Radio A <input type="radio" name="r"> Radio B</label>
+  <label>Choice <select><option>First</option><option selected>Second choice</option><option>Third</option></select></label>
+  <label>Notes<br><textarea rows="3" cols="30">Line one
+Line two</textarea></label>
+  <input type="submit"> <input type="reset"> <button type="button">A <b>button</b> element</button>
+  <input type="hidden" value="nothing">
+</form>

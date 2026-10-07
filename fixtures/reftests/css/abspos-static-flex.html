@@ -1,0 +1,12 @@
+<!doctype html><title>static positions of absolutely positioned boxes follow flex items and table cells to their final place</title>
+<link rel=match href=abspos-static-flex-ref.html>
+<style>
+  body { margin: 0 }
+  .flex { display: flex; position: relative; margin: 10px 0 0 50px }
+  .flex > div:first-child { width: 40px; height: 20px }
+  .table { display: table; position: relative; margin: 10px 0 0 30px }
+  .table > div { display: table-cell; padding-left: 20px }
+  i { position: absolute; width: 10px; height: 10px; background: green }
+</style>
+<div class=flex><div></div><div><i></i></div></div>
+<div class=table><div><i></i></div></div>

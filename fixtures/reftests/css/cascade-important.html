@@ -1,0 +1,8 @@
+<!doctype html><title>!important beats inline style and specificity</title>
+<link rel=match href=green-square-ref.html>
+<style>
+  body { margin: 0 }
+  div { width: 100px; height: 100px; background-color: green !important }
+  #x#x#x { background-color: red }
+</style>
+<div id=x style="background-color: red"></div>

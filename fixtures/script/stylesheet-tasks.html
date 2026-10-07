@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Stylesheet resource tasks</title>
+<body><div id="box">Loading stylesheet tasks</div>
+<script>
+  globalThis.stylesheetSeen = {};
+  document.addEventListener('DOMContentLoaded', () => {
+    if (stylesheetSeen['defer-css'] !== 1) throw Error('DOMContentLoaded before defer');
+    stylesheetSeen.dcl = 1;
+  });
+  addEventListener('load', () => {
+    for (const mode of ['async-css', 'defer-css', 'blocking-css', 'inline-css', 'dcl']) {
+      if (stylesheetSeen[mode] !== 1) throw Error('missing or repeated source: ' + mode);
+    }
+    document.getElementById('box').textContent = 'Stylesheet tasks PASS';
+  });
+</script>
+<link rel="stylesheet" href="stylesheet-tasks/root.css">
+<script id="async-css" async src="stylesheet-tasks/source.js"></script>
+<script id="defer-css" defer src="stylesheet-tasks/source.js"></script>
+<script id="blocking-css" src="stylesheet-tasks/source.js"></script>
+<script>
+  if (document.getElementById('box').getBoundingClientRect().width !== 360) throw Error('inline CSS dependency');
+  stylesheetSeen['inline-css'] = 1;
+</script>
+<div id="tail">Blocking, deferred, async and inline dependencies</div>

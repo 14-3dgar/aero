@@ -1,0 +1,11 @@
+<!doctype html><title>Specificity, then source order, decides the winner</title>
+<link rel=match href=green-square-ref.html>
+<style>
+  body { margin: 0 }
+  div { width: 100px; height: 100px; background: red }
+  #box.a { background: green }
+  .a.b { background: red }
+  div.a { background: red }
+  #box { background: red }
+</style>
+<div id=box class="a b"></div>

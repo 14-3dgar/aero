@@ -1,0 +1,11 @@
+<!doctype html><title>Media queries evaluate against the 400x300 reftest viewport</title>
+<link rel=match href=green-square-ref.html>
+<style>
+  body { margin: 0 }
+  div { width: 100px; height: 100px; background: red }
+  @media (min-width: 300px) and (max-width: 500px) { div { background: green } }
+  @media (min-width: 501px) { div { background: red } }
+  @media print { div { background: red } }
+  @media not screen { div { background: red } }
+</style>
+<div></div>

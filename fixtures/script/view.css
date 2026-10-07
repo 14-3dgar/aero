@@ -1,0 +1,6 @@
+@import 'view-import.css';
+body {font:18px sans-serif; padding:24px}
+#result {padding:20px; background:#e0f4ea}
+#wide, #narrow {padding:12px; margin-top:8px; background:#ececf0}
+#narrow {display:none}
+@media (max-width:500px) {#wide {display:none} #narrow {display:block}}

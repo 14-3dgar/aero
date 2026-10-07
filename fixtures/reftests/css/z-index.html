@@ -1,0 +1,14 @@
+<!doctype html><title>Stacking order: z-index, positioned after in-flow, negative z under content</title>
+<link rel=match href=z-index-ref.html>
+<style>
+  body { margin: 0 }
+  .ctx { position: relative; z-index: 0; width: 200px; height: 100px; background: white }
+  .a { position: absolute; left: 0; top: 0; width: 100px; height: 100px; background: navy; z-index: 2 }
+  .b { position: absolute; left: 50px; top: 0; width: 100px; height: 100px; background: green; z-index: 1 }
+  .neg { position: absolute; left: 150px; top: 0; width: 50px; height: 100px; background: red; z-index: -1 }
+  .flow { margin-left: 150px; width: 50px; height: 100px; background: green }
+  .rel { position: relative; top: -100px; left: 100px; width: 20px; height: 20px; background: navy }
+  .static-after { margin-top: -120px; margin-left: 100px; width: 20px; height: 20px; background: red }
+</style>
+<div class=ctx><div class=a></div><div class=b></div><div class=neg></div><div class=flow></div></div>
+<div class=rel></div><div class=static-after></div>

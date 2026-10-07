@@ -1,0 +1,115 @@
+/* Aero user-agent stylesheet: a subset of the HTML Standard's rendering section
+   (https://html.spec.whatwg.org/multipage/rendering.html). */
+
+[hidden], area, base, basefont, datalist, head, link, meta, noembed,
+noframes, noscript, param, rp, script, style, template, title { display: none; }
+
+html, address, blockquote, body, center, dialog, div, figure, figcaption,
+footer, form, header, hr, legend, listing, main, p, plaintext, pre, search,
+xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section,
+dir, dd, dl, dt, menu, ol, ul, details, summary, fieldset, optgroup { display: block; }
+
+li { display: list-item; }
+summary { display: list-item; list-style-type: disclosure-closed; }
+details[open] > summary { list-style-type: disclosure-open; }
+details:not([open]) > :not(summary:first-of-type) { display: none; }
+
+table { display: table; box-sizing: border-box; border-spacing: 2px; border-collapse: separate; text-indent: initial; }
+caption { display: table-caption; text-align: center; }
+colgroup { display: table-column-group; }
+col { display: table-column; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: bold; text-align: center; }
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+
+input, select, button, textarea { display: inline-block; }
+img, video, canvas, iframe, embed, object, svg { display: inline; }
+ruby { display: ruby; }
+
+html { color: black; }
+body { margin: 8px; }
+
+blockquote, figure, listing, p, plaintext, pre, xmp, dl, menu, dir, ol, ul { margin-top: 1em; margin-bottom: 1em; }
+blockquote, figure { margin-left: 40px; margin-right: 40px; }
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; }
+ol { list-style-type: decimal; }
+dir dir, dir menu, dir ul, menu dir, menu menu, menu ul, ol dir, ol menu, ol ul, ul dir, ul menu, ul ul { list-style-type: circle; }
+dir dir dir, dir dir menu, dir dir ul, dir menu dir, dir menu menu, dir menu ul, dir ol dir, dir ol menu, dir ol ul,
+dir ul dir, dir ul menu, dir ul ul, menu dir dir, menu dir menu, menu dir ul, menu menu dir, menu menu menu,
+menu menu ul, menu ol dir, menu ol menu, menu ol ul, menu ul dir, menu ul menu, menu ul ul, ol dir dir, ol dir menu,
+ol dir ul, ol menu dir, ol menu menu, ol menu ul, ol ol dir, ol ol menu, ol ol ul, ol ul dir, ol ul menu, ol ul ul,
+ul dir dir, ul dir menu, ul dir ul, ul menu dir, ul menu menu, ul menu ul, ul ol dir, ul ol menu, ul ol ul, ul ul dir,
+ul ul menu, ul ul ul { list-style-type: square; }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-top: 0; margin-bottom: 0; }
+
+h1 { margin-top: 0.67em; margin-bottom: 0.67em; font-size: 2em; }
+h2 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.5em; }
+h3 { margin-top: 1em; margin-bottom: 1em; font-size: 1.17em; }
+h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1em; }
+h5 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; }
+h6 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; }
+h1, h2, h3, h4, h5, h6 { font-weight: bold; }
+:is(article, aside, nav, section) h1 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.5em; }
+:is(article, aside, nav, section) :is(article, aside, nav, section) h1 { margin-top: 1em; margin-bottom: 1em; font-size: 1.17em; }
+
+hr { color: gray; border-style: inset; border-width: 1px; margin: 0.5em auto; overflow: hidden; }
+fieldset { margin-left: 2px; margin-right: 2px; border: groove 2px ThreeDFace; padding: 0.35em 0.75em 0.625em; }
+legend { padding-left: 2px; padding-right: 2px; }
+
+address, cite, dfn, em, i, var { font-style: italic; }
+b, strong { font-weight: bolder; }
+code, kbd, samp, tt { font-family: monospace; }
+listing, plaintext, pre, xmp { font-family: monospace; white-space: pre; }
+textarea { white-space: pre-wrap; }
+big { font-size: larger; }
+small { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
+sub, sup { font-size: smaller; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+center { text-align: center; }
+nobr { white-space: nowrap; }
+mark { background-color: yellow; color: black; }
+abbr[title], acronym[title] { text-decoration: dotted underline; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+
+:link { color: #0000EE; }
+:visited { color: #551A8B; }
+:link, :visited { text-decoration: underline; }
+a:link:active, a:visited:active { color: #FF0000; }
+
+input, textarea, select { color: black; background-color: white; border: 1px solid #767676; border-radius: 2px; padding: 1px 2px; }
+button, input[type=submit i], input[type=reset i], input[type=button i], input[type=file i] {
+  color: black; background-color: #efefef; border: 1px solid #767676; border-radius: 2px; padding: 1px 6px; text-align: center;
+}
+input[type=checkbox i], input[type=radio i] {
+  box-sizing: border-box; width: 13px; height: 13px; padding: 0; margin: 3px 3px 3px 4px; background-color: white;
+}
+input[type=radio i] { border-radius: 50%; }
+input[type=hidden i] { display: none; }
+input, select, button, textarea { font-size: 13.333px; font-family: sans-serif; white-space: pre; }
+textarea { white-space: pre-wrap; font-family: monospace; }
+input:not([type=image i]), textarea { overflow: clip !important; }
+select { padding-right: 20px; }
+input:disabled, textarea:disabled, select:disabled {
+  color: rgb(84, 84, 84); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3);
+}
+button:disabled, input[type=submit i]:disabled, input[type=reset i]:disabled, input[type=button i]:disabled, input[type=file i]:disabled {
+  color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3);
+}
+:focus-visible { outline: 2px solid #101010; }
+
+/* Directionality (HTML §15.3.4). `dir=auto` is not resolved yet. */
+[dir] { unicode-bidi: isolate; }
+[dir=ltr i] { direction: ltr; }
+[dir=rtl i] { direction: rtl; }
+bdi { unicode-bidi: isolate; }
+bdo { unicode-bidi: isolate-override; }

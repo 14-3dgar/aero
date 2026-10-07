@@ -1,0 +1,31 @@
+<!doctype html>
+<title>Tables</title>
+<style>
+  body { font-family: sans-serif; }
+  table.data { border-collapse: collapse; margin: 16px 0; }
+  .data th, .data td { border: 1px solid #999; padding: 4px 8px; }
+  .data thead tr { background: #1f2a44; color: white; }
+  .data tbody tr:nth-child(even) { background: #eef; }
+  .num { text-align: right; }
+  caption { font-weight: bold; padding: 4px; }
+</style>
+<h2>Browser engines</h2>
+<table class="data">
+  <caption>Rendering engines and their scripting VMs</caption>
+  <thead><tr><th>Engine</th><th>Language</th><th>JS VM</th><th class="num">First release</th></tr></thead>
+  <tbody>
+    <tr><td>Blink</td><td>C++</td><td>V8</td><td class="num">2013</td></tr>
+    <tr><td>Gecko</td><td>C++ / Rust</td><td>SpiderMonkey</td><td class="num">1997</td></tr>
+    <tr><td>WebKit</td><td>C++</td><td>JavaScriptCore</td><td class="num">2001</td></tr>
+    <tr><td>Aero</td><td>Rust</td><td>SpiderMonkey (planned)</td><td class="num">2026</td></tr>
+  </tbody>
+</table>
+<table border="1" cellpadding="6" cellspacing="0" width="400">
+  <tr><td rowspan="2" valign="top">Rowspan cell spanning two rows</td><td colspan="2" align="center">Colspan header</td></tr>
+  <tr><td>Left</td><td bgcolor="#ffeeaa">Right with a longer piece of text that wraps</td></tr>
+  <tr><td colspan="3">A full-width footer row</td></tr>
+</table>
+<table cellspacing="0" cellpadding="0" width="100%" style="margin-top:16px"><tr>
+  <td style="background:#ff6600;padding:2px"><b>Hacker-style</b> <a href="#">new</a> | <a href="#">past</a> | <a href="#">comments</a></td>
+  <td style="background:#ff6600;text-align:right;padding:2px"><a href="#">login</a></td>
+</tr></table>

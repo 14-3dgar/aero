@@ -1,0 +1,10 @@
+<!doctype html><title>Absolutely positioned boxes use the nearest positioned ancestor's padding box</title>
+<link rel=match href=absolute-position-ref.html>
+<style>
+  body { margin: 0 }
+  .cb { position: relative; width: 200px; height: 100px; background: navy; margin-left: 50px }
+  .br { position: absolute; right: 10px; bottom: 10px; width: 50px; height: 20px; background: green }
+  .stretch { position: absolute; left: 10px; right: 120px; top: 10px; bottom: 10px; background: green }
+  .static { height: 10px; background: white; width: 20px }
+</style>
+<div class=cb><div class=static></div><div class=br></div><div class=stretch></div></div>

@@ -1,0 +1,10 @@
+<!doctype html><title>Grid: fixed and fr columns, gaps, auto-placement, spans</title>
+<link rel=match href=grid-tracks-ref.html>
+<style>
+  body { margin: 0 }
+  .g { display: grid; width: 300px; grid-template-columns: 100px 1fr 2fr; grid-auto-rows: 20px; gap: 10px 0 }
+  .g div { background: green }
+  .g .n { background: navy }
+  .g .wide { grid-column: span 2; background: navy }
+</style>
+<div class=g><div></div><div class=n></div><div></div><div class=wide></div><div></div></div>

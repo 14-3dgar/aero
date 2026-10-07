@@ -1,0 +1,88 @@
+const styleSlots = new WeakMap(), styleWrappers = new WeakMap();
+const cssString = String, cssNumber = Number;
+const cssText = value => {
+  if (typeof value === 'symbol') throw new TypeError('cannot convert a symbol to CSSOMString');
+  return value === null ? '' : cssString(value);
+};
+const cssName = value => {
+  if (typeof value === 'symbol') throw new TypeError('cannot convert a symbol to CSSOMString');
+  return cssString(value);
+};
+const styleHandle = object => {
+  if (!styleSlots.has(object)) throw new TypeError('Illegal invocation');
+  return styleSlots.get(object);
+};
+const styleNames = slot => slot.computed ? call('computedNames', slot.handle, slot.pseudo) : call('cssNames', slot.handle);
+const styleValue = (slot, property) => slot.computed ? call('computedResolved', slot.handle, slot.pseudo, property) : call('cssGet', slot.handle, property);
+const styleWritable = slot => {
+  if (slot.computed) throw new DOMException('Computed styles are read-only', 'NoModificationAllowedError');
+};
+class CSSStyleDeclaration {
+  constructor() { throw new TypeError('Illegal constructor'); }
+  get cssText() { const slot = styleHandle(this); return slot.computed ? '' : call('cssText', slot.handle); }
+  set cssText(value) { const slot = styleHandle(this), text = cssText(value); styleWritable(slot); call('cssText', slot.handle, text); }
+  get length() { return styleNames(styleHandle(this)).length; }
+  get parentRule() { styleHandle(this); return null; }
+  item(index) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected an index'); const at = +index >>> 0; return styleNames(slot)[at] ?? ''; }
+  getPropertyValue(property) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected a property'); return styleValue(slot, cssName(property)); }
+  getPropertyPriority(property) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected a property'); const name = cssName(property); return slot.computed ? '' : call('cssPriority', slot.handle, name); }
+  setProperty(property, value, priority = '') { const slot = styleHandle(this); if (arguments.length < 2) throw new TypeError('expected property and value'); const name = cssName(property), text = cssText(value), importance = cssText(priority); styleWritable(slot); call('cssSet', slot.handle, name, text, importance); }
+  removeProperty(property) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected a property'); const name = cssName(property); styleWritable(slot); return call('cssRemove', slot.handle, name); }
+  *[Symbol.iterator]() { const slot = styleHandle(this); let index = 0; while (index < styleNames(slot).length) yield styleNames(slot)[index++]; }
+}
+class CSSStyleProperties extends CSSStyleDeclaration {}
+const cssAccessors = (attribute, property) => {
+  Object.defineProperty(CSSStyleProperties.prototype, attribute, {
+    get() { return styleValue(styleHandle(this), property); },
+    set(value) { const slot = styleHandle(this), text = cssText(value); styleWritable(slot); call('cssSet', slot.handle, property, text, ''); },
+    configurable: true, enumerable: true
+  });
+};
+for (const property of call('cssProperties')) {
+  cssAccessors(property, property);
+  const camel = property.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+  if (camel !== property) cssAccessors(camel, property);
+  if (property.startsWith('-webkit-')) cssAccessors('webkit' + camel.slice('Webkit'.length), property);
+}
+cssAccessors('cssFloat', 'float');
+Object.defineProperty(CSSStyleDeclaration.prototype, Symbol.toStringTag, {value: 'CSSStyleDeclaration', configurable: true});
+const styleIndex = key => typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) && cssNumber(key) < 4294967295;
+const declarationFor = slot => {
+  const target = Object.create(CSSStyleProperties.prototype);
+  const proxy = new Proxy(target, {
+    get(target, key, receiver) {
+      if (styleIndex(key)) return styleNames(slot)[cssNumber(key)];
+      return Reflect.get(target, key, receiver);
+    },
+    set(target, key, value, receiver) {
+      if (styleIndex(key)) return false;
+      return Reflect.set(target, key, value, receiver);
+    },
+    has(target, key) { return styleIndex(key) ? cssNumber(key) < styleNames(slot).length : Reflect.has(target, key); },
+    ownKeys(target) { return [...styleNames(slot).map((_, i) => cssString(i)), ...Reflect.ownKeys(target)]; },
+    getOwnPropertyDescriptor(target, key) {
+      if (styleIndex(key)) {
+        const value = styleNames(slot)[cssNumber(key)];
+        return value === undefined ? undefined : {value, writable: false, enumerable: true, configurable: true};
+      }
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    defineProperty(target, key, descriptor) { return styleIndex(key) ? false : Reflect.defineProperty(target, key, descriptor); },
+    deleteProperty(target, key) { return styleIndex(key) ? false : Reflect.deleteProperty(target, key); },
+    preventExtensions() { return false; }
+  });
+  styleSlots.set(target, slot); styleSlots.set(proxy, slot);
+  return proxy;
+};
+const styleFor = node => {
+  if (!styleWrappers.has(node)) styleWrappers.set(node, declarationFor({handle: id(node), computed: false}));
+  return styleWrappers.get(node);
+};
+function getComputedStyle(element, pseudoElt = null) {
+  if (!arguments.length) throw new TypeError('expected an Element');
+  const handle = id(element);
+  if (call('describe', handle).type !== 1) throw new TypeError('expected an Element');
+  const pseudo = pseudoElt == null ? '' : cssName(pseudoElt);
+  return declarationFor({handle, computed: true, pseudo});
+}
+Object.assign(globalThis, {CSSStyleDeclaration, CSSStyleProperties, getComputedStyle});

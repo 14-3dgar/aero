@@ -1,0 +1,17 @@
+<!doctype html><title>justify-content, align-items, auto margins and gap</title>
+<link rel=match href=flex-justify-align-ref.html>
+<style>
+  body { margin: 0 }
+  .c { display: flex; width: 300px; height: 40px; background: white }
+  .c div { width: 50px; height: 20px; background: green }
+  .between { justify-content: space-between }
+  .center { justify-content: center; align-items: center }
+  .end { justify-content: flex-end; align-items: flex-end; gap: 10px }
+  .auto div:last-child { margin-left: auto; background: navy }
+  .stretch div { height: auto }
+</style>
+<div class="c between"><div></div><div></div><div></div></div>
+<div class="c center"><div></div></div>
+<div class="c end"><div></div><div></div></div>
+<div class="c auto"><div></div><div></div></div>
+<div class="c stretch"><div></div></div>
