@@ -162,7 +162,7 @@ pub fn parse_track_list<'i>(input: &mut Parser<'i>) -> ParseResult<SpecifiedTrac
                     tracks.push(t);
                     names.push(parse_line_names(i));
                 }
-                if tracks.is_empty() {
+                if tracks.is_empty() || tracks.len() > MAX_GRID_LINES as usize {
                     return Err(err());
                 }
                 Ok((count, tracks, names))
@@ -182,7 +182,8 @@ pub fn parse_track_list<'i>(input: &mut Parser<'i>) -> ParseResult<SpecifiedTrac
                     pending_names = Vec::new();
                 }
                 n => {
-                    for _ in 0..n.min(10_000) {
+                    let room = (MAX_GRID_LINES as usize).saturating_sub(list.tracks.len());
+                    for _ in 0..n.min(room / tracks.len()) {
                         for (k, t) in tracks.iter().enumerate() {
                             let mut here = std::mem::take(&mut pending_names);
                             here.extend(names[k].iter().cloned());
@@ -194,8 +195,10 @@ pub fn parse_track_list<'i>(input: &mut Parser<'i>) -> ParseResult<SpecifiedTrac
                 }
             }
         } else if let Ok(t) = input.try_parse(parse_track_size) {
-            list.names.push(std::mem::take(&mut pending_names));
-            list.tracks.push(t);
+            if list.tracks.len() < MAX_GRID_LINES as usize {
+                list.names.push(std::mem::take(&mut pending_names));
+                list.tracks.push(t);
+            }
         } else {
             break;
         }
@@ -330,6 +333,11 @@ pub fn parse_template_areas<'i>(input: &mut Parser<'i>) -> ParseResult<TemplateA
     })
 }
 
+/// Line numbers and spans are clamped to this many lines, and track lists keep
+/// at most this many tracks (as Firefox does), so values such as
+/// `span 2000000000` cannot make layout allocate for billions of tracks.
+pub const MAX_GRID_LINES: i32 = 10_000;
+
 /// `grid-row-start` and friends.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridLine {
@@ -372,9 +380,9 @@ pub fn parse_grid_line<'i>(input: &mut Parser<'i>) -> ParseResult<GridLine> {
     let span = span || input.try_parse(|i| i.expect_ident_matching("span")).is_ok();
     Ok(match (span, number, name) {
         (true, n, name) if n.is_some() || name.is_some() => {
-            GridLine::Span(n.unwrap_or(1) as u32, name)
+            GridLine::Span(n.unwrap_or(1).min(MAX_GRID_LINES) as u32, name)
         }
-        (false, Some(n), name) => GridLine::Line(n, name),
+        (false, Some(n), name) => GridLine::Line(n.clamp(-MAX_GRID_LINES, MAX_GRID_LINES), name),
         (false, None, Some(name)) => GridLine::Ident(name),
         _ => return Err(err()),
     })
@@ -455,5 +463,21 @@ mod tests {
         assert_eq!(line("main"), Some(GridLine::Ident("main".into())));
         assert_eq!(line("2 col"), Some(GridLine::Line(2, Some("col".into()))));
         assert_eq!(line("0"), None);
+    }
+
+    #[test]
+    fn huge_line_numbers_spans_and_repeats_are_clamped() {
+        let line = |css: &str| parse_grid_line(&mut Parser::new(css)).ok();
+        assert_eq!(line("span 2000000000"), Some(GridLine::Span(10_000, None)));
+        assert_eq!(
+            line("2000000000 a"),
+            Some(GridLine::Line(10_000, Some("a".into())))
+        );
+        assert_eq!(line("-2000000000"), Some(GridLine::Line(-10_000, None)));
+        let t = tracks("repeat(2000000000, 1px 2px) repeat(9999, 3px) 4px");
+        assert_eq!(t.tracks.len(), MAX_GRID_LINES as usize);
+        assert_eq!(t.names.len(), t.tracks.len() + 1);
+        let css = format!("repeat(3, {})", "1px ".repeat(20_000));
+        assert!(parse_track_list(&mut Parser::new(&css)).is_err());
     }
 }

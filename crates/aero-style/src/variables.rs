@@ -44,6 +44,20 @@ pub fn substitute(css: &str, lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>) -
 
 const MAX_DEPTH: usize = 32;
 
+/// Longest value `var()` substitution may produce. References can multiply
+/// (ten variables that each use the previous one ten times expand to 10^10
+/// bytes), so a longer result is invalid at computed-value time, as in Chrome.
+pub const MAX_SUBSTITUTED_BYTES: usize = 2 << 20;
+
+/// Appends `text` to a substitution result unless that makes it too long.
+fn push_bounded(out: &mut String, text: &str) -> Result<(), ParseError<()>> {
+    if out.len() + text.len() > MAX_SUBSTITUTED_BYTES {
+        return Err(crate::values::err());
+    }
+    out.push_str(text);
+    Ok(())
+}
+
 fn substitute_block<'i>(
     input: &mut Parser<'i>,
     lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
@@ -78,6 +92,9 @@ fn substitute_block<'i>(
                         None
                     };
                     match (found, fallback) {
+                        (Some(v), _) if v.len() > MAX_SUBSTITUTED_BYTES => {
+                            Err(crate::values::err())
+                        }
                         (Some(v), _) => Ok(v.to_string()),
                         (None, Some(f)) => {
                             let mut nested = Parser::new(&f);
@@ -89,15 +106,15 @@ fn substitute_block<'i>(
                     }
                 })?;
                 // Comments keep substituted tokens from merging with their neighbours.
-                out.push_str("/**/");
-                out.push_str(value.trim());
-                out.push_str("/**/");
+                push_bounded(out, "/**/")?;
+                push_bounded(out, value.trim())?;
+                push_bounded(out, "/**/")?;
             }
             Token::Function(_)
             | Token::ParenthesisBlock
             | Token::SquareBracketBlock
             | Token::CurlyBracketBlock => {
-                out.push_str(input.slice_from(start));
+                push_bounded(out, input.slice_from(start))?;
                 let closing = match token {
                     Token::SquareBracketBlock => ']',
                     Token::CurlyBracketBlock => '}',
@@ -106,7 +123,7 @@ fn substitute_block<'i>(
                 input.parse_nested_block(|i| substitute_block(i, lookup, out, depth + 1))?;
                 out.push(closing);
             }
-            _ => out.push_str(input.slice_from(start)),
+            _ => push_bounded(out, input.slice_from(start))?,
         }
     }
 }

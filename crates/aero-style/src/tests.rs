@@ -1351,3 +1351,200 @@ fn shadow_selectors_parse() {
         assert!(sheet.rules.is_empty(), "{selector} is invalid");
     }
 }
+
+/// Runs `f` on a thread with a 2 MB stack, the size of the style and live-page threads.
+fn on_small_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(f)
+        .expect("spawn")
+        .join()
+        .expect("no panic");
+}
+
+/// `open` × n, then `inner`, then `close` × n.
+fn nest(open: &str, inner: &str, close: &str, n: usize) -> String {
+    format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+}
+
+/// cssparser caps block nesting at 75 per parser, which bounds recursion; these
+/// also cover what grows with depth on top of that: nested rules copying their
+/// parent selectors for each `&` (doubling per level) and selector analyses
+/// that visit nested `:is()` arguments more than once (exponential in depth).
+#[test]
+fn deeply_nested_css_parses_and_styles_quickly_on_a_small_stack() {
+    on_small_stack(|| {
+        let n = 20_000;
+        let sheets = [
+            nest("@media all { ", "a { color: red }", " }", n),
+            nest("@supports (color: red) { ", "a { color: red }", " }", n),
+            nest("@layer { ", "a { color: red }", " }", n),
+            nest(
+                "@container (min-width: 1px) { ",
+                "a { color: red }",
+                " }",
+                n,
+            ),
+            nest("a { ", "color: red", " }", n),
+            nest("a { @media all { ", "color: red", " } }", n),
+            // Each `&` copies the parent selectors: the size doubles per level.
+            format!("a, b {{ {} }}", nest("& & { ", "color: red", " }", n)),
+            format!(
+                "a {{ {} }}",
+                nest(":is(&, &) :is(&, &) { ", "color: red", " }", n)
+            ),
+            format!(".a {{ width: {} }}", nest("calc(", "1px", ")", n)),
+            format!(".a {{ width: calc({}) }}", nest("(", "1px", ")", n)),
+            format!("{} {{ color: red }}", nest(":not(", "a", ")", n)),
+            format!("{} {{ color: red }}", nest(":is(", "a", ")", n)),
+            format!(":has({}) {{ color: red }}", nest(":where(", "a", ")", n)),
+            format!(
+                "@media {} {{ a {{ color: red }} }}",
+                nest("not (", "(min-width: 1px)", ")", n)
+            ),
+            format!(
+                "@supports {} {{ a {{ color: red }} }}",
+                nest("(", "color: red", ")", n)
+            ),
+            format!(
+                "@supports {} {{ a {{ color: red }} }}",
+                nest("not (", "color: red", ")", n)
+            ),
+            format!(
+                ".a {{ color: {} }}",
+                nest("light-dark(", "red, blue", ", red)", n)
+            ),
+            format!(".a {{ width: var(--x, {}) }}", nest("(", "", ")", n)),
+            format!(".a {{ --x: {}; width: var(--x) }}", nest("(", "", ")", n)),
+            format!(".a {{ --x: {}; }}", nest("[", "", "]", n)),
+        ];
+        let (t, ids) = sample();
+        for (i, css) in sheets.iter().enumerate() {
+            let started = std::time::Instant::now();
+            // Also spread over parallel-parse parts (sheets of 64 KB and more).
+            let css = format!("{}{css}", "b { color: blue }\n".repeat(4000));
+            let mut s = author(&css);
+            let styles = s.style_tree(t.el(ids[0]), |_| Vec::new());
+            assert!(styles.get(t.el(ids[2])).is_some());
+            let (declarations, _) = parse_style_attribute(&css[css.len() - 2000..]);
+            drop(declarations);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "case {i}: {elapsed:?}"
+            );
+        }
+        // Shallow nesting still works.
+        let sheet = Stylesheet::parse(&nest("@media all { ", "a { color: red }", " }", 20));
+        let mut rules = 0;
+        sheet.for_each_rule(&Device::default(), |_| rules += 1);
+        assert_eq!(rules, 1);
+        let mut s = author(&format!(
+            "div {{ width: calc({}) }} {} {{ height: 3px }}",
+            nest("(", "2px", ")", 40),
+            nest(":is(", "div", ")", 40)
+        ));
+        let styles = s.style_tree(t.el(ids[0]), |_| Vec::new());
+        let div = styles.get(t.el(ids[2])).unwrap();
+        assert_eq!(
+            div.width,
+            ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(2.0))
+        );
+        assert_eq!(
+            div.height,
+            ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(3.0))
+        );
+    });
+}
+
+#[test]
+fn var_expansion_is_bounded() {
+    // --v(i+1) uses --v(i) ten times: --v10 would be 10^10 times --v0.
+    let mut css = String::from(":root { --v0: xxxxxxxxxx;");
+    for i in 0..10 {
+        css += &format!(" --v{}: {};", i + 1, format!("var(--v{i}) ").repeat(10));
+    }
+    css += " } div { width: var(--v10, 5px); height: var(--v3, 1px); margin-top: var(--v10) }";
+    let (t, ids) = sample();
+    let started = std::time::Instant::now();
+    let mut s = author(&css);
+    let styles = s.style_tree(t.el(ids[0]), |_| Vec::new());
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let div = styles.get(t.el(ids[2])).unwrap();
+    // --v10 is too long, so it is the guaranteed-invalid value and the fallback
+    // applies; --v3 (10^4 x's) is valid but no length, so height is initial.
+    assert_eq!(
+        div.width,
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(5.0))
+    );
+    assert_eq!(div.height, ComputedSize::Auto);
+    assert_eq!(
+        div.margin[TOP],
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(0.0))
+    );
+    let root = styles.get(t.el(ids[0])).unwrap();
+    let sizes = |name: &str| {
+        root.custom_properties
+            .as_ref()
+            .and_then(|c| c.get(name))
+            .map(|v| v.len())
+    };
+    assert!(sizes("--v5").is_some_and(|n| n > 1_000_000));
+    assert_eq!(sizes("--v7"), None);
+    assert_eq!(sizes("--v10"), None);
+}
+
+#[test]
+fn huge_and_infinite_lengths_compute_to_finite_values() {
+    let (t, ids) = sample();
+    let mut s = author(
+        "div { width: 1e39px; height: -1e39px; margin-left: 1e30em; padding-top: 1e39%; \
+           line-height: 1e39; letter-spacing: 1e39px; flex-grow: 1e39; font-size: 1e39px; \
+           min-width: calc(1e39px - 1e39px); max-width: calc(1e39px * 1e39); \
+           border-top: 1e39px solid; box-shadow: 0 0 1e39px 1e39px red; aspect-ratio: 1e30 / 1e-30; \
+           transform: scale(1e39) rotate(1e39deg) matrix(1e39, 0, 0, 1e39, 1e39, 0) }\n\
+         p { font-size: 1e30em; line-height: 1e30; width: 1e30% }",
+    );
+    let styles = s.style_tree(t.el(ids[0]), |_| Vec::new());
+    let max = crate::values::MAX_PX;
+    let finite = |v: f32| v.is_finite() && v.abs() <= max;
+    let size = |v: ComputedSize| match v {
+        ComputedSize::LengthPercentage(lp) => lp.resolve(1e30),
+        _ => 0.0,
+    };
+    for i in [2, 3] {
+        let e = styles.get(t.el(ids[i])).unwrap();
+        for v in [
+            size(e.width),
+            size(e.height),
+            size(e.min_width),
+            size(e.max_width),
+            size(e.margin[LEFT]),
+            e.padding[TOP].resolve(1e30),
+            e.used_line_height(),
+            e.letter_spacing,
+            e.flex_grow,
+            e.font_size,
+            e.border_width[TOP],
+        ] {
+            assert!(finite(v), "{v} in element {i}");
+        }
+        for shadow in e.box_shadow.iter() {
+            assert!([shadow.blur, shadow.spread].into_iter().all(finite));
+        }
+        if let (_, Some(ratio)) = e.aspect_ratio {
+            assert!(finite(ratio) && ratio > 0.0);
+        }
+        let m = crate::transform::to_matrix(&e.transform, 1e30, 1e30);
+        assert!(m.into_iter().all(finite), "{m:?}");
+    }
+    let div = styles.get(t.el(ids[2])).unwrap();
+    assert_eq!(
+        div.width,
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(max))
+    );
+    assert_eq!(
+        div.min_width,
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(0.0))
+    );
+}

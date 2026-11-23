@@ -67,8 +67,8 @@ impl ComputedLineHeight {
     /// Used line height in px; `normal` uses 1.2 until font metrics are available here.
     pub fn resolve(self, font_size: f32) -> f32 {
         match self {
-            Self::Normal => font_size * 1.2,
-            Self::Number(n) => font_size * n,
+            Self::Normal => crate::values::finite_px(font_size * 1.2),
+            Self::Number(n) => crate::values::finite_px(font_size * n),
             Self::Px(px) => px,
         }
     }
@@ -1338,7 +1338,9 @@ fn apply_value(
         (L::LineHeight, Value::LineHeight(v)) => {
             style.line_height = match *v {
                 LineHeight::Normal => ComputedLineHeight::Normal,
-                LineHeight::Number(n) => ComputedLineHeight::Number(n),
+                LineHeight::Number(n) => {
+                    ComputedLineHeight::Number(crate::values::finite_number(n))
+                }
                 LineHeight::LengthPercentage(lp) => {
                     ComputedLineHeight::Px(lp.compute(cx).resolve(style.font_size))
                 }
@@ -1403,8 +1405,8 @@ fn apply_value(
         (L::AlignItems, Value::Alignment(v)) => style.align_items = *v,
         (L::AlignSelf, Value::Alignment(v)) => style.align_self = *v,
         (L::AlignContent, Value::Alignment(v)) => style.align_content = *v,
-        (L::FlexGrow, Value::Number(v)) => style.flex_grow = *v,
-        (L::FlexShrink, Value::Number(v)) => style.flex_shrink = *v,
+        (L::FlexGrow, Value::Number(v)) => style.flex_grow = crate::values::finite_number(*v),
+        (L::FlexShrink, Value::Number(v)) => style.flex_shrink = crate::values::finite_number(*v),
         (L::FlexBasis, Value::FlexBasis(v)) => {
             style.flex_basis = match v {
                 FlexBasis::Auto => ComputedFlexBasis::Auto,
@@ -1535,7 +1537,12 @@ fn apply_value(
         (L::Transform, Value::Transform(t)) => {
             style.transform = Arc::new(crate::transform::compute(t, cx))
         }
-        (L::AspectRatio, Value::AspectRatio(auto, ratio)) => style.aspect_ratio = (*auto, *ratio),
+        (L::AspectRatio, Value::AspectRatio(auto, ratio)) => {
+            // `1e30 / 1e-30` is infinite in f32; keep ratios within the length range.
+            let max = crate::values::MAX_PX;
+            let ratio = ratio.filter(|r| *r > 0.0).map(|r| r.clamp(1.0 / max, max));
+            style.aspect_ratio = (*auto, ratio)
+        }
         (L::ObjectFit, Value::ObjectFit(v)) => style.object_fit = *v,
         (L::ObjectPosition, Value::BackgroundPosition(x, y)) => {
             style.object_position = (x.compute(cx), y.compute(cx))

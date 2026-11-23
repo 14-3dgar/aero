@@ -1,6 +1,7 @@
 //! CSS Transforms: 2D transform functions (3D functions are flattened to 2D).
 use crate::values::{
-    ComputedLengthPercentage, LengthContext, LengthPercentage, ParseResult, err, parse_length,
+    ComputedLengthPercentage, LengthContext, LengthPercentage, ParseResult, err, finite_number,
+    parse_length,
 };
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 
@@ -162,10 +163,10 @@ pub fn compute(list: &SpecifiedTransform, cx: &LengthContext) -> ComputedTransfo
     list.iter()
         .map(|f| match *f {
             TransformFn::Translate(x, y) => TransformFn::Translate(x.compute(cx), y.compute(cx)),
-            TransformFn::Scale(x, y) => TransformFn::Scale(x, y),
-            TransformFn::Rotate(a) => TransformFn::Rotate(a),
-            TransformFn::Skew(x, y) => TransformFn::Skew(x, y),
-            TransformFn::Matrix(m) => TransformFn::Matrix(m),
+            TransformFn::Scale(x, y) => TransformFn::Scale(finite_number(x), finite_number(y)),
+            TransformFn::Rotate(a) => TransformFn::Rotate(finite_number(a)),
+            TransformFn::Skew(x, y) => TransformFn::Skew(finite_number(x), finite_number(y)),
+            TransformFn::Matrix(m) => TransformFn::Matrix(m.map(finite_number)),
         })
         .collect()
 }
@@ -197,7 +198,8 @@ pub fn to_matrix(list: &ComputedTransform, width: f32, height: f32) -> Matrix {
             TransformFn::Skew(x, y) => [1.0, y.tan(), x.tan(), 1.0, 0.0, 0.0],
             TransformFn::Matrix(mm) => mm,
         };
-        m = multiply(m, n);
+        // Products of large factors overflow; layout and raster need finite matrices.
+        m = multiply(m, n.map(finite_number)).map(finite_number);
     }
     m
 }

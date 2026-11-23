@@ -285,7 +285,7 @@ impl Length {
     pub fn to_px(self, cx: &LengthContext) -> f32 {
         use LengthUnit::*;
         let v = self.value;
-        match self.unit {
+        finite_px(match self.unit {
             Px => v,
             Em => v * cx.font_size,
             Rem => v * cx.root_font_size,
@@ -302,8 +302,27 @@ impl Length {
             Cm => v * 96.0 / 2.54,
             Mm => v * 96.0 / 25.4,
             Q => v * 96.0 / 101.6,
-        }
+        })
     }
+}
+
+/// Largest magnitude of a computed length in px: about Chrome's layout range
+/// (2^25 px). Larger lengths (`1e39px` is infinite in f32) clamp to it, so layout
+/// only ever sees finite values.
+pub const MAX_PX: f32 = 33_554_428.0;
+
+/// `v` clamped to ±[`MAX_PX`]; NaN (`calc(1e39px - 1e39px)`) becomes 0.
+pub fn finite_px(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-MAX_PX, MAX_PX)
+    }
+}
+
+/// Unitless numbers (`flex-grow`, `line-height: 2`, transform factors) clamp to the same finite range.
+pub fn finite_number(v: f32) -> f32 {
+    finite_px(v)
 }
 
 /// Parses a `<length>`; unitless zero is accepted.
@@ -347,7 +366,7 @@ impl LengthPercentage {
     pub fn compute(self, cx: &LengthContext) -> ComputedLengthPercentage {
         match self {
             Self::Length(l) => ComputedLengthPercentage::Px(l.to_px(cx)),
-            Self::Percent(p) => ComputedLengthPercentage::Percent(p),
+            Self::Percent(p) => ComputedLengthPercentage::Percent(finite_px(p)),
             Self::Calc(c) => c.compute(cx),
         }
     }
@@ -417,10 +436,10 @@ impl SpecifiedLinear {
             .zip(self.0)
             .filter(|(_, k)| *k != 0.0)
             .map(|(u, k)| Length { value: k, unit: *u }.to_px(cx))
-            .sum();
+            .sum::<f32>();
         Linear {
-            px,
-            percent: self.0[PERCENT],
+            px: finite_px(px),
+            percent: finite_px(self.0[PERCENT]),
         }
     }
 }
@@ -651,7 +670,7 @@ impl ComputedCalc {
         if let Some(min) = self.min {
             v = v.max(min.resolve(basis));
         }
-        v
+        finite_px(v)
     }
 }
 
@@ -743,7 +762,7 @@ impl ComputedLengthPercentage {
     pub fn resolve(self, basis: f32) -> f32 {
         match self {
             Self::Px(v) => v,
-            Self::Percent(p) => basis * p / 100.0,
+            Self::Percent(p) => finite_px(basis * p / 100.0),
             Self::Calc(c) => c.resolve(basis),
         }
     }

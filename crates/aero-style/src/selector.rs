@@ -13,17 +13,39 @@ use std::cell::{Cell, RefCell};
 thread_local! {
     /// Selector lists of the enclosing style rules while nested rules parse; `&`
     /// resolves to the innermost (CSS Nesting §3).
-    static NESTING: RefCell<Vec<Vec<Selector>>> = const { RefCell::new(Vec::new()) };
+    /// The list's size ([`Selector::size`]) is kept beside it.
+    static NESTING: RefCell<Vec<(Vec<Selector>, usize)>> = const { RefCell::new(Vec::new()) };
     /// Set when the complex selector being parsed contains `&`.
     static SAW_NESTING: Cell<bool> = const { Cell::new(false) };
+    /// Size of the parent selectors copied into the complex selector being parsed.
+    static COPIED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Most simple selectors (counted through `:is()` and similar arguments) a nested
+/// rule's selector may hold. Each `&` copies the parent's selectors, so
+/// `& & { & & { …` would double the size at every level; larger selectors are invalid.
+const MAX_SELECTOR_SIZE: usize = 4096;
+
+/// Accounts for copying `size` simple selectors of the parent into the selector
+/// being parsed.
+fn copy_parent(size: usize) -> ParseResult<()> {
+    let copied = COPIED.get() + size;
+    if copied > MAX_SELECTOR_SIZE {
+        return Err(crate::values::err());
+    }
+    COPIED.set(copied);
+    Ok(())
 }
 
 /// `&`: the parent rule's selector list as `:is()`, or `:root` (`:scope`) at top level.
-fn nesting_selector() -> Simple {
+fn nesting_selector() -> ParseResult<Simple> {
     SAW_NESTING.set(true);
     NESTING.with_borrow(|stack| match stack.last() {
-        Some(parent) => Simple::Is(parent.clone()),
-        None => Simple::Root,
+        Some((parent, size)) => {
+            copy_parent(*size)?;
+            Ok(Simple::Is(parent.clone()))
+        }
+        None => Ok(Simple::Root),
     })
 }
 
@@ -33,13 +55,16 @@ pub fn parse_nested_selector_list<'i>(
     input: &mut Parser<'i>,
     parent: &[Selector],
 ) -> ParseResult<Vec<Selector>> {
-    NESTING.with_borrow_mut(|stack| stack.push(parent.to_vec()));
+    let parent_size = parent.iter().map(Selector::size).sum::<usize>();
+    NESTING.with_borrow_mut(|stack| stack.push((parent.to_vec(), parent_size)));
     let result = input.parse_comma_separated(|input| {
         input.skip_whitespace();
         let leading = input.try_parse(parse_leading_combinator).ok();
         SAW_NESTING.set(false);
+        COPIED.set(0);
         let mut selector = parse_complex(input, true)?;
         if leading.is_some() || !SAW_NESTING.get() {
+            copy_parent(parent_size)?;
             let leftmost = selector
                 .compounds
                 .last_mut()
@@ -238,57 +263,77 @@ impl Selector {
     /// attributes and state. Elements whose ancestors are pairwise alike up to
     /// a common ancestor match such selectors alike only when none is.
     pub fn ancestors_beyond_attributes(&self) -> bool {
-        fn positional(s: &Simple) -> bool {
+        self.ancestor_summary().1
+    }
+
+    /// (whether a simple selector of some compound is positional, whether
+    /// [`Self::ancestors_beyond_attributes`]), computed in one walk: answering
+    /// them separately visits nested `:is()` arguments twice per level, which
+    /// is exponential in the nesting depth.
+    fn ancestor_summary(&self) -> (bool, bool) {
+        /// (positional, nested): whether the simple selector itself depends on
+        /// position, siblings or descendants (in an ancestor compound), and
+        /// whether its arguments do (in the subject compound).
+        fn simple(s: &Simple) -> (bool, bool) {
             match s {
-                Simple::Nth { .. } | Simple::Empty | Simple::Has(_) | Simple::Root => true,
+                Simple::Nth { .. } | Simple::Empty | Simple::Root => (true, false),
+                Simple::Has(_) => (true, true),
                 Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
-                    list.iter().any(|sel| {
-                        sel.compounds
-                            .iter()
-                            .flat_map(|c| &c.simples)
-                            .any(positional)
-                            || sel.ancestors_beyond_attributes()
+                    list.iter().fold((false, false), |(p, n), sel| {
+                        let (any, beyond) = sel.ancestor_summary();
+                        (p || any || beyond, n || beyond)
                     })
                 }
                 Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
-                    arg.ancestors_beyond_attributes()
-                        || arg
-                            .compounds
-                            .iter()
-                            .flat_map(|c| &c.simples)
-                            .any(positional)
+                    let (any, beyond) = arg.ancestor_summary();
+                    (any || beyond, beyond)
                 }
-                _ => false,
+                _ => (false, false),
             }
         }
-        fn nested(s: &Simple) -> bool {
-            match s {
-                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
-                    list.iter().any(Selector::ancestors_beyond_attributes)
-                }
-                Simple::Has(_) => true,
-                Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
-                    arg.ancestors_beyond_attributes()
-                }
-                _ => false,
-            }
-        }
-        self.compounds.iter().any(|c| {
+        let siblings = self.compounds.iter().any(|c| {
             matches!(
                 c.combinator,
                 Some(Combinator::NextSibling | Combinator::SubsequentSibling)
             )
-        }) || self
-            .compounds
-            .first()
-            .is_some_and(|c| c.simples.iter().any(nested))
-            || self
-                .compounds
-                .iter()
-                .skip(1)
-                .flat_map(|c| &c.simples)
-                .any(positional)
-            || self.slotted.iter().flatten().any(positional)
+        });
+        let (mut any, mut subject_nested, mut ancestor_positional) = (false, false, false);
+        for (i, compound) in self.compounds.iter().enumerate() {
+            for s in &compound.simples {
+                let (positional, nested) = simple(s);
+                any |= positional;
+                if i == 0 {
+                    subject_nested |= nested;
+                } else {
+                    ancestor_positional |= positional;
+                }
+            }
+        }
+        let slotted = self.slotted.iter().flatten().any(|s| simple(s).0);
+        (
+            any,
+            siblings || subject_nested || ancestor_positional || slotted,
+        )
+    }
+
+    /// Number of simple selectors, counting those inside functional pseudo-class arguments.
+    pub fn size(&self) -> usize {
+        fn simple(s: &Simple) -> usize {
+            1 + match s {
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                    list.iter().map(Selector::size).sum()
+                }
+                Simple::Has(list) => list.iter().map(|(_, s)| s.size()).sum(),
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => arg.size(),
+                _ => 0,
+            }
+        }
+        self.compounds
+            .iter()
+            .flat_map(|c| &c.simples)
+            .chain(self.slotted.iter().flatten())
+            .map(simple)
+            .sum()
     }
 
     pub fn needs_revalidation(&self) -> bool {
@@ -483,7 +528,7 @@ fn parse_compound<'i>(
                 simples.push(Simple::Type(name.to_ascii_lowercase()))
             }
             Token::Delim('*') if first => simples.push(Simple::Universal),
-            Token::Delim('&') => simples.push(nesting_selector()),
+            Token::Delim('&') => simples.push(nesting_selector()?),
             Token::IDHash(ref id) => simples.push(Simple::Id(id.to_string())),
             Token::Delim('.') => match input.next_including_whitespace()? {
                 Token::Ident(class) => simples.push(Simple::Class(class.to_string())),
