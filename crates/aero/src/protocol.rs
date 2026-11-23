@@ -163,6 +163,10 @@ pub(crate) struct PreparedLayout<'a> {
     pub style_us: u64,
     pub layout_us: u64,
     pub discovery_skipped: bool,
+    /// The document's cascade has `@container` rules: its final styles
+    /// (`styled`, restyled with container sizes) depend on layout.
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub container_rules: bool,
 }
 
 pub(crate) fn prepare_document_layout<'a>(
@@ -180,6 +184,64 @@ pub(crate) fn prepare_document_layout<'a>(
     )
 }
 
+/// `render::load_web_fonts`, without its walk over every text node and
+/// computed style when the document has no `@font-face` rule: it then has no
+/// web faces, and the faces are cleared only when another document set some
+/// since, so the face resolution cache (keyed on the faces' generation)
+/// stays warm across the layouts of one document.
+fn load_web_fonts(
+    doc: &crate::dom::Document,
+    styled: &crate::style::StyledDocument<'_>,
+    resources: &mut crate::subresource::Subresources<'_>,
+) {
+    thread_local! {
+        /// The web faces generation right after they were last cleared here.
+        static CLEARED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+    if !styled.font_faces.is_empty() {
+        render::load_web_fonts(doc, styled, resources);
+        return;
+    }
+    let generation = render::text::web_faces_generation();
+    if CLEARED.get() != Some(generation) {
+        render::text::set_web_faces(Vec::new());
+        CLEARED.set(Some(render::text::web_faces_generation()));
+    }
+}
+
+fn observation_device(width: u32, height: u32) -> Result<aero_style::Device> {
+    anyhow::ensure!(
+        (64..=4096).contains(&width) && (1..=4096).contains(&height),
+        "invalid viewport dimensions"
+    );
+    Ok(aero_style::Device {
+        viewport_width: width as f32,
+        viewport_height: height as f32,
+        ..aero_style::Device::default()
+    })
+}
+
+/// The first cascade of `prepare_layout` alone, for observations that need
+/// no box metrics: no image, font or CSS image discovery, layout or paint.
+/// These are the final styles unless `has_container_rules` (container
+/// queries restyle with sizes measured by layout).
+#[cfg(feature = "script")]
+pub(crate) fn prepare_styles<'a>(
+    doc: &'a crate::dom::Document,
+    width: u32,
+    height: u32,
+    url: Option<&str>,
+    approved: &[Resource],
+) -> Result<Option<crate::style::StyledDocument<'a>>> {
+    let device = observation_device(width, height)?;
+    let mut resources = crate::subresource::Subresources::new(url, approved);
+    Ok(crate::style::style_document_with(
+        doc,
+        device,
+        &mut resources,
+    ))
+}
+
 /// Borrow approved bytes for an observation instead of cloning the resource
 /// snapshot each time a mutation forces layout. This never calls a host loader.
 pub(crate) fn prepare_layout<'a>(
@@ -190,50 +252,129 @@ pub(crate) fn prepare_layout<'a>(
     approved: &[Resource],
     discovery_only: bool,
 ) -> Result<PreparedLayout<'a>> {
-    anyhow::ensure!(
-        (64..=4096).contains(&width) && (1..=4096).contains(&height),
-        "invalid viewport dimensions"
-    );
+    prepare_layout_kept(doc, width, height, url, approved, discovery_only, None)
+        .map(|(prepared, _)| prepared)
+}
+
+/// A document's layout results kept for its next observation (see
+/// `render::LayoutMemo`), with the inputs they hold for.
+#[cfg_attr(not(feature = "script"), allow(dead_code))]
+pub(crate) struct KeptLayout {
+    /// `None` when the document's styles depend on layout (`@container`).
+    memo: Option<std::sync::Arc<render::LayoutMemo>>,
+    /// The cascade's styles (`None` when they may not be reused).
+    styles: Option<crate::style::StylePrior>,
+    svgs: Option<render::SvgMemo>,
+    /// (document root, width, height, resource generation, web face generation).
+    inputs: (crate::dom::NodeId, u32, u32, u64, u64),
+}
+
+/// `prepare_layout` that, given `keep` (the previous kept layout, if any, and
+/// the view's resource generation), replays the unchanged parts of the
+/// previous layout when it was made under the same inputs and returns this
+/// layout's results to keep.
+#[allow(clippy::too_many_arguments)]
+/// `AERO_LAYOUT_TIMINGS` set: each layout prints its phase times on stderr.
+fn phase_timings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("AERO_LAYOUT_TIMINGS").is_some();
+        aero_style::cascade::STYLE_STATS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+        on
+    })
+}
+
+pub(crate) fn prepare_layout_kept<'a>(
+    doc: &'a crate::dom::Document,
+    width: u32,
+    height: u32,
+    url: Option<&str>,
+    approved: &[Resource],
+    discovery_only: bool,
+    keep: Option<(Option<&KeptLayout>, u64)>,
+) -> Result<(PreparedLayout<'a>, Option<KeptLayout>)> {
+    let device = observation_device(width, height)?;
     let start = Instant::now();
+    phase_timings();
     let mut resources = crate::subresource::Subresources::new(url, approved);
-    let mut styled = crate::style::style_document_with(
-        doc,
-        aero_style::Device {
-            viewport_width: width as f32,
-            viewport_height: height as f32,
-            ..aero_style::Device::default()
-        },
-        &mut resources,
-    );
+    let prior = keep
+        .and_then(|(kept, _)| kept)
+        .filter(|kept| kept.inputs.0 == doc.root)
+        .and_then(|kept| kept.styles.as_ref());
+    let (mut styled, kept_styles) =
+        match crate::style::style_document_kept(doc, device, &mut resources, prior, keep.is_some())
+        {
+            Some((styled, kept)) => (Some(styled), kept),
+            None => (None, None),
+        };
+    let cascade_us = start.elapsed().as_micros() as u64;
+    let container_rules = styled
+        .as_ref()
+        .is_some_and(|styled| styled.has_container_rules);
     let mut images = render::load_document_images_for(doc, &mut resources, width as f32);
+    let mut kept_svgs = None;
     if let Some(styled) = &styled {
-        render::load_web_fonts(doc, styled, &mut resources);
+        load_web_fonts(doc, styled, &mut resources);
         render::load_css_images(&mut images, styled, &mut resources);
-        render::load_inline_svgs(&mut images, doc, styled);
+        let prior = keep
+            .and_then(|(kept, _)| kept)
+            .filter(|kept| kept.inputs.0 == doc.root)
+            .and_then(|kept| kept.svgs.as_ref());
+        kept_svgs = Some(render::load_inline_svgs_kept(
+            &mut images,
+            doc,
+            styled,
+            prior,
+        ));
     }
     let style_us = start.elapsed().as_micros() as u64;
     let missing_resources = resources.into_missing();
     if discovery_only && !missing_resources.is_empty() {
         // Intermediate round: the browser will supply these and ask again.
-        return Ok(PreparedLayout {
-            display_list: render::DisplayList {
-                items: Vec::new(),
-                boxes: Vec::new(),
-                content_height: 0.,
-                width,
-                images: Vec::new(),
+        return Ok((
+            PreparedLayout {
+                display_list: render::DisplayList {
+                    items: Vec::new(),
+                    boxes: Vec::new(),
+                    content_height: 0.,
+                    width,
+                    images: Vec::new(),
+                },
+                styled,
+                missing_resources,
+                style_us,
+                layout_us: 0,
+                discovery_skipped: true,
+                container_rules,
             },
-            styled,
-            missing_resources,
-            style_us,
-            layout_us: 0,
-            discovery_skipped: true,
-        });
+            None,
+        ));
     }
 
+    let mut next_kept = None;
     let mut display_list = if let Some(current) = &styled {
-        let (list, restyled) =
-            render::layout_document_with_styles(doc, current, width, height, &images)?;
+        let faces = render::text::web_faces_generation();
+        let inputs = |resources| (doc.root, width, height, resources, faces);
+        let memo = keep
+            .and_then(|(kept, resources)| kept.filter(|kept| kept.inputs == inputs(resources)))
+            .and_then(|kept| kept.memo.clone());
+        let (list, restyled, memo) = render::layout_document_memo(
+            doc,
+            current,
+            width,
+            height,
+            &images,
+            memo,
+            keep.is_some(),
+        )?;
+        if let Some((_, resources)) = keep {
+            next_kept = Some(KeptLayout {
+                memo: memo.map(std::sync::Arc::new),
+                styles: kept_styles,
+                svgs: kept_svgs,
+                inputs: inputs(resources),
+            });
+        }
         if let Some(restyled) = restyled {
             styled = Some(restyled);
         }
@@ -244,52 +385,69 @@ pub(crate) fn prepare_layout<'a>(
     // Native input targets elements. Resolve text-fragment hits while we have
     // the DOM, so replacing a button's text does not invalidate queued input
     // against the same still-connected element in the browser's painted frame.
-    for item in &mut display_list.items {
-        if let render::DisplayItem::HitRegion { node, .. } = item {
-            let mut current = *node;
-            while let Some(entry) = doc.get(current) {
-                if matches!(entry.kind, crate::dom::NodeKind::Element(_)) {
-                    *node = current;
-                    break;
-                }
-                let Some(parent) = entry.parent else {
-                    break;
-                };
-                current = parent;
-            }
-        }
+    // A kept layout's items still hold groups: its observer resolves them
+    // when it expands them (`render::flatten_kept_list`).
+    if keep.is_none() {
+        render::resolve_hit_regions(doc, &mut display_list.items);
     }
     let layout_us = start.elapsed().as_micros() as u64;
+    if phase_timings() {
+        let stats = aero_style::cascade::STYLE_STATS
+            .each_ref()
+            .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+        eprintln!(
+            "aero-layout nodes {} cascade {cascade_us}us images+svg {}us layout {}us items {} styles reused/shared/cascaded/rule-hits {:?}",
+            doc.len(),
+            style_us - cascade_us,
+            layout_us - style_us,
+            display_list.items.len(),
+            stats
+        );
+    }
     if std::env::var_os("AERO_TRACE").is_some() {
         use std::sync::atomic::Ordering::Relaxed;
         eprintln!(
-            "block calls: {} shape: {} calls, {} misses, {} ms",
+            "block calls: {} shape: {} calls, {} misses",
             render::layout_block_calls(),
             render::text::SHAPE_CALLS.load(Relaxed),
             render::text::SHAPE_MISSES.load(Relaxed),
-            render::text::SHAPE_NANOS.load(Relaxed) / 1_000_000
         );
     }
-    Ok(PreparedLayout {
-        display_list,
-        styled,
-        missing_resources,
-        style_us,
-        layout_us,
-        discovery_skipped: false,
-    })
+    Ok((
+        PreparedLayout {
+            display_list,
+            styled,
+            missing_resources,
+            style_us,
+            layout_us,
+            discovery_skipped: false,
+            container_rules,
+        },
+        next_kept,
+    ))
 }
 
 /// Render an existing DOM without reparsing or reexecuting scripts.
 /// Resource discovery can call this repeatedly with the same document.
 pub fn render_document_frame(doc: &crate::dom::Document, request: &RenderRequest) -> Result<Frame> {
+    render_document_frame_with(doc, request, &mut |_| {})
+}
+
+/// As `render_document_frame`; `compose` adds paint (e.g. iframe documents)
+/// to the laid-out display list before it is rasterized.
+pub(crate) fn render_document_frame_with(
+    doc: &crate::dom::Document,
+    request: &RenderRequest,
+    compose: &mut dyn FnMut(&mut render::DisplayList),
+) -> Result<Frame> {
     let PreparedLayout {
-        display_list,
+        mut display_list,
         styled,
         missing_resources,
         style_us,
         mut layout_us,
         discovery_skipped,
+        ..
     } = prepare_document_layout(doc, request)?;
     let parse_us = 0;
     if discovery_skipped {
@@ -311,6 +469,7 @@ pub fn render_document_frame(doc: &crate::dom::Document, request: &RenderRequest
             missing_resources,
         });
     }
+    compose(&mut display_list);
     let diagnostics_start = Instant::now();
     let styles = styled
         .as_ref()

@@ -1,4 +1,4 @@
-const styleSlots = new WeakMap(), styleWrappers = new WeakMap();
+const styleSlots = K.table('styles'), styleWrappers = K.table('styleWrappers');
 const cssString = String, cssNumber = Number;
 const cssText = value => {
   if (typeof value === 'symbol') throw new TypeError('cannot convert a symbol to CSSOMString');
@@ -12,29 +12,36 @@ const styleHandle = object => {
   if (!styleSlots.has(object)) throw new TypeError('Illegal invocation');
   return styleSlots.get(object);
 };
-const styleNames = slot => slot.computed ? call('computedNames', slot.handle, slot.pseudo) : call('cssNames', slot.handle);
-const styleValue = (slot, property) => slot.computed ? call('computedResolved', slot.handle, slot.pseudo, property) : call('cssGet', slot.handle, property);
+// The declarations of a CSS rule (CSSStyleRule.style) live in the rule's
+// text; stylesheets.js applies operations to it: (slot, op, ...args).
+let ruleDeclaration = null;
+const styleNames = slot => slot.rule ? ruleDeclaration(slot, 'names') : slot.computed ? call('computedNames', slot.handle, slot.pseudo) : call('cssNames', slot.handle);
+const styleValue = (slot, property) => slot.rule ? ruleDeclaration(slot, 'get', property) : slot.computed ? N.computedResolved(slot.handle, slot.pseudo, property) : N.cssGet(slot.handle, property);
+const styleSet = (slot, property, value, priority) => {
+  if (slot.rule) ruleDeclaration(slot, 'set', property, value, priority);
+  else mutated(N.cssSet(slot.handle, property, value, priority));
+};
 const styleWritable = slot => {
   if (slot.computed) throw new DOMException('Computed styles are read-only', 'NoModificationAllowedError');
 };
 class CSSStyleDeclaration {
   constructor() { throw new TypeError('Illegal constructor'); }
-  get cssText() { const slot = styleHandle(this); return slot.computed ? '' : call('cssText', slot.handle); }
-  set cssText(value) { const slot = styleHandle(this), text = cssText(value); styleWritable(slot); call('cssText', slot.handle, text); }
+  get cssText() { const slot = styleHandle(this); return slot.rule ? ruleDeclaration(slot, 'cssText') : slot.computed ? '' : call('cssText', slot.handle); }
+  set cssText(value) { const slot = styleHandle(this), text = cssText(value); styleWritable(slot); if (slot.rule) ruleDeclaration(slot, 'text', text); else call('cssText', slot.handle, text); }
   get length() { return styleNames(styleHandle(this)).length; }
-  get parentRule() { styleHandle(this); return null; }
+  get parentRule() { const slot = styleHandle(this); return slot.rule ? slot.rule.wrapper : null; }
   item(index) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected an index'); const at = +index >>> 0; return styleNames(slot)[at] ?? ''; }
   getPropertyValue(property) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected a property'); return styleValue(slot, cssName(property)); }
-  getPropertyPriority(property) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected a property'); const name = cssName(property); return slot.computed ? '' : call('cssPriority', slot.handle, name); }
-  setProperty(property, value, priority = '') { const slot = styleHandle(this); if (arguments.length < 2) throw new TypeError('expected property and value'); const name = cssName(property), text = cssText(value), importance = cssText(priority); styleWritable(slot); call('cssSet', slot.handle, name, text, importance); }
-  removeProperty(property) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected a property'); const name = cssName(property); styleWritable(slot); return call('cssRemove', slot.handle, name); }
+  getPropertyPriority(property) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected a property'); const name = cssName(property); return slot.rule ? ruleDeclaration(slot, 'priority', name) : slot.computed ? '' : call('cssPriority', slot.handle, name); }
+  setProperty(property, value, priority = '') { const slot = styleHandle(this); if (arguments.length < 2) throw new TypeError('expected property and value'); const name = cssName(property), text = cssText(value), importance = cssText(priority); styleWritable(slot); styleSet(slot, name, text, importance); }
+  removeProperty(property) { const slot = styleHandle(this); if (!arguments.length) throw new TypeError('expected a property'); const name = cssName(property); styleWritable(slot); return slot.rule ? ruleDeclaration(slot, 'remove', name) : call('cssRemove', slot.handle, name); }
   *[Symbol.iterator]() { const slot = styleHandle(this); let index = 0; while (index < styleNames(slot).length) yield styleNames(slot)[index++]; }
 }
 class CSSStyleProperties extends CSSStyleDeclaration {}
 const cssAccessors = (attribute, property) => {
   Object.defineProperty(CSSStyleProperties.prototype, attribute, {
     get() { return styleValue(styleHandle(this), property); },
-    set(value) { const slot = styleHandle(this), text = cssText(value); styleWritable(slot); call('cssSet', slot.handle, property, text, ''); },
+    set(value) { const slot = styleHandle(this), text = cssText(value); styleWritable(slot); styleSet(slot, property, text, ''); },
     configurable: true, enumerable: true
   });
 };
@@ -80,8 +87,10 @@ const styleFor = node => {
 };
 function getComputedStyle(element, pseudoElt = null) {
   if (!arguments.length) throw new TypeError('expected an Element');
+  // A discarded window (removed iframe, navigated away) has no view.
+  if (realm.discarded) throw new TypeError('no such realm');
   const handle = id(element);
-  if (call('describe', handle).type !== 1) throw new TypeError('expected an Element');
+  if (nodeInfo(element).type !== 1) throw new TypeError('expected an Element');
   const pseudo = pseudoElt == null ? '' : cssName(pseudoElt);
   return declarationFor({handle, computed: true, pseudo});
 }

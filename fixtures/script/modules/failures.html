@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+<script>
+  globalThis.events = [];
+  const watch = id => {
+    const script = document.getElementById(id);
+    script.addEventListener('load', () => events.push(id + ':load'));
+    script.addEventListener('error', () => events.push(id + ':error'));
+  };
+  addEventListener('load', () => document.documentElement.setAttribute('data-events', events.join(',')));
+</script>
+<script type="module" src="missing.js" id="missing"></script>
+<script>watch('missing');</script>
+<script type="module" src="imports-missing.js" id="dependency"></script>
+<script>watch('dependency');</script>
+<script type="module" src="syntax-error.js" id="syntax"></script>
+<script>watch('syntax');</script>
+<script type="module" src="bare.js" id="bare"></script>
+<script>watch('bare');</script>
+<script type="module" src="throws.js" id="throws"></script>
+<script>watch('throws');</script>
+<script type="module" src="diamond-left.js" integrity="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" id="tampered"></script>
+<script>watch('tampered');</script>
+<script type="module">events.push('inline-after-failures');</script>
+</head>
+<body></body>
+</html>

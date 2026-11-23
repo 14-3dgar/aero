@@ -1,12 +1,14 @@
 //! Default rendering of form controls: intrinsic sizes and painted contents
 //! (value, placeholder, label, check state). Interaction lives in the browser layer.
 use super::*;
+use crate::dom::InputType;
 
 pub(super) enum Widget {
     /// Single-line text field; `placeholder` marks placeholder text.
     Text {
         text: String,
         placeholder: bool,
+        selection: Option<Selection>,
     },
     Button(String),
     Check {
@@ -14,7 +16,31 @@ pub(super) enum Widget {
         radio: bool,
     },
     Select(String),
-    TextArea(String),
+    TextArea {
+        text: String,
+        selection: Option<Selection>,
+    },
+}
+
+/// The selection of a focused text control, as byte offsets into its shown
+/// text (a caret when empty).
+#[derive(Clone, Copy)]
+pub(super) struct Selection {
+    start: usize,
+    end: usize,
+}
+
+/// The byte offset of the char at UTF-16 offset `units` of `text` (the
+/// end when past it).
+fn utf16_byte_offset(text: &str, units: u32) -> usize {
+    let mut seen = 0;
+    for (index, c) in text.char_indices() {
+        if seen >= units as usize {
+            return index;
+        }
+        seen += c.len_utf16();
+    }
+    text.len()
 }
 
 /// Average advance used for `size`/`cols` (HTML's "average character width").
@@ -23,6 +49,35 @@ fn average_char_width(s: &ComputedStyle) -> f32 {
 }
 
 impl<'a> Layout<'a> {
+    /// The selection of `id` when it has focus, in `shown` (which has one
+    /// char per char of `value`, e.g. password bullets).
+    fn focused_selection(
+        &self,
+        id: crate::dom::NodeId,
+        value: &str,
+        shown: &str,
+    ) -> Option<Selection> {
+        if self.doc.interaction.focus != Some(id) {
+            return None;
+        }
+        let (start, end, _) = self
+            .doc
+            .control_state(id)
+            .map_or((0, 0, 0), |s| s.selection);
+        // UTF-16 offsets of the value → char counts → byte offsets of `shown`.
+        let chars = |units| value[..utf16_byte_offset(value, units)].chars().count();
+        let byte = |chars: usize| {
+            shown
+                .char_indices()
+                .nth(chars)
+                .map_or(shown.len(), |(i, _)| i)
+        };
+        Some(Selection {
+            start: byte(chars(start)),
+            end: byte(chars(end.max(start))),
+        })
+    }
+
     pub(super) fn widget(&self, e: BoxRef<'a>) -> Option<Widget> {
         if e.pseudo.is_some() || !e.element.is_html() {
             return None;
@@ -30,32 +85,40 @@ impl<'a> Layout<'a> {
         let attr = |name: &str| e.attr(name).map(str::to_owned);
         match e.local_name() {
             "input" => {
-                let kind = attr("type").unwrap_or_default().trim().to_ascii_lowercase();
-                Some(match kind.as_str() {
-                    "hidden" | "image" => return None,
-                    "checkbox" | "radio" => Widget::Check {
-                        checked: e.attr("checked").is_some(),
-                        radio: kind == "radio",
+                let kind = self.doc.input_type(e.id);
+                // Live values and checkedness (dom/forms.rs), so values set by
+                // script render.
+                Some(match kind {
+                    InputType::Hidden | InputType::Image => return None,
+                    InputType::Checkbox | InputType::Radio => Widget::Check {
+                        checked: self.doc.checkedness(e.id),
+                        radio: kind == InputType::Radio,
                     },
-                    "submit" => Widget::Button(attr("value").unwrap_or_else(|| "Submit".into())),
-                    "reset" => Widget::Button(attr("value").unwrap_or_else(|| "Reset".into())),
-                    "button" => Widget::Button(attr("value").unwrap_or_default()),
-                    "file" => Widget::Button("Choose File".into()),
+                    InputType::Submit => {
+                        Widget::Button(attr("value").unwrap_or_else(|| "Submit".into()))
+                    }
+                    InputType::Reset => {
+                        Widget::Button(attr("value").unwrap_or_else(|| "Reset".into()))
+                    }
+                    InputType::Button => Widget::Button(attr("value").unwrap_or_default()),
+                    InputType::File => Widget::Button("Choose File".into()),
                     _ => {
-                        let value = attr("value").unwrap_or_default();
+                        let value = self.doc.input_value(e.id);
                         if value.is_empty() {
                             Widget::Text {
                                 text: attr("placeholder").unwrap_or_default(),
                                 placeholder: true,
-                            }
-                        } else if kind == "password" {
-                            Widget::Text {
-                                text: "•".repeat(value.chars().count()),
-                                placeholder: false,
+                                selection: self.focused_selection(e.id, "", ""),
                             }
                         } else {
+                            let shown = if kind == InputType::Password {
+                                "•".repeat(value.chars().count())
+                            } else {
+                                value.clone()
+                            };
                             Widget::Text {
-                                text: value,
+                                selection: self.focused_selection(e.id, &value, &shown),
+                                text: shown,
                                 placeholder: false,
                             }
                         }
@@ -63,37 +126,20 @@ impl<'a> Layout<'a> {
                 })
             }
             "select" => {
-                let mut options = Vec::new();
-                let mut pending = vec![e.id];
-                while let Some(id) = pending.pop() {
-                    if let Some(o) = DomElement::new(self.doc, id)
-                        && o.local_name() == "option"
-                    {
-                        options.push((
-                            o.attr("selected").is_some(),
-                            self.doc
-                                .text_content(id)
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        ));
-                        continue;
-                    }
-                    let mut child = self.doc.node(id).last_child;
-                    while let Some(c) = child {
-                        pending.push(c);
-                        child = self.doc.node(c).previous_sibling;
-                    }
-                }
-                let shown = options
-                    .iter()
-                    .find(|(selected, _)| *selected)
-                    .or(options.first());
-                Some(Widget::Select(
-                    shown.map(|(_, t)| t.clone()).unwrap_or_default(),
-                ))
+                let options = self.doc.select_options(e.id);
+                let shown = self
+                    .doc
+                    .selected_index(e.id)
+                    .map(|index| self.doc.option_text(options[index]));
+                Some(Widget::Select(shown.unwrap_or_default()))
             }
-            "textarea" => Some(Widget::TextArea(self.doc.text_content(e.id))),
+            "textarea" => {
+                let text = self.doc.textarea_value(e.id);
+                Some(Widget::TextArea {
+                    selection: self.focused_selection(e.id, &text, &text),
+                    text,
+                })
+            }
             _ => None,
         }
     }
@@ -132,11 +178,52 @@ impl<'a> Layout<'a> {
                 };
                 (widest, line)
             }
-            Widget::TextArea(_) => (
+            Widget::TextArea { .. } => (
                 number("cols", 20.) * average_char_width(s),
                 number("rows", 2.) * line,
             ),
         }
+    }
+
+    /// A text caret at `x` across `line`.
+    fn caret(&mut self, x: f32, line: Rect, color: [u8; 4]) {
+        self.items.push(DisplayItem::Rect {
+            rect: Rect {
+                x: x.round(),
+                width: 1.,
+                ..line
+            },
+            color,
+        });
+    }
+
+    /// The caret (an empty selection) or the highlight behind the selected
+    /// part of `text`, painted from `x` across `line`.
+    #[allow(clippy::too_many_arguments)]
+    fn selection(
+        &mut self,
+        text: &str,
+        selection: Selection,
+        x: f32,
+        line: Rect,
+        face: Face,
+        size: f32,
+        color: [u8; 4],
+    ) {
+        let start = x + text_width(&text[..selection.start], face, size);
+        if selection.start == selection.end {
+            self.caret(start, line, color);
+            return;
+        }
+        let end = x + text_width(&text[..selection.end], face, size);
+        self.items.push(DisplayItem::Rect {
+            rect: Rect {
+                x: start,
+                width: end - start,
+                ..line
+            },
+            color: [179, 215, 255, 255],
+        });
     }
 
     /// Paints a control's contents inside its content box.
@@ -160,7 +247,7 @@ impl<'a> Layout<'a> {
                         node: e.id,
                         x,
                         baseline,
-                        text: text.to_owned(),
+                        text: text.into(),
                         size: s.font_size,
                         face,
                         color,
@@ -176,13 +263,32 @@ impl<'a> Layout<'a> {
             Widget::Text {
                 text: value,
                 placeholder,
+                selection,
             } => {
-                let color = if *placeholder {
+                let shown_color = if *placeholder {
                     [117, 117, 117, 255]
                 } else {
                     color
                 };
-                text(&mut self.items, value, content.x, centered_baseline, color);
+                let line = Rect {
+                    y: centered_baseline - ascent,
+                    height: ascent + descent,
+                    ..content
+                };
+                // A value wider than the field scrolls to keep the caret in view.
+                let scroll = selection.filter(|_| !*placeholder).map_or(0., |selection| {
+                    let caret = text_width(&value[..selection.end], face, s.font_size);
+                    (caret - content.width + 1.).max(0.)
+                });
+                let x = content.x - scroll;
+                match selection {
+                    Some(_) if *placeholder => self.caret(x, line, color),
+                    Some(selection) => {
+                        self.selection(value, *selection, x, line, face, s.font_size, color)
+                    }
+                    None => {}
+                }
+                text(&mut self.items, value, x, centered_baseline, shown_color);
             }
             Widget::Button(label) => {
                 // Centered, but a label wider than the button overflows its end edge.
@@ -254,12 +360,35 @@ impl<'a> Layout<'a> {
                     letter_spacing: 0.,
                 });
             }
-            Widget::TextArea(value) => {
+            Widget::TextArea {
+                text: value,
+                selection,
+            } => {
                 let line = line_height(s);
+                let mut start = 0;
                 for (i, l) in value.split('\n').enumerate() {
-                    let baseline =
-                        content.y + line * i as f32 + (line - (ascent + descent)) / 2. + ascent;
+                    let top = content.y + line * i as f32;
+                    let baseline = top + (line - (ascent + descent)) / 2. + ascent;
+                    let end = start + l.len();
+                    // The part of the selection on this line (the caret's line).
+                    if let Some(selection) = selection
+                        && selection.start <= end
+                        && selection.end >= start
+                        && (selection.start != selection.end || selection.start >= start)
+                    {
+                        let on_line = Selection {
+                            start: selection.start.clamp(start, end) - start,
+                            end: selection.end.clamp(start, end) - start,
+                        };
+                        let rect = Rect {
+                            y: baseline - ascent,
+                            height: ascent + descent,
+                            ..content
+                        };
+                        self.selection(l, on_line, content.x, rect, face, s.font_size, color);
+                    }
                     text(&mut self.items, l, content.x, baseline, color);
+                    start = end + 1;
                 }
             }
         }

@@ -1,6 +1,6 @@
 // DOM abort algorithms, with weak source/dependent edges and flattened roots.
 // Reference: https://dom.spec.whatwg.org/#interface-abortsignal
-const abortStates = new WeakMap(), controllerSignals = new WeakMap();
+const abortStates = K.table('abort'), controllerSignals = K.table('abortControllers');
 const AbortWeakRef = WeakRef, applyAbortCallback = Reflect.apply;
 const makeAbortWeakRef = value => new AbortWeakRef(value);
 const derefAbortWeakRef = Function.prototype.call.bind(AbortWeakRef.prototype.deref);

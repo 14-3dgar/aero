@@ -1,205 +1,959 @@
 //! Owned observations of the shared native layout, never a retained DOM borrow.
 use super::view::ViewState;
 use crate::{
-    dom::{Document, NodeId},
+    dom::{Document, Interaction, NodeId, NodeKind},
     protocol,
     render::{BoxFragment, BoxPseudo, Rect},
 };
-use aero_style::{ComputedStyle, Direction, shorthand_longhands};
-use std::collections::HashMap;
+use aero_style::FxHashMap as HashMap;
+use aero_style::{
+    ComputedStyle, Direction, Display, LonghandId, Position, Visibility, WhiteSpace,
+    shorthand_longhands,
+};
+use std::sync::Arc;
 
 type Owner = (NodeId, Option<BoxPseudo>);
+/// Final computed styles by owner, shared with the cascade's tree.
+type StyleMap = HashMap<Owner, Arc<ComputedStyle>>;
 
+/// What one document's observations depend on: the document itself (its
+/// tree version, interaction state and custom element definitions), the
+/// host's own invalidations of it (`epoch`: shadow and slot assignment
+/// changes that bypass the version) and its view inputs. Other documents of
+/// the agent are not part of it: a document's layout never depends on
+/// another document (iframes paint their documents from their own caches).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     document: NodeId,
-    revision: u64,
+    version: u64,
+    interaction: Interaction,
+    defined: usize,
+    epoch: u64,
     view: u64,
+}
+
+impl Key {
+    fn new(document: &Document, view: &ViewState, epoch: u64) -> Self {
+        Self {
+            document: document.root,
+            version: document.version(),
+            interaction: document.interaction,
+            defined: document.script_state.defined.len(),
+            epoch,
+            view: view.generation,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct ObservationCache {
     key: Option<Key>,
     snapshot: Option<Snapshot>,
+    /// Styles without layout for the current key, for reads that need no box
+    /// metrics (see `styles`). Dropped once a full snapshot has the key.
+    styles: Option<(Key, StyleMap)>,
+    /// The last cascade of this document had `@container` rules, whose
+    /// styles depend on layout: style reads go straight to a full snapshot.
+    container_rules: Option<NodeId>,
+    /// The snapshot was read for layout (`get`), not only through `styles`.
+    layout_read: bool,
+    /// Style reads are followed by layout reads of the same key (a style-only
+    /// cascade was wasted on a key that then needed layout): style reads take
+    /// a full snapshot while the previous key also needed layout.
+    mixed: bool,
     #[cfg(test)]
     pub builds: usize,
+    #[cfg(test)]
+    pub style_builds: usize,
 }
 
 pub(super) struct Snapshot {
     boxes: HashMap<Owner, Vec<BoxFragment>>,
-    styles: HashMap<Owner, ComputedStyle>,
+    styles: StyleMap,
+    /// The cascade had `@container` rules (see `ObservationCache`).
+    container_rules: bool,
+    /// The layout's items (without box metrics), whose kept groups are
+    /// expanded into `flat` when painting or hit testing first needs them.
+    display_list: crate::render::DisplayList,
+    flat: std::sync::OnceLock<crate::render::DisplayList>,
+    /// Layout results for the next snapshot of the same document, which
+    /// replays the subtrees that did not change.
+    kept: Option<protocol::KeptLayout>,
+    /// Subresources the layout needed but the view did not have (images,
+    /// fonts, stylesheets), for hosts that fetch render inputs.
+    missing: Vec<String>,
+}
+
+/// Computed styles of a document, from a full snapshot or a style-only
+/// cascade; only reads that need no box metrics.
+pub(super) struct Styles<'a>(&'a StyleMap);
+
+/// The CSSOM View client and scroll areas of an element (`client*`,
+/// `scrollWidth/Height`), in CSS pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ScrollMetrics {
+    pub client_top: f32,
+    pub client_left: f32,
+    pub client_width: f32,
+    pub client_height: f32,
+    pub scroll_width: f32,
+    pub scroll_height: f32,
+}
+
+/// Drops `value` on a background thread. A replaced snapshot frees its display
+/// list, boxes and styles (tens of thousands of allocations on large pages),
+/// which the script thread need not wait for.
+fn drop_later<T: Send + 'static>(value: T) {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    type Garbage = Box<dyn Send>;
+    static QUEUE: OnceLock<Option<Mutex<mpsc::Sender<Garbage>>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (send, receive) = mpsc::channel::<Garbage>();
+        std::thread::Builder::new()
+            .name("aero-drop".into())
+            .spawn(move || receive.into_iter().for_each(drop))
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    let value: Garbage = Box::new(value);
+    match queue.as_ref().and_then(|queue| queue.lock().ok()) {
+        Some(queue) => {
+            if let Err(mpsc::SendError(value)) = queue.send(value) {
+                drop(value);
+            }
+        }
+        None => drop(value),
+    }
 }
 
 impl ObservationCache {
+    /// Whether some layout snapshot of the document was taken.
+    pub fn laid_out(&self) -> bool {
+        self.snapshot.is_some()
+    }
+    /// The layout snapshot of `document`. `epoch` counts the host's own
+    /// invalidations of the document (see `Key`).
     pub fn get(
         &mut self,
         document: &Document,
         view: &ViewState,
-        revision: u64,
+        epoch: u64,
     ) -> anyhow::Result<&Snapshot> {
-        let key = Key {
-            document: document.root,
-            revision,
-            view: view.generation,
-        };
+        let key = Key::new(document, view, epoch);
+        if self.key != Some(key) && self.styles.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.mixed = true;
+        }
+        self.snapshot(document, view, key)?;
+        self.layout_read = true;
+        Ok(self.snapshot.as_ref().expect("matching observation"))
+    }
+
+    fn snapshot(&mut self, document: &Document, view: &ViewState, key: Key) -> anyhow::Result<()> {
         if self.key != Some(key) {
             // A failed observation must not poison a previously valid entry.
-            let snapshot = Snapshot::build(document, view)?;
-            self.snapshot = Some(snapshot);
+            let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
+            let snapshot = Snapshot::build(document, view, previous)?;
+            self.container_rules = snapshot.container_rules.then_some(document.root);
+            if let Some(old) = self.snapshot.replace(snapshot) {
+                drop_later(old);
+            }
             self.key = Some(key);
+            self.styles = None;
+            self.layout_read = false;
             #[cfg(test)]
             {
                 self.builds += 1;
             }
         }
-        Ok(self.snapshot.as_ref().expect("matching observation"))
+        Ok(())
+    }
+
+    /// The computed styles of `document` for reads that need no box metrics
+    /// (`layout_independent`): the current snapshot's when it is up to date,
+    /// else those of a cascade without layout, resources or paint. Documents
+    /// with `@container` rules need layout for their final styles and get a
+    /// full snapshot.
+    pub fn styles(
+        &mut self,
+        document: &Document,
+        view: &ViewState,
+        epoch: u64,
+    ) -> anyhow::Result<Styles<'_>> {
+        let key = Key::new(document, view, epoch);
+        let current = self.styles.as_ref().is_some_and(|(k, _)| *k == key);
+        if self.mixed && self.key != Some(key) && !current && !self.layout_read {
+            // The previous key's snapshot served only style reads.
+            self.mixed = false;
+        }
+        if self.key != Some(key)
+            && !current
+            && !self.mixed
+            && self.container_rules != Some(document.root)
+        {
+            let inputs = &view.inputs;
+            let styled = protocol::prepare_styles(
+                document,
+                inputs.width,
+                inputs.height,
+                view.resource_url(),
+                &inputs.resources,
+            )?;
+            #[cfg(test)]
+            {
+                self.style_builds += 1;
+            }
+            match styled {
+                Some(styled) if styled.has_container_rules => {
+                    self.container_rules = Some(document.root);
+                }
+                styled => {
+                    self.container_rules = None;
+                    self.styles = Some((key, style_map(styled)));
+                }
+            }
+        }
+        if self.styles.as_ref().is_some_and(|(k, _)| *k == key) {
+            let (_, styles) = self.styles.as_ref().expect("matching styles");
+            return Ok(Styles(styles));
+        }
+        self.snapshot(document, view, key)?;
+        Ok(Styles(
+            &self.snapshot.as_ref().expect("matching observation").styles,
+        ))
     }
 }
 
+/// Whether a `getComputedStyle` read of `property` resolves from computed
+/// styles alone: custom properties and longhands whose resolved value is
+/// never a used value (CSSOM §resolved values: sizes, margins and paddings
+/// are, and so are the transform values that depend on the border box).
+pub(super) fn layout_independent(property: &str) -> bool {
+    if property.starts_with("--") {
+        return true;
+    }
+    shorthand_longhands(&property.to_ascii_lowercase()).is_none_or(|ids| {
+        ids.into_iter()
+            .all(|id| !uses_metrics(id) && !uses_metrics(id.mirrored()))
+    })
+}
+
+fn uses_metrics(id: LonghandId) -> bool {
+    super::computed_style::uses_metrics(id)
+}
+
+fn style_map(styled: Option<crate::style::StyledDocument<'_>>) -> StyleMap {
+    let Some(styled) = styled else {
+        return StyleMap::default();
+    };
+    let tree = styled.tree;
+    let mut styles = StyleMap::with_capacity_and_hasher(
+        tree.styles.len() + tree.pseudo_styles.len(),
+        Default::default(),
+    );
+    styles.extend(
+        tree.styles
+            .into_iter()
+            .map(|(element, style)| ((element.id, None), style)),
+    );
+    styles.extend(
+        tree.pseudo_styles
+            .into_iter()
+            .map(|((element, pseudo), style)| ((element.id, Some(pseudo.into())), style)),
+    );
+    styles
+}
+
+impl Styles<'_> {
+    pub fn names(&self, node: NodeId, pseudo: &str) -> Vec<String> {
+        names(self.0, node, pseudo)
+    }
+
+    /// As `Snapshot::resolved`, for `layout_independent` properties only.
+    pub fn resolved(&self, node: NodeId, pseudo: &str, property: &str) -> String {
+        debug_assert!(layout_independent(property));
+        resolved(self.0, None, node, pseudo, property)
+    }
+}
+
+/// `AERO_VERIFY_MEMO`: lays the document out again without kept results and
+/// reports where that differs from `list` (debugging aid for `LayoutMemo`).
+fn verify_memo(
+    document: &Document,
+    view: &ViewState,
+    list: &crate::render::DisplayList,
+    styles: &StyleMap,
+) {
+    let inputs = &view.inputs;
+    let Ok(fresh) = protocol::prepare_layout(
+        document,
+        inputs.width,
+        inputs.height,
+        view.resource_url(),
+        &inputs.resources,
+        false,
+    ) else {
+        return;
+    };
+    let fresh_styles = style_map(fresh.styled);
+    let fresh = fresh.display_list;
+    let differing = fresh_styles
+        .iter()
+        .filter(|(owner, style)| styles.get(owner).is_none_or(|kept| kept != *style))
+        .count();
+    if differing > 0 || fresh_styles.len() != styles.len() {
+        eprintln!(
+            "AERO_VERIFY_MEMO style mismatch: {differing} differing, {} vs {} fresh",
+            styles.len(),
+            fresh_styles.len()
+        );
+    }
+    // Image indices differ when kept items index the previous layout's list
+    // (appended to this one); compare the images they name.
+    let show = |l: &crate::render::DisplayList| {
+        use crate::render::DisplayItem as D;
+        let item = |i: &D| {
+            let mut i = i.clone();
+            let image = match &mut i {
+                D::Image { image, .. }
+                | D::MaskedColor { image, .. }
+                | D::BackgroundImage { image, .. } => Some(std::mem::take(image)),
+                _ => None,
+            };
+            let named = image
+                .and_then(|n| l.images.get(n))
+                .map(|img| (img.width(), img.height()));
+            round_numbers(&format!("{i:?} {named:?}"))
+        };
+        (
+            l.items.iter().map(item).collect::<Vec<_>>(),
+            l.boxes
+                .iter()
+                .map(|b| round_numbers(&format!("{:?}", b.metrics)))
+                .collect::<Vec<_>>(),
+            l.content_height,
+        )
+    };
+    let (a, b) = (show(list), show(&fresh));
+    if a != b {
+        let first = a.0.iter().zip(&b.0).position(|(x, y)| x != y);
+        eprintln!(
+            "AERO_VERIFY_MEMO mismatch: items {} vs {} fresh, boxes {} vs {}, height {} vs {}, first differing item {first:?}: {:?} vs {:?}",
+            a.0.len(),
+            b.0.len(),
+            a.1.len(),
+            b.1.len(),
+            a.2,
+            b.2,
+            first.map(|i| &a.0[i]),
+            first.map(|i| &b.0[i]),
+        );
+        let first_box = a.1.iter().zip(&b.1).position(|(x, y)| x != y);
+        if let Some(i) = first_box {
+            eprintln!("  first differing box {i}: {} vs {}", a.1[i], b.1[i]);
+        }
+    }
+}
+
+/// `text` with each decimal number rounded to 0.01 (kept results are placed by
+/// summed offsets, which may differ from a fresh layout in the last bit).
+fn round_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == 'e' || c == '-'))
+            .unwrap_or(tail.len());
+        let number = &tail[..end];
+        match number.parse::<f64>() {
+            Ok(value) if number.contains('.') => out.push_str(&format!("{value:.2}")),
+            _ => out.push_str(number),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Snapshot {
-    fn build(document: &Document, view: &ViewState) -> anyhow::Result<Self> {
+    fn build(
+        document: &Document,
+        view: &ViewState,
+        previous: Option<&protocol::KeptLayout>,
+    ) -> anyhow::Result<Self> {
         let inputs = &view.inputs;
-        let prepared = protocol::prepare_layout(
+        let (mut prepared, kept) = protocol::prepare_layout_kept(
             document,
             inputs.width,
             inputs.height,
-            inputs.url.as_deref(),
+            view.resource_url(),
             &inputs.resources,
             false,
+            // AERO_NO_MEMO: lay out from scratch each time (for comparisons).
+            (std::env::var_os("AERO_NO_MEMO").is_none())
+                .then_some((previous, view.resource_generation)),
         )?;
-        let mut boxes: HashMap<Owner, Vec<BoxFragment>> = HashMap::new();
-        for fragment in prepared.display_list.boxes {
+        let container_rules = prepared.container_rules;
+        let missing = std::mem::take(&mut prepared.missing_resources);
+        let styles = style_map(prepared.styled.take());
+        if previous.is_some() && std::env::var_os("AERO_VERIFY_MEMO").is_some() {
+            let mut flat = crate::render::flatten_kept_list(document, &prepared.display_list);
+            flat.boxes = std::mem::take(&mut prepared.display_list.boxes);
+            verify_memo(document, view, &flat, &styles);
+            prepared.display_list.boxes = flat.boxes;
+        }
+        let mut boxes: HashMap<Owner, Vec<BoxFragment>> = HashMap::with_capacity_and_hasher(
+            prepared.display_list.boxes.len(),
+            Default::default(),
+        );
+        for fragment in std::mem::take(&mut prepared.display_list.boxes) {
             boxes
                 .entry((fragment.metrics.node, fragment.metrics.pseudo))
                 .or_default()
                 .push(fragment);
         }
-        let mut styles = HashMap::new();
-        if let Some(styled) = prepared.styled {
-            styles.extend(styled.tree.styles.into_iter().map(|(element, style)| {
-                ((element.id, None), std::sync::Arc::unwrap_or_clone(style))
-            }));
-            styles.extend(styled.tree.pseudo_styles.into_iter().map(
-                |((element, pseudo), style)| {
-                    (
-                        (element.id, Some(pseudo.into())),
-                        std::sync::Arc::unwrap_or_clone(style),
-                    )
-                },
-            ));
-        }
-        Ok(Self { boxes, styles })
+        Ok(Self {
+            boxes,
+            styles,
+            container_rules,
+            display_list: prepared.display_list,
+            flat: std::sync::OnceLock::new(),
+            kept,
+            missing,
+        })
     }
 
-    pub fn rects(&self, node: NodeId, scroll: f32, height: f32) -> Vec<Rect> {
+    /// Subresources the layout needed but the view did not supply.
+    pub fn missing(&self) -> &[String] {
+        &self.missing
+    }
+
+    /// The content box size of an element's first box fragment (an iframe's
+    /// viewport), if it has one.
+    pub fn content_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        let fragment = self.boxes.get(&(node, None))?.first()?;
+        Some(fragment.metrics.content_size)
+    }
+
+    /// The content box of an element's first box fragment in document
+    /// coordinates (where an iframe paints its document).
+    pub fn content_box(&self, node: NodeId) -> Option<Rect> {
+        Some(
+            self.boxes
+                .get(&(node, None))?
+                .first()?
+                .metrics
+                .content_box(),
+        )
+    }
+
+    /// The paint items of the document, for compositing into its embedder
+    /// (`document` is the snapshot's, unchanged since).
+    pub fn display_list(&self, document: &Document) -> &crate::render::DisplayList {
+        self.flat
+            .get_or_init(|| crate::render::flatten_kept_list(document, &self.display_list))
+    }
+
+    /// The topmost node hit at viewport point (`x`, `y`), as `node_at`
+    /// reports it (text nodes for text).
+    pub fn node_at(
+        &self,
+        document: &Document,
+        x: f32,
+        y: f32,
+        scroll: f32,
+        height: f32,
+    ) -> Option<NodeId> {
+        self.display_list(document)
+            .node_at(x, y, scroll, &document.scroll_offsets, height)
+    }
+
+    /// Client and scroll areas. The root element's client area is the
+    /// viewport and its scroll area the document's; other elements have a
+    /// padding-box client area (no scrollbars) and a scroll area that covers
+    /// their descendants' border boxes plus the end padding. Elements with no
+    /// box or only inline boxes report zeros.
+    pub fn scroll_metrics(
+        &self,
+        document: &Document,
+        node: NodeId,
+        viewport: (f32, f32),
+    ) -> ScrollMetrics {
+        let root = document
+            .children(document.root)
+            .find(|id| matches!(document.node(*id).kind, NodeKind::Element(_)));
+        if root == Some(node) {
+            let width = self.display_list.width.max(viewport.0 as u32) as f32;
+            return ScrollMetrics {
+                client_width: viewport.0,
+                client_height: viewport.1,
+                scroll_width: width.max(viewport.0),
+                scroll_height: self.display_list.content_height.max(viewport.1),
+                ..Default::default()
+            };
+        }
+        let Some(first) = self
+            .boxes
+            .get(&(node, None))
+            .and_then(|boxes| boxes.first())
+        else {
+            return ScrollMetrics::default();
+        };
+        let metrics = &first.metrics;
+        if metrics.inline {
+            return ScrollMetrics::default();
+        }
+        let [top, right, bottom, left] = metrics.border;
+        let (x, y) = (metrics.border_box.x + left, metrics.border_box.y + top);
+        let width = (metrics.border_box.width - left - right).max(0.);
+        let height = (metrics.border_box.height - top - bottom).max(0.);
+        let (mut extent_x, mut extent_y) = (x + width, y + height);
+        let mut pending: Vec<NodeId> = document.children(node).collect();
+        while let Some(id) = pending.pop() {
+            for fragment in self.boxes.get(&(id, None)).into_iter().flatten() {
+                let rect = fragment.metrics.border_box;
+                extent_x = extent_x.max(rect.x + rect.width + metrics.padding[1]);
+                extent_y = extent_y.max(rect.y + rect.height + metrics.padding[2]);
+            }
+            pending.extend(document.children(id));
+        }
+        ScrollMetrics {
+            client_top: top,
+            client_left: left,
+            client_width: width,
+            client_height: height,
+            scroll_width: extent_x - x,
+            scroll_height: extent_y - y,
+        }
+    }
+
+    /// The overlay scrollbar thumbs of scroll container `node` at scroll
+    /// position `offset`, in document coordinates: one per `overflow` auto or
+    /// scroll axis whose content overflows, inside its padding box.
+    pub fn scrollbar_thumbs(
+        &self,
+        document: &Document,
+        node: NodeId,
+        viewport: (f32, f32),
+        offset: (f32, f32),
+    ) -> Vec<Rect> {
+        const THICKNESS: f32 = 6.;
+        const INSET: f32 = 2.;
+        const MIN_LENGTH: f32 = 20.;
+        let Some(first) = self
+            .boxes
+            .get(&(node, None))
+            .and_then(|boxes| boxes.first())
+        else {
+            return Vec::new();
+        };
+        let m = self.scroll_metrics(document, node, viewport);
+        let (x, y) = (
+            first.metrics.border_box.x + m.client_left,
+            first.metrics.border_box.y + m.client_top,
+        );
+        let scrolls = |property| {
+            matches!(
+                self.resolved(node, "", property).as_str(),
+                "auto" | "scroll"
+            )
+        };
+        // The thumb's start and length along a track of the client size.
+        let thumb = |client: f32, scroll: f32, offset: f32| {
+            let track = client - 2. * INSET;
+            let length = (track * client / scroll).max(MIN_LENGTH);
+            let progress = (offset / (scroll - client)).clamp(0., 1.);
+            (INSET + progress * (track - length), length)
+        };
+        let mut thumbs = Vec::new();
+        if scrolls("overflow-y")
+            && m.scroll_height > m.client_height + 0.5
+            && m.client_height > 2. * MIN_LENGTH
+        {
+            let (start, length) = thumb(m.client_height, m.scroll_height, offset.1);
+            thumbs.push(Rect {
+                x: x + m.client_width - INSET - THICKNESS,
+                y: y + start,
+                width: THICKNESS,
+                height: length,
+            });
+        }
+        if scrolls("overflow-x")
+            && m.scroll_width > m.client_width + 0.5
+            && m.client_width > 2. * MIN_LENGTH
+        {
+            let (start, length) = thumb(m.client_width, m.scroll_width, offset.0);
+            thumbs.push(Rect {
+                x: x + start,
+                y: y + m.client_height - INSET - THICKNESS,
+                width: length,
+                height: THICKNESS,
+            });
+        }
+        thumbs
+    }
+
+    pub fn rects(
+        &self,
+        node: NodeId,
+        scroll: f32,
+        offsets: &crate::render::ScrollOffsets,
+        height: f32,
+    ) -> Vec<Rect> {
         self.boxes
             .get(&(node, None))
             .into_iter()
             .flatten()
-            .map(|fragment| fragment.client_rect(scroll, height))
+            .map(|fragment| fragment.client_rect(scroll, offsets, height))
             .collect()
     }
 
-    fn owner(node: NodeId, pseudo: &str) -> Option<Owner> {
-        Some((
-            node,
-            match pseudo {
-                ":before" | "::before" => Some(BoxPseudo::Before),
-                ":after" | "::after" => Some(BoxPseudo::After),
-                "::marker" => Some(BoxPseudo::Marker),
-                value if !value.starts_with(':') => None,
-                _ => return None,
-            },
-        ))
-    }
-
+    #[cfg(test)]
     pub fn names(&self, node: NodeId, pseudo: &str) -> Vec<String> {
-        let Some(style) = Self::owner(node, pseudo).and_then(|owner| self.styles.get(&owner))
-        else {
-            return Vec::new();
-        };
-        let mut names = supported_longhands().to_vec();
-        names.extend(
-            style
-                .custom_properties
-                .iter()
-                .flat_map(|map| map.keys().map(ToString::to_string)),
-        );
-        names
+        names(&self.styles, node, pseudo)
     }
 
     pub fn resolved(&self, node: NodeId, pseudo: &str, property: &str) -> String {
-        let Some(owner) = Self::owner(node, pseudo) else {
-            return String::new();
-        };
-        let Some(style) = self.styles.get(&owner) else {
-            return String::new();
-        };
-        if property.starts_with("--") {
-            return style
-                .custom_properties
-                .as_ref()
-                .and_then(|map| map.get(property))
-                .map_or(String::new(), ToString::to_string);
-        }
-        let property = property.to_ascii_lowercase();
-        let Some(ids) = shorthand_longhands(&property) else {
-            return String::new();
-        };
-        let metrics = self
-            .boxes
-            .get(&owner)
-            .and_then(|boxes| boxes.first())
-            .map(|fragment| &fragment.metrics);
-        let values: Vec<_> = ids
-            .into_iter()
-            .map(|id| {
-                let id = if style.direction == Direction::Rtl
-                    && (property.contains("-inline-")
-                        || property.starts_with("border-start-")
-                        || property.starts_with("border-end-"))
-                {
-                    id.mirrored()
-                } else {
-                    id
-                };
-                super::computed_style::value(style, metrics, id)
-            })
-            .collect();
-        if values.len() == 1 {
-            return values[0].clone();
-        }
-        // Common axis/side shorthands share their resolved longhand values.
-        // Complex shorthand canonicalization remains separate from longhands.
-        if matches!(
-            property.as_str(),
-            "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color"
-        ) {
-            let mut n = values.len();
-            if n == 4 && values[3] == values[1] {
-                n = 3;
-            }
-            if n == 3 && values[2] == values[0] {
-                n = 2;
-            }
-            if n == 2 && values[1] == values[0] {
-                n = 1;
-            }
-            return values[..n].join(" ");
-        }
-        if values.len() == 2
-            && (property.contains("-inline")
-                || property.contains("-block")
-                || matches!(property.as_str(), "overflow" | "gap" | "grid-gap"))
-        {
-            return if values[0] == values[1] {
-                values[0].clone()
-            } else {
-                values.join(" ")
-            };
-        }
-        String::new()
+        resolved(&self.styles, Some(&self.boxes), node, pseudo, property)
     }
+}
+
+fn owner(node: NodeId, pseudo: &str) -> Option<Owner> {
+    Some((
+        node,
+        match pseudo {
+            ":before" | "::before" => Some(BoxPseudo::Before),
+            ":after" | "::after" => Some(BoxPseudo::After),
+            "::marker" => Some(BoxPseudo::Marker),
+            value if !value.starts_with(':') => None,
+            _ => return None,
+        },
+    ))
+}
+
+fn names(styles: &StyleMap, node: NodeId, pseudo: &str) -> Vec<String> {
+    let Some(style) = owner(node, pseudo).and_then(|owner| styles.get(&owner)) else {
+        return Vec::new();
+    };
+    let mut names = supported_longhands().to_vec();
+    names.extend(
+        style
+            .custom_properties
+            .iter()
+            .flat_map(|map| map.keys().map(ToString::to_string)),
+    );
+    names
+}
+
+/// The resolved value of `property`; `boxes` gives the used box metrics,
+/// absent only for `layout_independent` properties.
+fn resolved(
+    styles: &StyleMap,
+    boxes: Option<&HashMap<Owner, Vec<BoxFragment>>>,
+    node: NodeId,
+    pseudo: &str,
+    property: &str,
+) -> String {
+    let Some(owner) = owner(node, pseudo) else {
+        return String::new();
+    };
+    let Some(style) = styles.get(&owner) else {
+        return String::new();
+    };
+    if property.starts_with("--") {
+        return style
+            .custom_properties
+            .as_ref()
+            .and_then(|map| map.get(property))
+            .map_or(String::new(), ToString::to_string);
+    }
+    let property = property.to_ascii_lowercase();
+    let Some(ids) = shorthand_longhands(&property) else {
+        return String::new();
+    };
+    let metrics = boxes
+        .and_then(|boxes| boxes.get(&owner))
+        .and_then(|boxes| boxes.first())
+        .map(|fragment| &fragment.metrics);
+    let values: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let id = if style.direction == Direction::Rtl
+                && (property.contains("-inline-")
+                    || property.starts_with("border-start-")
+                    || property.starts_with("border-end-"))
+            {
+                id.mirrored()
+            } else {
+                id
+            };
+            super::computed_style::value(style, metrics, id)
+        })
+        .collect();
+    if values.len() == 1 {
+        return values[0].clone();
+    }
+    // Common axis/side shorthands share their resolved longhand values.
+    // Complex shorthand canonicalization remains separate from longhands.
+    if matches!(
+        property.as_str(),
+        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color"
+    ) {
+        let mut n = values.len();
+        if n == 4 && values[3] == values[1] {
+            n = 3;
+        }
+        if n == 3 && values[2] == values[0] {
+            n = 2;
+        }
+        if n == 2 && values[1] == values[0] {
+            n = 1;
+        }
+        return values[..n].join(" ");
+    }
+    if values.len() == 2
+        && (property.contains("-inline")
+            || property.contains("-block")
+            || matches!(property.as_str(), "overflow" | "gap" | "grid-gap"))
+    {
+        return if values[0] == values[1] {
+            values[0].clone()
+        } else {
+            values.join(" ")
+        };
+    }
+    String::new()
+}
+
+/// One piece of `innerText` output: text (collapsible when its white-space
+/// collapses) or a required line break count.
+enum TextItem {
+    Text(String, bool),
+    Break(u8),
+}
+
+impl Snapshot {
+    /// HTML `innerText` of an element that is being rendered (None when it is
+    /// not, so the caller falls back to its text content): text in tree order
+    /// with CSS white-space collapsing, `<br>` as a newline, block-level boxes
+    /// as one required line break, `<p>` as two, tabs between table cells and
+    /// newlines between rows; hidden and undisplayed content is skipped.
+    pub fn inner_text(&self, document: &Document, node: NodeId) -> Option<String> {
+        let style = self.styles.get(&(node, None))?;
+        if style.display == Display::None || !self.boxes.contains_key(&(node, None)) {
+            return None;
+        }
+        let mut items = Vec::new();
+        self.collect_text(document, node, style, &mut items);
+        let mut output = String::new();
+        let mut pending = 0u8;
+        let mut collapsible_end = false;
+        for item in items {
+            match item {
+                TextItem::Break(count) => pending = pending.max(count),
+                TextItem::Text(text, collapsible) => {
+                    let mut text = text.as_str();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if pending > 0 && !output.is_empty() {
+                        if collapsible_end {
+                            output.truncate(output.trim_end_matches(' ').len());
+                        }
+                        output.extend(std::iter::repeat_n('\n', usize::from(pending)));
+                    }
+                    pending = 0;
+                    if collapsible && (output.is_empty() || output.ends_with(['\n', ' '])) {
+                        text = text.trim_start_matches(' ');
+                    }
+                    output.push_str(text);
+                    collapsible_end = collapsible;
+                }
+            }
+        }
+        if collapsible_end {
+            output.truncate(output.trim_end_matches(' ').len());
+        }
+        Some(output)
+    }
+
+    fn collect_text(
+        &self,
+        document: &Document,
+        node: NodeId,
+        style: &ComputedStyle,
+        items: &mut Vec<TextItem>,
+    ) {
+        for child in document.children(node) {
+            match &document.node(child).kind {
+                NodeKind::Text(text) => {
+                    if style.visibility != Visibility::Visible {
+                        continue;
+                    }
+                    let collapsible = matches!(
+                        style.white_space,
+                        WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine
+                    );
+                    items.push(TextItem::Text(
+                        collapse_white_space(text, style.white_space),
+                        collapsible,
+                    ));
+                }
+                NodeKind::Element(element) => {
+                    let Some(child_style) = self.styles.get(&(child, None)) else {
+                        continue;
+                    };
+                    if child_style.display == Display::None {
+                        continue;
+                    }
+                    let html = &*element.name.ns == "http://www.w3.org/1999/xhtml";
+                    let local = &*element.name.local;
+                    if html && local == "br" {
+                        items.push(TextItem::Text("\n".into(), false));
+                        continue;
+                    }
+                    // Replaced and form controls contribute no text.
+                    if html
+                        && matches!(
+                            local,
+                            "textarea"
+                                | "select"
+                                | "input"
+                                | "video"
+                                | "audio"
+                                | "canvas"
+                                | "iframe"
+                                | "object"
+                                | "img"
+                        )
+                    {
+                        continue;
+                    }
+                    let display = child_style.display;
+                    let paragraph = html && local == "p";
+                    let block = !display.is_inline_level()
+                        && !matches!(
+                            display,
+                            Display::Contents | Display::TableCell | Display::TableRow
+                        );
+                    let breaks = if paragraph { 2 } else { u8::from(block) };
+                    if breaks > 0 {
+                        items.push(TextItem::Break(breaks));
+                    }
+                    self.collect_text(document, child, child_style, items);
+                    if breaks > 0 {
+                        items.push(TextItem::Break(breaks));
+                    }
+                    let later_sibling = |wanted: Display| {
+                        std::iter::successors(document.node(child).next_sibling, |&id| {
+                            document.node(id).next_sibling
+                        })
+                        .any(|id| {
+                            self.styles
+                                .get(&(id, None))
+                                .is_some_and(|s| s.display == wanted)
+                        })
+                    };
+                    if display == Display::TableCell && later_sibling(Display::TableCell) {
+                        items.push(TextItem::Text("\t".into(), false));
+                    }
+                    if display == Display::TableRow && later_sibling(Display::TableRow) {
+                        items.push(TextItem::Break(1));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The `offset*` metrics of an element: its offsetParent and its border
+    /// box's position (relative to the offsetParent's padding edge, or the
+    /// initial containing block when that is null or the body) and size, all
+    /// ignoring transforms. None when the element has no box.
+    pub fn offset(&self, document: &Document, node: NodeId) -> Option<(Option<NodeId>, Rect)> {
+        let fragments = self.boxes.get(&(node, None))?;
+        let first = fragments.first()?.metrics.border_box;
+        let (mut right, mut bottom) = (first.x + first.width, first.y + first.height);
+        for fragment in fragments {
+            let rect = fragment.metrics.border_box;
+            right = right.max(rect.x + rect.width);
+            bottom = bottom.max(rect.y + rect.height);
+        }
+        let html_name = |id: NodeId, names: &[&str]| {
+            matches!(&document.node(id).kind, NodeKind::Element(e)
+                if &*e.name.ns == "http://www.w3.org/1999/xhtml" && names.contains(&&*e.name.local))
+        };
+        let style = self.styles.get(&(node, None));
+        let fixed = style.is_some_and(|s| s.position == Position::Fixed);
+        let mut parent = None;
+        if !fixed && !html_name(node, &["body", "html"]) {
+            let positioned = style.is_some_and(|s| s.position != Position::Static);
+            let mut ancestor = document.node(node).parent;
+            while let Some(id) = ancestor {
+                if let Some(ancestor_style) = self.styles.get(&(id, None))
+                    && (ancestor_style.position != Position::Static
+                        || html_name(id, &["body"])
+                        || (!positioned && html_name(id, &["td", "th", "table"])))
+                {
+                    parent = Some(id);
+                    break;
+                }
+                ancestor = document.node(id).parent;
+            }
+        }
+        let origin = parent
+            .filter(|&id| !html_name(id, &["body"]))
+            .and_then(|id| self.boxes.get(&(id, None))?.first())
+            .map_or((0., 0.), |fragment| {
+                let metrics = &fragment.metrics;
+                (
+                    metrics.border_box.x + metrics.border[3],
+                    metrics.border_box.y + metrics.border[0],
+                )
+            });
+        Some((
+            parent,
+            Rect {
+                x: first.x - origin.0,
+                y: first.y - origin.1,
+                width: right - first.x,
+                height: bottom - first.y,
+            },
+        ))
+    }
+}
+
+/// CSS white-space processing of one text node: collapsible runs become one
+/// space (pre-line keeps its newlines, without the spaces around them).
+fn collapse_white_space(text: &str, white_space: WhiteSpace) -> String {
+    let preserve_newlines = match white_space {
+        WhiteSpace::Normal | WhiteSpace::Nowrap => false,
+        WhiteSpace::PreLine => true,
+        _ => return text.replace("\r\n", "\n"),
+    };
+    let mut output = String::with_capacity(text.len());
+    let mut space = false;
+    for ch in text.chars() {
+        if ch == '\n' && preserve_newlines {
+            output.truncate(output.trim_end_matches(' ').len());
+            output.push('\n');
+            space = true;
+        } else if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C') {
+            if !space {
+                output.push(' ');
+            }
+            space = true;
+        } else {
+            output.push(ch);
+            space = false;
+        }
+    }
+    // Spaces after a preserved newline collapse away.
+    if preserve_newlines {
+        output = output.replace("\n ", "\n");
+    }
+    output
 }
 
 fn supported_longhands() -> &'static [String] {
@@ -277,7 +1031,10 @@ mod tests {
             assert_eq!(snapshot.resolved(box_node, "", name), expected, "{name}");
         }
         assert_eq!(snapshot.resolved(query, "", "width"), "77px");
-        assert_eq!(snapshot.rects(box_node, 0., 600.)[0].width, 248.);
+        assert_eq!(
+            snapshot.rects(box_node, 0., &Default::default(), 600.)[0].width,
+            248.
+        );
         assert_eq!(snapshot.resolved(box_node, "::before", "width"), "30px");
         assert_eq!(
             snapshot.resolved(box_node, ":before", "content"),
@@ -327,10 +1084,11 @@ mod tests {
         .unwrap();
         let mut cache = ObservationCache::default();
         assert_eq!(cache.builds, 0);
-        let old = cache
-            .get(&document, &view, 0)
-            .unwrap()
-            .rects(node, 0., 200.);
+        let old =
+            cache
+                .get(&document, &view, 0)
+                .unwrap()
+                .rects(node, 0., &Default::default(), 200.);
         assert_eq!(old[0].width, 40.);
         assert_eq!(
             cache
@@ -349,7 +1107,7 @@ mod tests {
             cache
                 .get(&document, &view, 2)
                 .unwrap()
-                .rects(node, 0., 200.)[0]
+                .rects(node, 0., &Default::default(), 200.)[0]
                 .height,
             30.
         );
@@ -363,10 +1121,11 @@ mod tests {
             scroll_y: 10.,
         })
         .unwrap();
-        let rect = cache
-            .get(&document, &view, 2)
-            .unwrap()
-            .rects(node, 10., 300.)[0];
+        let rect =
+            cache
+                .get(&document, &view, 2)
+                .unwrap()
+                .rects(node, 10., &Default::default(), 300.)[0];
         assert_eq!((rect.width, rect.y), (80., -10.));
         assert_eq!(cache.builds, 3);
         view.supply(protocol::Resource {
@@ -378,7 +1137,7 @@ mod tests {
             cache
                 .get(&document, &view, 2)
                 .unwrap()
-                .rects(node, 10., 300.)[0]
+                .rects(node, 10., &Default::default(), 300.)[0]
                 .width,
             99.
         );
@@ -389,7 +1148,7 @@ mod tests {
             cache
                 .get(&document, &view, 3)
                 .unwrap()
-                .rects(node, 10., 300.)
+                .rects(node, 10., &Default::default(), 300.)
                 .is_empty()
         );
         assert_eq!(
@@ -410,7 +1169,10 @@ mod tests {
         let mut cache = ObservationCache::default();
         let snapshot = cache.get(&document, &view, 0).unwrap();
         assert_eq!(snapshot.resolved(node, "", "width"), "77px");
-        assert_eq!(snapshot.rects(node, 0., 600.)[0].width, 77.);
+        assert_eq!(
+            snapshot.rects(node, 0., &Default::default(), 600.)[0].width,
+            77.
+        );
         assert_eq!(snapshot.resolved(node, "", "--Answer"), "ok");
         assert_eq!(snapshot.resolved(node, "", "--answer"), "");
         let generation = view.generation;
@@ -435,10 +1197,141 @@ mod tests {
             cache
                 .get(&fresh, &view, 0)
                 .unwrap()
-                .rects(fresh_node, 0., 600.)[0]
+                .rects(fresh_node, 0., &Default::default(), 600.)[0]
                 .width,
             13.
         );
         assert_eq!(cache.builds, 2, "document identity belongs to the key");
+    }
+
+    #[test]
+    fn layout_independent_properties_exclude_used_value_longhands() {
+        for property in [
+            "display",
+            "Visibility",
+            "color",
+            "font-size",
+            "top",
+            "inset",
+            "min-width",
+            "max-height",
+            "border-top-width",
+            "--Custom",
+            "unknown-property",
+        ] {
+            assert!(layout_independent(property), "{property}");
+        }
+        for property in [
+            "width",
+            "HEIGHT",
+            "margin",
+            "margin-left",
+            "padding",
+            "padding-inline-start",
+            "margin-block",
+            "inline-size",
+            "transform",
+            "transform-origin",
+        ] {
+            assert!(!layout_independent(property), "{property}");
+        }
+    }
+
+    #[test]
+    fn style_reads_cascade_without_layout_and_agree_with_the_snapshot() {
+        let mut document = crate::parser::parse(
+            br#"<!doctype html><style>
+            body{margin:0} #box{display:flex;color:rgb(1,2,3);width:50%;--Answer:yes}
+            .hidden{visibility:hidden} #box::before{content:'x';color:red}
+            </style><div id=box></div>"#,
+        )
+        .unwrap();
+        let node = document.get_element_by_id("box").unwrap();
+        let view = ViewState::new(Default::default()).unwrap();
+        let mut cache = ObservationCache::default();
+        let styles = cache.styles(&document, &view, 0).unwrap();
+        assert_eq!(styles.resolved(node, "", "display"), "flex");
+        assert_eq!(styles.resolved(node, "", "color"), "rgb(1, 2, 3)");
+        assert_eq!(styles.resolved(node, "", "--Answer"), "yes");
+        assert_eq!(styles.resolved(node, "::before", "color"), "rgb(255, 0, 0)");
+        assert!(styles.names(node, "").iter().any(|name| name == "--Answer"));
+        assert_eq!((cache.builds, cache.style_builds), (0, 1));
+        cache.styles(&document, &view, 0).unwrap();
+        assert_eq!(
+            (cache.builds, cache.style_builds),
+            (0, 1),
+            "an unchanged document reuses its styles"
+        );
+        document.set_attribute(node, "class", "hidden").unwrap();
+        assert_eq!(
+            cache
+                .styles(&document, &view, 0)
+                .unwrap()
+                .resolved(node, "", "visibility"),
+            "hidden"
+        );
+        assert_eq!((cache.builds, cache.style_builds), (0, 2));
+        let snapshot = cache.get(&document, &view, 0).unwrap();
+        assert_eq!(snapshot.resolved(node, "", "width"), "400px");
+        assert_eq!(snapshot.resolved(node, "", "visibility"), "hidden");
+        assert_eq!(snapshot.resolved(node, "", "color"), "rgb(1, 2, 3)");
+        assert_eq!((cache.builds, cache.style_builds), (1, 2));
+        cache.styles(&document, &view, 0).unwrap();
+        assert_eq!(
+            (cache.builds, cache.style_builds),
+            (1, 2),
+            "a current snapshot answers style reads"
+        );
+        cache.styles(&document, &view, 1).unwrap();
+        assert_eq!(
+            (cache.builds, cache.style_builds),
+            (2, 2),
+            "host invalidations (epoch) belong to the key; after a key whose \
+             style reads were followed by layout reads, style reads take a snapshot"
+        );
+        document.interaction.hover = Some(node);
+        cache.styles(&document, &view, 1).unwrap();
+        assert_eq!(
+            (cache.builds, cache.style_builds),
+            (2, 3),
+            "interaction state belongs to the key; a snapshot that served only \
+             style reads returns them to the cascade alone"
+        );
+        cache.styles(&document, &view, 2).unwrap();
+        assert_eq!((cache.builds, cache.style_builds), (2, 4));
+    }
+
+    #[test]
+    fn container_query_documents_take_style_reads_from_layout() {
+        let mut document = crate::parser::parse(br#"<!doctype html><style>
+            body{margin:0} #c{width:200px;container-type:inline-size} #box{color:blue}
+            @container(min-width:150px){#box{color:green}}</style><div id=c><div id=box></div></div>"#).unwrap();
+        let node = document.get_element_by_id("box").unwrap();
+        let container = document.get_element_by_id("c").unwrap();
+        let view = ViewState::new(Default::default()).unwrap();
+        let mut cache = ObservationCache::default();
+        assert_eq!(
+            cache
+                .styles(&document, &view, 0)
+                .unwrap()
+                .resolved(node, "", "color"),
+            "rgb(0, 128, 0)"
+        );
+        assert_eq!((cache.builds, cache.style_builds), (1, 1));
+        document
+            .set_attribute(container, "style", "width:100px")
+            .unwrap();
+        assert_eq!(
+            cache
+                .styles(&document, &view, 0)
+                .unwrap()
+                .resolved(node, "", "color"),
+            "rgb(0, 0, 255)"
+        );
+        assert_eq!(
+            (cache.builds, cache.style_builds),
+            (2, 1),
+            "no second cascade without layout"
+        );
     }
 }

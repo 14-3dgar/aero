@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     io::{BufRead, Write},
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 
@@ -51,12 +52,109 @@ pub enum Command {
         #[serde(default)]
         viewport: Option<super::ScriptViewport>,
     },
+    /// Lays out (reusing the script observation layouts) and rasterizes the
+    /// document with its frames at `viewport`; the reply is `Painted`,
+    /// followed on the wire by its RGBA pixels.
+    Paint {
+        viewport: super::ScriptViewport,
+        /// Non-zero: rasterize on the renderer's raster thread. The reply
+        /// (`Painted` without pixels) comes after layout; the pixels follow
+        /// later as an unsolicited `Raster` message with this id. Frames
+        /// still queued when a newer paint arrives are skipped.
+        #[serde(default)]
+        frame_id: u64,
+    },
     Click {
         target: ClickTarget,
         x: f32,
         y: f32,
     },
+    /// Trusted user input; the reply is `Input`.
+    Input(InputEvent),
     Close,
+}
+
+/// Modifier keys held during an input event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+impl Modifiers {
+    /// The bit set `input.js` reads: 1 Shift, 2 Control, 4 Alt, 8 Meta.
+    fn bits(self) -> u8 {
+        u8::from(self.shift)
+            | u8::from(self.control) << 1
+            | u8::from(self.alt) << 2
+            | u8::from(self.meta) << 3
+    }
+}
+
+/// User input at the top-level document. Points are viewport coordinates
+/// (CSS px); buttons are DOM `MouseEvent.button` numbers (0 primary, 1
+/// auxiliary, 2 secondary). The renderer hit-tests pointer events in its
+/// current layout and runs the events' default actions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum InputEvent {
+    PointerMove {
+        x: f32,
+        y: f32,
+        modifiers: Modifiers,
+    },
+    PointerDown {
+        x: f32,
+        y: f32,
+        button: u8,
+        /// 1 for a single press, 2 for the second press of a double click…
+        clicks: u8,
+        modifiers: Modifiers,
+    },
+    PointerUp {
+        x: f32,
+        y: f32,
+        button: u8,
+        clicks: u8,
+        modifiers: Modifiers,
+    },
+    /// The pointer left the page.
+    PointerLeave,
+    /// A wheel or touchpad scroll by (`dx`, `dy`) CSS px over (`x`, `y`).
+    Wheel {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        modifiers: Modifiers,
+    },
+    /// `key` and `code` are DOM `KeyboardEvent` values; `text` is what the
+    /// key types (None for keys that type nothing, or shortcuts).
+    KeyDown {
+        key: String,
+        code: String,
+        text: Option<String>,
+        repeat: bool,
+        modifiers: Modifiers,
+    },
+    KeyUp {
+        key: String,
+        code: String,
+        modifiers: Modifiers,
+    },
+    /// The user pasted `text` (after the key that asked for it).
+    Paste { text: String },
+}
+
+/// Page state a host follows, reported with each turn's reply.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageState {
+    /// The top-level document's scroll offset (CSS px). The page owns it:
+    /// wheel input, keyboard scrolling and script change it.
+    pub scroll_y: f32,
+    /// A navigation of the top-level document the page started (link
+    /// activation, `location`), as an absolute URL.
+    pub navigation: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +169,24 @@ pub struct Response {
     pub version: u32,
     pub request_id: u64,
     pub result: Result<Reply, String>,
+    /// Raw bytes sent after the message (a `Painted` reply's pixels).
+    #[serde(skip)]
+    pub pixels: Vec<u8>,
+}
+
+impl crate::client::Message for Response {
+    fn trailer(&self) -> usize {
+        match &self.result {
+            Ok(Reply::Painted { bytes, .. } | Reply::Raster { bytes, .. }) => *bytes,
+            _ => 0,
+        }
+    }
+    fn unsolicited(&self) -> bool {
+        self.request_id == 0 && matches!(self.result, Ok(Reply::Raster { .. }))
+    }
+    fn attach(&mut self, bytes: Vec<u8>) {
+        self.pixels = bytes;
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,12 +219,75 @@ pub enum Reply {
         revision: u64,
         #[serde(default)]
         loading: bool,
+        /// Console output since the previous reply that carried console output.
+        #[serde(default)]
+        console: Vec<super::ConsoleMessage>,
+        /// Document time (ms) at which the next task becomes runnable; None
+        /// when nothing is scheduled. Hosts can wake for it instead of polling.
+        #[serde(default)]
+        next_deadline: Option<f64>,
+        /// Milliseconds until that task is runnable (0 when one is runnable
+        /// now), measured on the renderer's clock.
+        #[serde(default)]
+        next_delay_ms: Option<f64>,
+        #[serde(default)]
+        page: PageState,
+    },
+    Input {
+        errors: Vec<String>,
+        revision: u64,
+        loading: bool,
+        console: Vec<super::ConsoleMessage>,
+        /// A listener cancelled the event (its default action did not run).
+        default_prevented: bool,
+        /// The CSS cursor keyword for the element under the pointer.
+        cursor: String,
+        /// Text the user copied or cut, for the system clipboard.
+        clipboard: Option<String>,
+        page: PageState,
+    },
+    Painted {
+        revision: u64,
+        loading: bool,
+        #[serde(default)]
+        console: Vec<super::ConsoleMessage>,
+        width: u32,
+        height: u32,
+        scroll_y: f32,
+        content_height: f32,
+        display_items: usize,
+        /// Subresources the layout lacked; the host fetches them and sends
+        /// them as render inputs.
+        missing: Vec<String>,
+        /// Length of the RGBA pixel trailer (width × height × 4).
+        bytes: usize,
+        layout_us: u64,
+        raster_us: u64,
+        /// The document's title (`<title>` text, whitespace collapsed).
+        #[serde(default)]
+        title: String,
+    },
+    /// A frame rasterized off the main thread (request id 0, sent between
+    /// replies), followed by its RGBA pixels.
+    Raster {
+        frame_id: u64,
+        revision: u64,
+        width: u32,
+        height: u32,
+        scroll_y: f32,
+        content_height: f32,
+        display_items: usize,
+        bytes: usize,
+        layout_us: u64,
+        raster_us: u64,
     },
     Frame(Box<Frame>),
     Rendered {
         frame: Box<Frame>,
         revision: u64,
         loading: bool,
+        #[serde(default)]
+        console: Vec<super::ConsoleMessage>,
     },
     Clicked {
         errors: Vec<String>,
@@ -117,23 +296,358 @@ pub enum Reply {
         href: Option<String>,
         #[serde(default)]
         loading: bool,
+        #[serde(default)]
+        console: Vec<super::ConsoleMessage>,
     },
     Closed,
 }
 
 pub(super) fn respond(output: &mut impl Write, id: u64, result: Result<Reply>) -> Result<()> {
-    protocol::write_message(
-        output,
-        &Response {
-            version: protocol::VERSION,
-            request_id: id,
-            result: result.map_err(|e| format!("{e:#}")),
+    respond_with(output, id, result, &[])
+}
+
+/// Writes a reply followed by raw trailer bytes (see `Message::trailer`).
+fn respond_with(
+    output: &mut impl Write,
+    id: u64,
+    result: Result<Reply>,
+    trailer: &[u8],
+) -> Result<()> {
+    let response = Response {
+        version: protocol::VERSION,
+        request_id: id,
+        result: result.map_err(|e| format!("{e:#}")),
+        pixels: Vec::new(),
+    };
+    if trailer.is_empty() {
+        return protocol::write_message(output, &response);
+    }
+    // One flush for the message and its trailer: a `MessageWriter` writes
+    // them as one unit, never split by the raster thread's frames.
+    output.write_all(&framed(&response, trailer)?)?;
+    output.flush()?;
+    Ok(())
+}
+
+/// A length-prefixed message followed by raw trailer bytes.
+fn framed(response: &Response, trailer: &[u8]) -> Result<Vec<u8>> {
+    let json = serde_json::to_vec(response)?;
+    anyhow::ensure!(
+        json.len() <= protocol::MAX_MESSAGE,
+        "IPC message exceeds limit"
+    );
+    let mut bytes = Vec::with_capacity(4 + json.len() + trailer.len());
+    bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&json);
+    bytes.extend_from_slice(trailer);
+    Ok(bytes)
+}
+
+/// One output shared by the main loop's replies and the raster thread's
+/// frames; each `send` writes a whole message.
+#[derive(Clone)]
+pub struct SharedOutput(Arc<Mutex<Box<dyn Write + Send>>>);
+impl SharedOutput {
+    pub fn new(output: impl Write + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Box::new(output))))
+    }
+    fn send(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut output = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("renderer output poisoned"))?;
+        output.write_all(bytes)?;
+        output.flush()
+    }
+}
+
+/// Buffers writes until `flush`, then sends them as one unit.
+pub struct MessageWriter {
+    shared: SharedOutput,
+    buffer: Vec<u8>,
+}
+impl MessageWriter {
+    pub fn new(shared: SharedOutput) -> Self {
+        Self {
+            shared,
+            buffer: Vec::new(),
+        }
+    }
+}
+impl Write for MessageWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buffer.is_empty() {
+            self.shared.send(&self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+}
+
+struct RasterJob {
+    frame_id: u64,
+    list: crate::render::DisplayList,
+    offsets: crate::render::ScrollOffsets,
+    viewport: super::ScriptViewport,
+    revision: u64,
+    layout_us: u64,
+}
+
+#[derive(Default)]
+struct RasterSlot {
+    job: Option<RasterJob>,
+    closed: bool,
+}
+
+/// The renderer's raster thread: it rasterizes the newest submitted paint
+/// (a newer submission replaces a job that has not started) and sends the
+/// pixels as an unsolicited `Raster` message, while the main thread runs
+/// the page's next tasks.
+pub struct Rasterizer {
+    slot: Arc<(Mutex<RasterSlot>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Rasterizer {
+    pub fn spawn(output: SharedOutput) -> Result<Self> {
+        let slot = Arc::new((Mutex::new(RasterSlot::default()), Condvar::new()));
+        let shared = Arc::clone(&slot);
+        let thread = std::thread::Builder::new()
+            .name("aero-raster".into())
+            .spawn(move || {
+                let (lock, ready) = &*shared;
+                loop {
+                    let job = {
+                        let Ok(mut slot) = lock.lock() else {
+                            return;
+                        };
+                        loop {
+                            if let Some(job) = slot.job.take() {
+                                break job;
+                            }
+                            if slot.closed {
+                                return;
+                            }
+                            let Ok(next) = ready.wait(slot) else {
+                                return;
+                            };
+                            slot = next;
+                        }
+                    };
+                    if let Err(error) = raster_job(&output, job) {
+                        eprintln!("raster thread: {error:#}");
+                    }
+                }
+            })?;
+        Ok(Self {
+            slot,
+            thread: Some(thread),
+        })
+    }
+    fn submit(&self, job: RasterJob) {
+        let (lock, ready) = &*self.slot;
+        if let Ok(mut slot) = lock.lock() {
+            slot.job = Some(job);
+            ready.notify_one();
+        }
+    }
+}
+impl Drop for Rasterizer {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.slot;
+        if let Ok(mut slot) = lock.lock() {
+            slot.closed = true;
+            ready.notify_one();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn raster_job(output: &SharedOutput, job: RasterJob) -> Result<()> {
+    let start = std::time::Instant::now();
+    let image = crate::render::rasterize_scrolled(
+        &job.list,
+        job.viewport.height,
+        job.viewport.scroll_y,
+        &job.offsets,
+    )?;
+    let raster_us = start.elapsed().as_micros() as u64;
+    let (width, height) = image.dimensions();
+    let pixels = image.into_raw();
+    let response = Response {
+        version: protocol::VERSION,
+        request_id: 0,
+        result: Ok(Reply::Raster {
+            frame_id: job.frame_id,
+            revision: job.revision,
+            width,
+            height,
+            scroll_y: job.viewport.scroll_y,
+            content_height: job.list.content_height,
+            display_items: job.list.items.len(),
+            bytes: pixels.len(),
+            layout_us: job.layout_us,
+            raster_us,
+        }),
+        pixels: Vec::new(),
+    };
+    output.send(&framed(&response, &pixels)?)?;
+    Ok(())
+}
+
+/// Ready reply fields describing the session after a turn.
+fn ready(errors: Vec<String>) -> Reply {
+    Reply::Ready {
+        errors,
+        revision: super::host::revision(),
+        loading: super::host::is_loading(),
+        console: super::console::take(),
+        next_deadline: super::event_loop::next_deadline(),
+        next_delay_ms: super::event_loop::delay().map(|delay| delay.as_secs_f64() * 1000.),
+        page: page_state(),
+    }
+}
+
+fn page_state() -> PageState {
+    PageState {
+        scroll_y: super::host::scroll_y(),
+        navigation: super::host::take_navigation(),
+    }
+}
+
+/// Lays out and rasterizes the document for a `Paint` command: the reply
+/// and its RGBA pixels (none when the raster thread takes the frame).
+fn paint(
+    viewport: super::ScriptViewport,
+    frame_id: u64,
+    rasterizer: Option<&Rasterizer>,
+) -> Result<(Reply, Vec<u8>)> {
+    let start = std::time::Instant::now();
+    super::host::update_viewport(viewport)?;
+    let (list, offsets, missing) = super::host::paint()?;
+    let layout_us = start.elapsed().as_micros() as u64;
+    if let Some(rasterizer) = rasterizer.filter(|_| frame_id != 0) {
+        let revision = super::host::revision();
+        let reply = Reply::Painted {
+            revision,
+            loading: super::host::is_loading(),
+            console: super::console::take(),
+            width: list.width,
+            height: viewport.height,
+            scroll_y: viewport.scroll_y,
+            content_height: list.content_height,
+            display_items: list.items.len(),
+            missing,
+            bytes: 0,
+            layout_us,
+            raster_us: 0,
+            title: super::host::title(),
+        };
+        rasterizer.submit(RasterJob {
+            frame_id,
+            list,
+            offsets,
+            viewport,
+            revision,
+            layout_us,
+        });
+        return Ok((reply, Vec::new()));
+    }
+    let start = std::time::Instant::now();
+    let image =
+        crate::render::rasterize_scrolled(&list, viewport.height, viewport.scroll_y, &offsets)?;
+    let raster_us = start.elapsed().as_micros() as u64;
+    let (width, height) = image.dimensions();
+    let pixels = image.into_raw();
+    Ok((
+        Reply::Painted {
+            revision: super::host::revision(),
+            loading: super::host::is_loading(),
+            console: super::console::take(),
+            width,
+            height,
+            scroll_y: viewport.scroll_y,
+            content_height: list.content_height,
+            display_items: list.items.len(),
+            missing,
+            bytes: pixels.len(),
+            layout_us,
+            raster_us,
+            title: super::host::title(),
         },
+        pixels,
+    ))
+}
+
+/// Serves the renderer protocol on stdin/stdout, with a raster thread for
+/// off-main-thread paints.
+pub fn serve_stdio() -> Result<()> {
+    let limits = renderer_limits();
+    limit_memory(limits.memory_bytes);
+    let shared = SharedOutput::new(std::io::stdout());
+    let rasterizer = Rasterizer::spawn(shared.clone())?;
+    let mut output = MessageWriter::new(shared);
+    serve_with(
+        &mut std::io::stdin().lock(),
+        &mut output,
+        Some(&rasterizer),
+        limits,
     )
 }
 
 pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
-    let engine = ScriptEngine::new()?;
+    serve_with(input, output, None, renderer_limits())
+}
+
+/// Hosts running local benchmarks (`aero open --benchmark`) ask for the
+/// benchmark limits; pages get the conservative defaults otherwise.
+fn renderer_limits() -> super::ScriptLimits {
+    match std::env::var("AERO_SCRIPT_LIMITS").as_deref() {
+        Ok("benchmark") => super::ScriptLimits::benchmark(),
+        _ => super::ScriptLimits::default(),
+    }
+}
+
+/// Caps this process's writable private memory (`RLIMIT_DATA`) at `bytes`,
+/// or at half the machine's memory when that is less.
+fn limit_memory(bytes: u64) {
+    // SAFETY: sysconf, getrlimit and setrlimit only read and write the
+    // values passed by reference.
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+        let physical = (pages.max(0) as u64).saturating_mul(page_size.max(0) as u64);
+        let cap = if physical > 0 {
+            bytes.min(physical / 2)
+        } else {
+            bytes
+        };
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_DATA, &mut limit) != 0 {
+            return;
+        }
+        limit.rlim_cur = cap.min(limit.rlim_max);
+        if libc::setrlimit(libc::RLIMIT_DATA, &limit) != 0 {
+            eprintln!("renderer: could not limit memory to {cap} bytes");
+        }
+    }
+}
+
+fn serve_with(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    rasterizer: Option<&Rasterizer>,
+    limits: super::ScriptLimits,
+) -> Result<()> {
+    let engine = ScriptEngine::with_limits(limits)?;
     while !input.fill_buf()?.is_empty() {
         let request: Request = protocol::read_message(input)?;
         if request.version != protocol::VERSION {
@@ -203,6 +717,9 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         let pending = Cell::new(Some(request.request_id));
         let mut close = None;
         let mut clicked = None;
+        // The element under the pointer of an input turn (Some(None): a
+        // keyboard event or nothing hit).
+        let mut input_target: Option<Option<crate::dom::NodeId>> = None;
         // Resources can be requested during parsing or later retained turns. The
         // current request id binds each reply; callbacks release transport/DOM
         // borrows before evaluation or loading resumes.
@@ -251,13 +768,23 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                             None
                         },
                         loading: super::host::is_loading(),
+                        console: super::console::take(),
                     }
-                } else {
-                    Reply::Ready {
+                } else if let Some(target) = input_target.take() {
+                    Reply::Input {
                         errors: errors.to_vec(),
                         revision: super::host::revision(),
                         loading: super::host::is_loading(),
+                        console: super::console::take(),
+                        default_prevented: super::host::take_input_result() == Some(false),
+                        cursor: target
+                            .filter(|&node| connected(document, node))
+                            .map_or_else(|| "default".to_owned(), |node| cursor(document, node)),
+                        clipboard: super::host::take_clipboard(),
+                        page: page_state(),
                     }
+                } else {
+                    ready(errors.to_vec())
                 };
                 respond(output, id, Ok(reply))?;
             }
@@ -301,11 +828,7 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                         respond(
                             output,
                             id,
-                            super::host::update_render_view(&request).map(|_| Reply::Ready {
-                                errors: Vec::new(),
-                                revision: super::host::revision(),
-                                loading: super::host::is_loading(),
-                            }),
+                            super::host::update_render_view(&request).map(|_| ready(Vec::new())),
                         )?;
                     }
                     command @ (Command::Render(_) | Command::RenderRetained(_)) => {
@@ -321,7 +844,11 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                             super::host::update_render_view(&request)
                                 .and_then(|resources| {
                                     request.resources = resources;
-                                    protocol::render_document_frame(document, &request)
+                                    protocol::render_document_frame_with(
+                                        document,
+                                        &request,
+                                        &mut super::host::compose_frames,
+                                    )
                                 })
                                 .map(|f| {
                                     if retained {
@@ -329,6 +856,7 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                                             frame: Box::new(f),
                                             revision: super::host::revision(),
                                             loading: super::host::is_loading(),
+                                            console: super::console::take(),
                                         }
                                     } else {
                                         Reply::Frame(Box::new(f))
@@ -336,6 +864,13 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                                 }),
                         )?;
                     }
+                    Command::Paint { viewport, frame_id } => match viewport
+                        .validate()
+                        .and_then(|()| paint(viewport, frame_id, rasterizer))
+                    {
+                        Ok((reply, pixels)) => respond_with(output, id, Ok(reply), &pixels)?,
+                        Err(error) => respond(output, id, Err(error))?,
+                    },
                     Command::Click { target, x, y } => {
                         let target = match target {
                             ClickTarget::Node(node) => Some(node),
@@ -366,6 +901,14 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                             .into(),
                         ));
                     }
+                    Command::Input(event) => match input_source(document, &event) {
+                        Ok((source, target)) => {
+                            pending.set(Some(id));
+                            input_target = Some(target);
+                            return Ok(Some(source.into()));
+                        }
+                        Err(error) => respond(output, id, Err(error))?,
+                    },
                     Command::Advance {
                         timestamp_ms,
                         viewport,
@@ -384,7 +927,7 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                         return Ok(Some(super::SessionAction::Advance(timestamp_ms)));
                     }
                     Command::Evaluate { source } => {
-                        if source.len() > crate::parser::MAX_HTML_BYTES {
+                        if source.len() > engine.limits().script_bytes {
                             respond(
                                 output,
                                 id,
@@ -484,6 +1027,146 @@ fn element_target(
         node = current.parent?;
     }
 }
+/// The script that dispatches `event` (`input.js`) and the element under
+/// the pointer, hit-tested in the current layout (the body when nothing is).
+fn input_source(
+    document: &crate::dom::Document,
+    event: &InputEvent,
+) -> Result<(String, Option<crate::dom::NodeId>)> {
+    const INPUT: &str = "globalThis[Symbol.for('aero.input')]";
+    let hit = |x: f32, y: f32| -> Result<(u32, Option<crate::dom::NodeId>)> {
+        anyhow::ensure!(x.is_finite() && y.is_finite(), "invalid input point");
+        let target = super::host::hit_test(x, y)?
+            .or_else(|| {
+                document
+                    .find_element("body")
+                    .or_else(|| document.find_element("html"))
+            })
+            .filter(|&node| connected(document, node))
+            .and_then(|node| element_target(document, node));
+        Ok((target.map_or(Ok(0), super::host::input_handle)?, target))
+    };
+    let text = |value: &str| serde_json::to_string(value).expect("strings serialize");
+    Ok(match event {
+        InputEvent::PointerMove { x, y, modifiers } => {
+            let (handle, target) = hit(*x, *y)?;
+            let bits = modifiers.bits();
+            (
+                format!("{INPUT}.pointer('move', {handle}, {x}, {y}, 0, 0, {bits})"),
+                target,
+            )
+        }
+        InputEvent::PointerDown {
+            x,
+            y,
+            button,
+            clicks,
+            modifiers,
+        }
+        | InputEvent::PointerUp {
+            x,
+            y,
+            button,
+            clicks,
+            modifiers,
+        } => {
+            let (handle, target) = hit(*x, *y)?;
+            let kind = if matches!(event, InputEvent::PointerDown { .. }) {
+                "down"
+            } else {
+                "up"
+            };
+            let bits = modifiers.bits();
+            (
+                format!(
+                    "{INPUT}.pointer('{kind}', {handle}, {x}, {y}, {button}, {clicks}, {bits})"
+                ),
+                target,
+            )
+        }
+        InputEvent::PointerLeave => (format!("{INPUT}.pointer('leave', 0, 0, 0, 0, 0, 0)"), None),
+        InputEvent::Wheel {
+            x,
+            y,
+            dx,
+            dy,
+            modifiers,
+        } => {
+            anyhow::ensure!(dx.is_finite() && dy.is_finite(), "invalid wheel delta");
+            let (handle, target) = hit(*x, *y)?;
+            let bits = modifiers.bits();
+            (
+                format!("{INPUT}.wheel({handle}, {x}, {y}, {dx}, {dy}, {bits})"),
+                target,
+            )
+        }
+        InputEvent::KeyDown {
+            key,
+            code,
+            text: typed,
+            repeat,
+            modifiers,
+        } => {
+            let typed = typed.as_deref().map_or("null".to_owned(), text);
+            (
+                format!(
+                    "{INPUT}.key('down', {}, {}, {typed}, {repeat}, {})",
+                    text(key),
+                    text(code),
+                    modifiers.bits()
+                ),
+                None,
+            )
+        }
+        InputEvent::KeyUp {
+            key,
+            code,
+            modifiers,
+        } => (
+            format!(
+                "{INPUT}.key('up', {}, {}, null, false, {})",
+                text(key),
+                text(code),
+                modifiers.bits()
+            ),
+            None,
+        ),
+        InputEvent::Paste { text: pasted } => (format!("{INPUT}.paste({})", text(pasted)), None),
+    })
+}
+
+/// The cursor over element `node`: its computed CSS `cursor`, where `auto`
+/// shows a pointing hand over links and a text cursor over text fields.
+fn cursor(document: &crate::dom::Document, node: crate::dom::NodeId) -> String {
+    match super::host::computed_cursor(node) {
+        Some(keyword) if !keyword.is_empty() && keyword != "auto" => keyword,
+        _ => auto_cursor(document, node).to_owned(),
+    }
+}
+
+/// What `cursor: auto` shows over `node`.
+fn auto_cursor(document: &crate::dom::Document, mut node: crate::dom::NodeId) -> &'static str {
+    loop {
+        let Some(current) = document.get(node) else {
+            return "default";
+        };
+        if let crate::dom::NodeKind::Element(element) = &current.kind
+            && element.name.ns == html5ever::ns!(html)
+        {
+            match &*element.name.local {
+                "a" | "area" if element.attr("href").is_some() => return "pointer",
+                "textarea" => return "text",
+                "input" if document.input_type(node).is_text_field() => return "text",
+                _ => {}
+            }
+        }
+        let Some(parent) = current.parent else {
+            return "default";
+        };
+        node = parent;
+    }
+}
+
 fn link_target(document: &crate::dom::Document, mut node: crate::dom::NodeId) -> Option<String> {
     if !connected(document, node) {
         return None;

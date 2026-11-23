@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head>
+<script>
+  // Classic scripts, deferred scripts and module scripts share one trace.
+  globalThis.trace = [];
+  document.addEventListener('DOMContentLoaded', () => trace.push('dcl'));
+  addEventListener('load', () => {
+    trace.push('load');
+    document.documentElement.setAttribute('data-trace', trace.join(','));
+  });
+</script>
+<script defer src="defer-one.js"></script>
+<script type="module" src="diamond-main.js" id="diamond"></script>
+<script>document.getElementById('diamond').addEventListener('load', () => trace.push('module-load-event'));</script>
+<script defer src="defer-two.js"></script>
+<script type="module">
+  import { evaluations } from './diamond-shared.js';
+  import { fromA, fromB } from './cycle-a.js';
+  import { Point, ColorPoint, hasSecret } from './private-user.js';
+  trace.push('inline-module');
+  const point = new ColorPoint(3, 4, 'red');
+  document.documentElement.setAttribute('data-inline', [
+    evaluations(), fromA, fromB, point.length(), point.color, hasSecret(point), hasSecret({}),
+    Point.count, document.currentScript === null, import.meta.url,
+  ].join(' '));
+</script>
+<script nomodule>trace.push('nomodule-ran');</script>
+<script>trace.push('parser-classic');</script>
+</head>
+<body></body>
+</html>

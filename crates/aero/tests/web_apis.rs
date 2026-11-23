@@ -1,0 +1,450 @@
+#![cfg(feature = "script")]
+//! URL, Location, History and Document metadata (PLAN.md step 6.1), plus Web
+//! Storage, TextEncoder/TextDecoder, base64 and crypto.
+use aero::script::ScriptEngine;
+use std::time::Duration;
+
+const URL: &str = "https://example.test/app/index.html?mode=1";
+
+/// Runs `script` after parsing a document at `url` (with `check(condition,
+/// what)` and a `log` array) and returns the body's `data-log` attribute once
+/// every task ran, asserting no script errors.
+fn run_page(engine: &ScriptEngine, url: &str, head: &str, script: &str) -> String {
+    let html = format!(
+        "{head}<body><div id=target><a id=link href='other.html?q=1#top'>link</a></div><script>
+         const log = [];
+         const check = (condition, what) => {{ if (!condition) throw new Error('check failed: ' + what); }};
+         const out = () => document.body.setAttribute('data-log', log.join());\n{script}\nout();\n</script>"
+    );
+    let mut loader = |_: &str| -> anyhow::Result<Option<Vec<u8>>> { Ok(None) };
+    let result = engine
+        .execute_html_with_resources(
+            html.as_bytes(),
+            Duration::from_secs(5),
+            Some(url),
+            &mut loader,
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let body = result.document.find_element("body").unwrap();
+    let aero::dom::NodeKind::Element(element) = &result.document.node(body).kind else {
+        unreachable!()
+    };
+    element.attr("data-log").unwrap_or_default().to_owned()
+}
+
+fn run_log(engine: &ScriptEngine, script: &str) -> String {
+    run_page(
+        engine,
+        URL,
+        "<!doctype html><head><title> Aero \n Test </title></head>",
+        script,
+    )
+}
+
+/// SpiderMonkey initializes once per process, so one test drives the engine.
+#[test]
+fn urls_navigation_storage_and_encoding() {
+    // Some sections use the createRealm test hook.
+    let engine = ScriptEngine::with_limits(aero::script::ScriptLimits {
+        test_hooks: true,
+        ..Default::default()
+    })
+    .unwrap();
+    url_parsing_and_setters(&engine);
+    search_params(&engine);
+    location_and_fragment_navigation(&engine);
+    history_entries_and_popstate(&engine);
+    document_attributes(&engine);
+    anchors(&engine);
+    web_storage(&engine);
+    encoding_base64_and_crypto(&engine);
+    review_edge_cases(&engine);
+}
+
+fn url_parsing_and_setters(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "const url = new URL('HTTPS://user:pw@Example.COM:8080/a/./b/../c?x=1#frag');
+         check(url.href === 'https://user:pw@example.com:8080/a/c?x=1#frag', 'href ' + url.href);
+         check(url.origin === 'https://example.com:8080' && url.protocol === 'https:' && url.host === 'example.com:8080', 'origin/host');
+         check(url.hostname === 'example.com' && url.port === '8080' && url.username === 'user' && url.password === 'pw', 'credentials');
+         check(url.pathname === '/a/c' && url.search === '?x=1' && url.hash === '#frag', 'path/search/hash');
+         check(String(url) === url.href && url.toJSON() === url.href && JSON.stringify({url}) === '{\"url\":\"' + url.href + '\"}', 'stringifiers');
+         check(new URL('../x?y#z', 'https://a.test/b/c/d').href === 'https://a.test/b/x?y#z', 'relative');
+         check(new URL('https://a.test:443/').port === '' && new URL('file:///tmp/x').origin === 'null', 'default port, opaque origin');
+         try { new URL('nope'); check(false, 'invalid'); } catch (error) { check(error instanceof TypeError, 'TypeError'); }
+         try { new URL('/x', 'also-bad'); check(false, 'invalid base'); } catch (error) { check(error instanceof TypeError, 'base TypeError'); }
+         check(URL.canParse('https://a.test') && !URL.canParse('x') && URL.canParse('x', 'https://a.test/'), 'canParse');
+         check(URL.parse('x') === null && URL.parse('/p', 'https://a.test').href === 'https://a.test/p', 'parse');
+         url.protocol = 'http'; url.port = '80'; url.hostname = 'b.test'; url.pathname = 'q r'; url.hash = ''; url.username = '';
+         check(url.href === 'http://:pw@b.test/q%20r?x=1' || url.href === 'http://b.test/q%20r?x=1', 'setters ' + url.href);
+         url.password = '';
+         check(url.href === 'http://b.test/q%20r?x=1', 'password ' + url.href);
+         url.port = 'junk';
+         check(url.port === '', 'invalid port ignored');
+         url.href = 'https://c.test/?k=v';
+         check(url.host === 'c.test' && url.searchParams.get('k') === 'v', 'href setter');
+         try { url.href = 'bad'; check(false, 'href setter throws'); } catch (error) { check(error instanceof TypeError && url.host === 'c.test', 'href TypeError'); }
+         check(new URL('https://a.test/\\uD800').pathname === '/%EF%BF%BD', 'USVString conversion');
+         for (const name of ['href', 'search', 'searchParams', 'hash']) {
+           const descriptor = Object.getOwnPropertyDescriptor(URL.prototype, name);
+           check(descriptor.configurable && typeof descriptor.get === 'function', 'accessor ' + name);
+         }
+         check(Object.prototype.toString.call(url) === '[object URL]', 'toStringTag');
+         log.push('url');",
+    );
+    assert_eq!(log, "url");
+}
+
+fn search_params(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "const params = new URLSearchParams('?a=1&b=2&a=3&c=%20x+y&d');
+         check(params.get('a') === '1' && params.getAll('a').join() === '1,3' && params.get('c') === ' x y' && params.get('d') === '', 'parse');
+         check(params.has('b') && !params.has('z') && params.has('a', '3') && !params.has('a', '4') && params.size === 5, 'has/size');
+         params.append('e', 'é&=');
+         params.set('a', 'one');
+         params.delete('b');
+         params.delete('d', 'nope');
+         check(params.toString() === 'a=one&c=+x+y&d=&e=%C3%A9%26%3D', 'serialize ' + params);
+         params.sort();
+         check([...params.keys()].join() === 'a,c,d,e', 'sorted keys');
+         check([...params.values()].join('|') === 'one| x y||é&=', 'values');
+         check([...params].map(pair => pair.join('=')).join('&') === 'a=one&c= x y&d=&e=é&=', 'entries');
+         const seen = [];
+         params.forEach(function (value, key, object) { seen.push(key); check(object === params && Number(this) === 7, 'forEach this'); }, 7);
+         check(seen.join() === 'a,c,d,e', 'forEach');
+         check(new URLSearchParams({x: '1', y: 2}).toString() === 'x=1&y=2', 'record');
+         check(new URLSearchParams([['x', '1'], ['x', '2']]).getAll('x').join() === '1,2', 'pairs');
+         check(new URLSearchParams(new Map([['m', 'n']])).get('m') === 'n', 'iterable pairs');
+         check(new URLSearchParams(params).toString() === params.toString(), 'copy');
+         try { new URLSearchParams([['only-one']]); check(false, 'pair length'); } catch (error) { check(error instanceof TypeError, 'pair TypeError'); }
+         check(new URLSearchParams('a=b ~!*()\\'').toString() === 'a=b+%7E%21*%28%29%27', 'urlencoded set');
+         // Live iteration: entries appended during iteration are visited.
+         const live = new URLSearchParams('a=1'), order = [];
+         for (const [key] of live) { order.push(key); if (key === 'a') live.append('b', '2'); }
+         check(order.join() === 'a,b', 'live iteration');
+         const iterator = live[Symbol.iterator]();
+         check(Object.prototype.toString.call(iterator) === '[object URLSearchParams Iterator]' && typeof iterator[Symbol.iterator] === 'function', 'iterator');
+         // URL.searchParams is linked both ways.
+         const url = new URL('https://a.test/p?x=1#h');
+         const linked = url.searchParams;
+         check(url.searchParams === linked, 'same object');
+         linked.append('y', 'a b');
+         check(url.href === 'https://a.test/p?x=1&y=a+b#h', 'params update URL ' + url.href);
+         url.search = '?z=9';
+         check(linked.get('z') === '9' && !linked.has('x'), 'URL updates params');
+         linked.delete('z');
+         check(url.href === 'https://a.test/p#h' && url.search === '', 'empty query removed ' + url.href);
+         url.href = 'https://b.test/?q=1';
+         check(linked.get('q') === '1', 'href updates params');
+         log.push('params');",
+    );
+    assert_eq!(log, "params");
+}
+
+fn location_and_fragment_navigation(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "check(location.href === 'https://example.test/app/index.html?mode=1' && String(location) === location.href, 'href');
+         check(location.protocol === 'https:' && location.host === 'example.test' && location.hostname === 'example.test' && location.port === '', 'host parts');
+         check(location.origin === 'https://example.test' && location.pathname === '/app/index.html' && location.search === '?mode=1' && location.hash === '', 'path parts');
+         check(document.location === location && window.location === location && location instanceof Location, 'identity');
+         check(new URLSearchParams(location.search).get('mode') === '1', 'search params');
+         addEventListener('hashchange', event => {
+           check(event instanceof HashChangeEvent && event.isTrusted && !event.bubbles, 'hashchange event');
+           log.push('hashchange:' + event.oldURL.split('#')[1] + '>' + event.newURL.split('#')[1]);
+           if (event.newURL.endsWith('#c')) out();
+         });
+         onpopstate = event => { check(event instanceof PopStateEvent, 'popstate class'); log.push('popstate:' + event.state); };
+         check(typeof onpopstate === 'function', 'onpopstate');
+         location.hash = 'a';
+         log.push('sync:' + location.hash + ':' + history.length);
+         // Same fragment: no navigation.
+         location.hash = '#a';
+         location.assign('#b');
+         // The same URL again replaces the entry.
+         location.href = location.href;
+         log.push('len:' + history.length);
+         location.replace('#c');
+         log.push('replaced:' + history.length + ':' + document.URL.split('#')[1]);
+         try { location.assign('http://['); check(false, 'assign throws'); } catch (error) { check(error instanceof DOMException && error.name === 'SyntaxError', 'SyntaxError'); }
+         const descriptor = Object.getOwnPropertyDescriptor(Location.prototype, 'hash');
+         check(descriptor.configurable && descriptor.get && descriptor.set, 'accessor on prototype');
+         const event = new HashChangeEvent('hashchange', {oldURL: 'o', newURL: 'n'});
+         check(event.oldURL === 'o' && event.newURL === 'n' && new PopStateEvent('x', {state: 5}).state === 5, 'constructors');",
+    );
+    assert_eq!(
+        log,
+        "popstate:null,sync:#a:2,popstate:null,popstate:null,len:3,popstate:null,replaced:3:c,\
+         hashchange:undefined>a,hashchange:a>b,hashchange:b>c"
+    );
+}
+
+fn history_entries_and_popstate(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "check(history.length === 1 && history.state === null && history instanceof History, 'initial');
+         const state = {n: 1, list: [1, 2]};
+         history.pushState(state, '', 'page?x=1');
+         check(history.state !== state && history.state.list[1] === 2, 'state is a clone');
+         check(location.href === 'https://example.test/app/page?x=1' && document.URL === location.href && history.length === 2, 'pushed URL');
+         check(document.baseURI === location.href && document.body.baseURI === location.href, 'baseURI follows');
+         history.pushState({n: 2}, '', '/root#frag');
+         history.replaceState({n: 3}, '');
+         check(history.state.n === 3 && location.pathname === '/root' && location.hash === '#frag' && history.length === 3, 'replace keeps URL');
+         try { history.pushState(null, '', 'https://other.test/'); check(false, 'cross origin'); } catch (error) { check(error.name === 'SecurityError', 'SecurityError'); }
+         try { history.pushState(() => 1, ''); check(false, 'clone'); } catch (error) { check(error.name === 'DataCloneError', 'DataCloneError'); }
+         try { history.pushState({}); check(false, 'arguments'); } catch (error) { check(error instanceof TypeError, 'TypeError'); }
+         let hashchanges = 0;
+         addEventListener('hashchange', () => ++hashchanges);
+         const steps = [() => history.back(), () => history.back(), () => history.forward(), () => { history.go(5); history.go(1); }];
+         addEventListener('popstate', event => {
+           log.push(location.pathname + location.search + location.hash + '=' + JSON.stringify(event.state));
+           if (steps.length) setTimeout(steps.shift(), 0); else setTimeout(() => { log.push('hashchanges:' + hashchanges); out(); }, 0);
+         });
+         // Traversal is queued: nothing changes synchronously.
+         history.back();
+         log.push('queued:' + location.pathname);
+         steps.shift();",
+    );
+    // go(5) is out of range and does nothing. Leaving and re-entering
+    // '/root#frag' changes the fragment, so each queues a hashchange.
+    assert_eq!(
+        log,
+        "queued:/root,/app/page?x=1={\"n\":1,\"list\":[1,2]},/app/index.html?mode=1=null,\
+         /app/page?x=1={\"n\":1,\"list\":[1,2]},/root#frag={\"n\":3},hashchanges:2"
+    );
+}
+
+fn document_attributes(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "check(document.title === 'Aero Test', 'title ' + JSON.stringify(document.title));
+         document.title = ' New  title ';
+         check(document.querySelector('title').textContent === ' New  title ' && document.title === 'New title', 'title setter');
+         const parsed = new DOMParser().parseFromString('<p>x</p>', 'text/html');
+         check(parsed.title === '', 'no title');
+         parsed.title = 'Made';
+         check(parsed.head.firstChild.localName === 'title' && parsed.title === 'Made', 'title created in head');
+         check(parsed.location === null && parsed.URL === location.href && document.implementation.createHTMLDocument('').URL === 'about:blank' && parsed.defaultView === null && parsed.cookie === '', 'script documents');
+         check(document.URL === location.href && document.documentURI === location.href && document.baseURI === location.href, 'URLs');
+         check(document.defaultView === window && document.activeElement === document.body && document.hasFocus(), 'focus');
+         check(document.visibilityState === 'visible' && document.hidden === false && document.readyState === 'loading', 'visibility');
+         check(document.referrer === '' && document.characterSet === 'UTF-8' && document.charset === 'UTF-8' && document.inputEncoding === 'UTF-8', 'encoding');
+         check(document.compatMode === 'CSS1Compat' && document.contentType === 'text/html', 'mode');
+         check(document.dir === '', 'dir');
+         document.dir = 'RTL';
+         check(document.documentElement.getAttribute('dir') === 'RTL' && document.dir === 'rtl', 'dir setter');
+         document.dir = 'sideways';
+         check(document.dir === '', 'invalid dir');
+         check(document.cookie === '', 'no cookies');
+         document.cookie = 'a=1; path=/';
+         document.cookie = 'b = 2 ; Max-Age=60';
+         document.cookie = 'c=3; HttpOnly';
+         document.cookie = 'a=4';
+         check(document.cookie === 'a=4; b=2', 'cookies ' + document.cookie);
+         document.cookie = 'b=; max-age=0';
+         document.cookie = 'a=x; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+         check(document.cookie === '', 'expired ' + document.cookie);
+         check(navigator.cookieEnabled, 'cookieEnabled');
+         for (const name of ['title', 'cookie', 'URL', 'location', 'activeElement', 'dir']) {
+           const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, name);
+           check(descriptor && descriptor.configurable && typeof descriptor.get === 'function', 'accessor ' + name);
+         }
+         check(!Object.prototype.hasOwnProperty.call(document, 'title'), 'not own');
+         log.push('document');",
+    );
+    assert_eq!(log, "document");
+    let quirks = run_page(
+        engine,
+        URL,
+        "<html>",
+        "check(document.compatMode === 'BackCompat', 'quirks'); log.push('quirks');",
+    );
+    assert_eq!(quirks, "quirks");
+}
+
+fn anchors(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "const link = document.getElementById('link');
+         check(link instanceof HTMLAnchorElement && link instanceof Element, 'interface');
+         check(link.href === 'https://example.test/app/other.html?q=1#top' && link.getAttribute('href') === 'other.html?q=1#top', 'resolved href');
+         check(link.protocol === 'https:' && link.host === 'example.test' && link.pathname === '/app/other.html' && link.search === '?q=1' && link.hash === '#top', 'decomposition');
+         check(link.origin === 'https://example.test' && String(link) === link.href && link.text === 'link', 'origin/text');
+         link.hash = 'next';
+         link.search = '';
+         check(link.getAttribute('href') === 'https://example.test/app/other.html#next', 'setters ' + link.getAttribute('href'));
+         link.target = '_self';
+         check(link.getAttribute('target') === '_self' && link.rel === '', 'reflection');
+         const bare = document.createElement('a');
+         check(bare.href === '' && bare.protocol === ':' && bare.host === '', 'no href');
+         // A click on a fragment link navigates the document; a canceled one does not.
+         const fragment = document.createElement('a');
+         fragment.href = '#section';
+         const span = fragment.appendChild(document.createElement('span'));
+         document.body.appendChild(fragment);
+         addEventListener('hashchange', event => { log.push('hashchange:' + location.hash); out(); });
+         fragment.addEventListener('click', event => { if (event.target === fragment) event.preventDefault(); });
+         fragment.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+         log.push('canceled:' + location.hash);
+         span.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+         log.push('clicked:' + location.hash);
+         // Non-bubbling clicks on descendants do not reach the anchor's activation.
+         const other = document.createElement('a');
+         other.href = '#other';
+         const inner = other.appendChild(document.createElement('b'));
+         document.body.appendChild(other);
+         inner.dispatchEvent(new MouseEvent('click'));
+         log.push('inner:' + location.hash);",
+    );
+    assert_eq!(
+        log,
+        "canceled:,clicked:#section,inner:#section,hashchange:#section"
+    );
+}
+
+fn web_storage(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "check(localStorage instanceof Storage && localStorage === window.localStorage && localStorage.length === 0, 'empty');
+         localStorage.setItem('a', 1);
+         localStorage.b = {toString() { return 'two'; }};
+         localStorage['key'] = 'shadowed';
+         check(localStorage.getItem('a') === '1' && localStorage.b === 'two' && localStorage.length === 3, 'items');
+         check(typeof localStorage.key === 'function' && localStorage.getItem('key') === 'shadowed', 'prototype names win');
+         check('a' in localStorage && !('z' in localStorage) && localStorage.z === undefined && localStorage.getItem('z') === null, 'in/missing');
+         // 'key' is neither an own key nor enumerable: Storage.prototype has it (not visible).
+         check(Reflect.ownKeys(localStorage).join() === 'a,b' && Object.keys(localStorage).join() === 'a,b' && JSON.stringify(localStorage) === '{\"a\":\"1\",\"b\":\"two\"}', 'keys');
+         check(localStorage.key(0) === 'a' && localStorage.key(2) === 'key' && localStorage.key(3) === null, 'key()');
+         delete localStorage.a;
+         localStorage.removeItem('b');
+         check(localStorage.length === 1 && !('a' in localStorage), 'delete');
+         Object.defineProperty(localStorage, 'd', {value: 4});
+         check(localStorage.getItem('d') === '4', 'defineProperty');
+         sessionStorage.setItem('s', 'session');
+         check(sessionStorage.length === 1 && localStorage.getItem('s') === null, 'separate areas');
+         try { localStorage.setItem('big', 'x'.repeat(6 * 1024 * 1024)); check(false, 'quota'); } catch (error) { check(error.name === 'QuotaExceededError' && localStorage.getItem('big') === null, 'QuotaExceededError'); }
+         try { Storage.prototype.getItem.call({}, 'a'); check(false, 'brand'); } catch (error) { check(error instanceof TypeError, 'brand TypeError'); }
+         // Realms of one origin share the area.
+         const child = globalThis[Symbol.for('aero.agent')].createRealm(location.href);
+         check(child.localStorage.getItem('d') === '4' && child.localStorage !== localStorage, 'shared by origin');
+         localStorage.clear();
+         check(localStorage.length === 0 && child.localStorage.length === 0, 'clear');
+         log.push('storage');",
+    );
+    assert_eq!(log, "storage");
+}
+
+fn encoding_base64_and_crypto(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "const encoder = new TextEncoder();
+         const bytes = encoder.encode('aé€😀\\uD800');
+         check(encoder.encoding === 'utf-8' && bytes instanceof Uint8Array && bytes.join() === '97,195,169,226,130,172,240,159,152,128,239,191,189', 'encode ' + bytes.join());
+         check(encoder.encode().length === 0, 'encode()');
+         const target = new Uint8Array(5);
+         const result = encoder.encodeInto('a€😀', target);
+         check(result.read === 2 && result.written === 4 && target.join() === '97,226,130,172,0', 'encodeInto');
+         const decoder = new TextDecoder();
+         check(decoder.encoding === 'utf-8' && !decoder.fatal && !decoder.ignoreBOM, 'decoder shape');
+         check(decoder.decode(bytes) === 'aé€😀\\uFFFD' && decoder.decode(bytes.buffer) === 'aé€😀\\uFFFD' && decoder.decode(new DataView(bytes.buffer, 1, 2)) === 'é', 'decode');
+         check(decoder.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x41])) === 'A' && new TextDecoder('utf8', {ignoreBOM: true}).decode(new Uint8Array([0xEF, 0xBB, 0xBF])) === '\\uFEFF', 'BOM');
+         check(decoder.decode(new Uint8Array([0xC3, 0x28, 0xF0, 0x9F, 0x41, 0xED, 0xA0, 0x80])) === '\\uFFFD(\\uFFFDA\\uFFFD\\uFFFD\\uFFFD', 'maximal subparts');
+         const streaming = new TextDecoder();
+         check(streaming.decode(new Uint8Array([0xF0, 0x9F]), {stream: true}) === '' && streaming.decode(new Uint8Array([0x98, 0x80]), {stream: true}) === '😀' && streaming.decode() === '', 'streaming');
+         check(streaming.decode(new Uint8Array([0xE2, 0x82]), {stream: true}) === '' && streaming.decode() === '\\uFFFD', 'flush');
+         try { new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([0xFF])); check(false, 'fatal'); } catch (error) { check(error instanceof TypeError, 'fatal TypeError'); }
+         try { new TextDecoder('latin2'); check(false, 'label'); } catch (error) { check(error instanceof RangeError, 'RangeError'); }
+         try { decoder.decode('text'); check(false, 'source'); } catch (error) { check(error instanceof TypeError, 'source TypeError'); }
+         check(btoa('') === '' && btoa('f') === 'Zg==' && btoa('fo') === 'Zm8=' && btoa('foo') === 'Zm9v' && btoa('\\xFF\\xFE') === '//4=', 'btoa');
+         check(atob('Zg') === 'f' && atob(' Zm9v\\n') === 'foo' && atob('//4=') === '\\xFF\\xFE' && atob('') === '', 'atob');
+         for (const bad of ['Z', 'Zg=', 'Zm9v=', '*', 'Zg===']) {
+           try { atob(bad); check(false, 'atob ' + bad); } catch (error) { check(error.name === 'InvalidCharacterError', 'atob error ' + bad); }
+         }
+         try { btoa('€'); check(false, 'btoa'); } catch (error) { check(error.name === 'InvalidCharacterError', 'btoa error'); }
+         const random = new Uint32Array(64);
+         check(crypto.getRandomValues(random) === random && random.some(value => value !== 0), 'getRandomValues');
+         check(crypto.getRandomValues(new Uint8Array(65536)).length === 65536, '64KiB');
+         try { crypto.getRandomValues(new Uint8Array(65537)); check(false, 'quota'); } catch (error) { check(error.name === 'QuotaExceededError', 'QuotaExceededError'); }
+         try { crypto.getRandomValues(new Float32Array(1)); check(false, 'type'); } catch (error) { check(error.name === 'TypeMismatchError', 'TypeMismatchError'); }
+         const uuid = crypto.randomUUID();
+         check(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid) && uuid !== crypto.randomUUID(), 'randomUUID ' + uuid);
+         check(crypto instanceof Crypto && typeof queueMicrotask === 'function', 'globals');
+         log.push('encoding');",
+    );
+    assert_eq!(log, "encoding");
+}
+
+/// Base URLs of other documents, Location/History edge cases, link targets,
+/// Storage/cookie ordering, label trimming and member enumerability.
+fn review_edge_cases(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "// A document made by script resolves against its own <base>.
+         const made = document.implementation.createHTMLDocument('');
+         const base = made.head.appendChild(made.createElement('base'));
+         base.setAttribute('href', 'http://other.test/dir/');
+         const away = made.body.appendChild(made.createElement('a'));
+         away.setAttribute('href', 'x/y');
+         check(away.href === 'http://other.test/dir/x/y' && away.host === 'other.test', 'own base ' + away.href);
+         check(away.baseURI === 'http://other.test/dir/' && made.body.baseURI === 'http://other.test/dir/', 'baseURI');
+         check(made.URL === 'about:blank' && document.body.baseURI === location.href, 'urls');
+         const parsed = new DOMParser().parseFromString('<a href=p>p</a>', 'text/html');
+         check(parsed.URL === location.href && parsed.querySelector('a').href === 'https://example.test/app/p', 'DOMParser URL');
+         // Location.protocol: bad schemes throw, non-http(s) results are ignored.
+         history.replaceState({n: 0}, '');
+         try { location.protocol = '1bad'; check(false, 'protocol throws'); } catch (error) { check(error.name === 'SyntaxError', 'protocol SyntaxError'); }
+         location.protocol = 'ftp';
+         check(history.state.n === 0 && location.protocol === 'https:', 'protocol ignored');
+         try { location.href = 'http://[::'; check(false, 'href throws'); } catch (error) { check(error instanceof DOMException && error.name === 'SyntaxError', 'href SyntaxError'); }
+         // Links: downloads and named targets stay; _blank uses the one
+         // window; a disconnected <a> navigates.
+         const named = document.body.appendChild(document.createElement('a'));
+         named.href = '#named'; named.target = 'other';
+         named.dispatchEvent(new MouseEvent('click'));
+         const download = document.body.appendChild(document.createElement('a'));
+         download.href = '#dl'; download.setAttribute('download', '');
+         download.dispatchEvent(new MouseEvent('click'));
+         check(location.hash === '', 'no navigation for target/download ' + location.hash);
+         const loose = document.createElement('a');
+         loose.href = '#loose';
+         loose.dispatchEvent(new MouseEvent('click'));
+         check(location.hash === '#loose', 'disconnected anchor');
+         const blank = document.body.appendChild(document.createElement('a'));
+         blank.href = '#blank'; blank.target = '_blank';
+         blank.dispatchEvent(new MouseEvent('click'));
+         check(CSS.supports('display', 'grid') && !CSS.supports('colr', 'x') && CSS.supports('(display: flex) or (x: y)')
+           && CSS.escape('1a b') === '\\\\31 a\\\\ b' && CSS.escape('-') === '\\\\-' && String(CSS) === '[object CSS]', 'CSS namespace');
+         check(window.target === document.getElementById('target') && target.id === 'target' && 'target' in window
+           && typeof notAnId === 'undefined', 'named elements');
+         window.target = 1;
+         check(target === 1, 'globals shadow named elements');
+         check(location.hash === '#blank', '_blank navigates the window');
+         // History state is deserialized again on each traversal.
+         history.pushState({n: 1}, '');
+         history.state.n = 2;
+         check(history.state.n === 2, 'live state');
+         history.pushState({n: 3}, '');
+         addEventListener('popstate', () => { log.push('pop:' + history.state.n); out(); });
+         history.back();
+         check(URL.parse('x') === null, 'parse null');
+         try { URL.parse(Symbol()); check(false, 'URL.parse symbol'); } catch (error) { check(error instanceof TypeError, 'parse conversion'); }
+         localStorage.clear();
+         localStorage.setItem('key', 'hidden'); localStorage.setItem('foo', 'bar');
+         check(Reflect.ownKeys(localStorage).join() === 'foo' && Object.keys(localStorage).join() === 'foo', 'visible names');
+         localStorage.removeItem('key'); localStorage.removeItem('foo');
+         document.cookie = 'a=1'; document.cookie = 'b=2'; document.cookie = 'a=3';
+         check(document.cookie === 'a=3; b=2', 'cookie order ' + document.cookie);
+         try { new TextDecoder(' utf-8\\u00a0'); check(false, 'label'); } catch (error) { check(error instanceof RangeError, 'label RangeError'); }
+         check(new TextDecoder('\\tutf-8 ').encoding === 'utf-8', 'ASCII trim');
+         check(Object.keys(URL.prototype).includes('href') && Object.keys(URL).includes('parse'), 'URL enumerable');
+         const members = [];
+         for (const key in localStorage) members.push(key);
+         check(members.includes('getItem') && Object.keys(Location.prototype).includes('assign'), 'enumerable members');
+         log.push('sync');",
+    );
+    assert_eq!(log, "sync,pop:1");
+}

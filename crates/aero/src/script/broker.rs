@@ -57,8 +57,11 @@ impl ResourceBroker {
                     *id != 0 && !self.seen.contains(id),
                     "repeated browser script request token"
                 );
+                // Bounds the requests in flight; the renderer counts each
+                // document's requests against its own limits. A long-lived
+                // session (benchmark iframes reloading) starts many more.
                 anyhow::ensure!(
-                    self.seen.len() < super::loading::MAX_SCRIPT_RESOURCES,
+                    self.pending.len() < super::loading::MAX_SCRIPT_RESOURCES,
                     "script resource request limit exceeded"
                 );
                 self.seen.insert(*id);

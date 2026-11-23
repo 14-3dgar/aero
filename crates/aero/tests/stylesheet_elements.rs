@@ -56,7 +56,11 @@ fn retained_stylesheet_disabled_state_repaints_without_attribute_mutations_and_s
         script::client::ScriptClient,
     };
     use std::path::Path;
-    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let mut client = ScriptClient::spawn_with_env(
+        Path::new(env!("CARGO_BIN_EXE_aero")),
+        &[("AERO_GC_STRESS", "1")],
+    )
+    .unwrap();
     let pid = client.process_id();
     let errors=client.open(b"<!doctype html><style id=sheet>body{margin:0}#box{position:absolute;left:10px;top:10px;width:80px;height:50px;background:rgb(1,200,3)}</style><body><div id=box></div><script>const sheet=document.getElementById('sheet');const link=document.createElement('link');const rel=link.relList;let mutations=[];new MutationObserver(records=>mutations.push(...records)).observe(sheet,{attributes:true});</script>".to_vec(),2000).unwrap();
     assert!(errors.is_empty(), "{errors:?}");

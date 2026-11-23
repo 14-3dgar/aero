@@ -674,7 +674,7 @@ fn progressive_open_paints_and_dispatches_input_while_parser_is_blocked() {
     assert_eq!(pixels.get_pixel(15, 50).0, [1, 200, 3, 255]);
     let target = frame
         .display_list
-        .node_at(15., 20., 0., 200.)
+        .node_at(15., 20., 0., &Default::default(), 200.)
         .expect("painted early target");
     assert!(
         client

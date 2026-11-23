@@ -133,13 +133,30 @@ fn percent_decode(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Browser-side policy for local documents: only regular files under `root`, size-limited.
+/// A directory URL ending in `/` serves the directory's `index.html`, as HTTP
+/// servers do; the document keeps the directory URL, so relative references
+/// resolve against the directory. Without the `/` (which a server would
+/// redirect to add) there is no response: relative references would resolve
+/// against the parent.
 pub fn fetch_local(root: &Path, url: &str) -> Option<Vec<u8>> {
     let url = Url::parse(url).ok()?;
     if url.scheme() != "file" {
         return None;
     }
-    let path: PathBuf = url.to_file_path().ok()?.canonicalize().ok()?;
-    if !path.starts_with(root) || !path.is_file() {
+    let mut path: PathBuf = url.to_file_path().ok()?.canonicalize().ok()?;
+    if !path.starts_with(root) {
+        return None;
+    }
+    if path.is_dir() {
+        if !url.path().ends_with('/') {
+            return None;
+        }
+        path = path.join("index.html").canonicalize().ok()?;
+        if !path.starts_with(root) {
+            return None;
+        }
+    }
+    if !path.is_file() {
         return None;
     }
     if std::fs::metadata(&path).ok()?.len() > MAX_RESOURCE_BYTES {
@@ -215,6 +232,30 @@ mod tests {
         let escape = format!("{}/../secret.txt", Url::from_file_path(&root).unwrap());
         assert_eq!(fetch_local(&root, &escape), None);
         assert_eq!(fetch_local(&root, "https://example.com/x.css"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_urls_serve_index_html() {
+        let dir = std::env::temp_dir().join(format!("aero-dir-index-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("site/v3")).unwrap();
+        std::fs::create_dir_all(dir.join("site/empty")).unwrap();
+        std::fs::write(dir.join("site/v3/index.html"), "<p>v3").unwrap();
+        let root = dir.join("site").canonicalize().unwrap();
+        let v3 = Url::from_directory_path(root.join("v3")).unwrap();
+        assert_eq!(
+            fetch_local(&root, v3.as_str()).as_deref(),
+            Some(&b"<p>v3"[..])
+        );
+        let fragment = format!("{v3}#/charts/?since=1");
+        assert_eq!(
+            fetch_local(&root, &fragment).as_deref(),
+            Some(&b"<p>v3"[..])
+        );
+        let bare = Url::from_file_path(root.join("v3")).unwrap();
+        assert_eq!(fetch_local(&root, bare.as_str()), None);
+        let empty = Url::from_directory_path(root.join("empty")).unwrap();
+        assert_eq!(fetch_local(&root, empty.as_str()), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

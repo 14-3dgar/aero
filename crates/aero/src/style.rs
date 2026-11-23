@@ -3,20 +3,19 @@
 use crate::dom::{Document, NodeId, NodeKind};
 use crate::subresource::Subresources;
 use aero_style::{
-    Declaration, Device, Element, ElementState, Origin, PresentationalHints, StyleTree, Stylesheet,
-    Stylist, parse_declaration_str,
+    DOCUMENT_SCOPE, Declaration, Device, Element, ElementState, Origin, PresentationalHints,
+    StyleTree, Stylesheet, Stylist, parse_declaration_str,
 };
 use std::fmt::Write as _;
 use std::sync::Arc;
-
-const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
-const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 /// A copyable element handle for style computation.
 #[derive(Clone, Copy)]
 pub struct DomElement<'a> {
     pub doc: &'a Document,
     pub id: NodeId,
+    /// The node, looked up once (matching reads it for every test).
+    node: &'a crate::dom::Node,
 }
 
 impl PartialEq for DomElement<'_> {
@@ -34,28 +33,38 @@ impl std::hash::Hash for DomElement<'_> {
 impl<'a> DomElement<'a> {
     /// Returns a handle if `id` is an element.
     pub fn new(doc: &'a Document, id: NodeId) -> Option<Self> {
-        matches!(doc.get(id)?.kind, NodeKind::Element(_)).then_some(Self { doc, id })
+        let node = doc.get(id)?;
+        matches!(node.kind, NodeKind::Element(_)).then_some(Self { doc, id, node })
     }
 
     fn element(&self) -> &'a crate::dom::Element {
-        match &self.doc.node(self.id).kind {
+        match &self.node.kind {
             NodeKind::Element(e) => e,
             _ => unreachable!("DomElement always wraps an element"),
         }
     }
 
     pub fn is_html(&self) -> bool {
-        &*self.element().name.ns == HTML_NS
+        self.element().name.ns == html5ever::ns!(html)
     }
 
     /// `node` is this element or one of its descendants.
+    /// Whether `node` is an inclusive flat-tree descendant (what `:hover`,
+    /// `:active` and `:focus-within` follow), like [`Snapshot::new`]'s sets.
     fn contains(&self, node: Option<NodeId>) -> bool {
+        let flat = self.doc.has_shadow_trees();
         let mut next = node;
         while let Some(id) = next {
             if id == self.id {
                 return true;
             }
-            next = self.doc.get(id).and_then(|n| n.parent);
+            next = if flat {
+                self.doc
+                    .flat_parent(id)
+                    .or_else(|| self.doc.shadow_including_parent(id))
+            } else {
+                self.doc.get(id).and_then(|n| n.parent)
+            };
         }
         false
     }
@@ -116,16 +125,20 @@ impl Element for DomElement<'_> {
             .map(|block| block.declarations.as_slice())
     }
     fn parent_element(&self) -> Option<Self> {
-        Self::new(self.doc, self.doc.node(self.id).parent?)
+        Self::new(self.doc, self.node.parent?)
+    }
+    fn shadow_host(&self) -> Option<Self> {
+        let parent = self.node.parent?;
+        Self::new(self.doc, self.doc.shadow_data(parent)?.host)
     }
     fn prev_sibling_element(&self) -> Option<Self> {
-        self.element_from(self.doc.node(self.id).previous_sibling, false)
+        self.element_from(self.node.previous_sibling, false)
     }
     fn next_sibling_element(&self) -> Option<Self> {
-        self.element_from(self.doc.node(self.id).next_sibling, true)
+        self.element_from(self.node.next_sibling, true)
     }
     fn first_child_element(&self) -> Option<Self> {
-        self.element_from(self.doc.node(self.id).first_child, true)
+        self.element_from(self.node.first_child, true)
     }
     fn is_document_element(&self) -> bool {
         self.doc
@@ -169,6 +182,16 @@ impl Element for DomElement<'_> {
 }
 
 impl DomElement<'_> {
+    /// A text field or textarea (an element that takes typed text).
+    fn takes_text(&self) -> bool {
+        self.is_html()
+            && match self.local_name() {
+                "textarea" => true,
+                "input" => self.doc.input_type(self.id).is_text_field(),
+                _ => false,
+            }
+    }
+
     /// The element's state, given whether it contains the hovered, active and
     /// focused nodes.
     fn state_given(&self, hovered: bool, active: bool, focus_within: bool) -> ElementState {
@@ -182,9 +205,11 @@ impl DomElement<'_> {
         set(ElementState::HOVER, hovered);
         set(ElementState::ACTIVE, active);
         set(ElementState::FOCUS, ui.focus == Some(self.id));
+        // Browsers indicate focus on text fields however they got it (they
+        // take keyboard input); other elements after keyboard focus only.
         set(
             ElementState::FOCUS_VISIBLE,
-            ui.focus_visible && ui.focus == Some(self.id),
+            ui.focus == Some(self.id) && (ui.focus_visible || self.takes_text()),
         );
         set(ElementState::FOCUS_WITHIN, focus_within);
         set(ElementState::TARGET, ui.target == Some(self.id));
@@ -193,14 +218,14 @@ impl DomElement<'_> {
             set(
                 ElementState::CHECKED,
                 match name {
+                    // Live checkedness and selectedness (dom/forms.rs).
                     "input" => {
-                        self.attr("checked").is_some()
-                            && self.attr("type").is_some_and(|t| {
-                                t.eq_ignore_ascii_case("checkbox")
-                                    || t.eq_ignore_ascii_case("radio")
-                            })
+                        matches!(
+                            self.doc.input_type(self.id),
+                            crate::dom::InputType::Checkbox | crate::dom::InputType::Radio
+                        ) && self.doc.checkedness(self.id)
                     }
-                    "option" => self.attr("selected").is_some(),
+                    "option" => self.doc.option_selected(self.id),
                     _ => false,
                 },
             );
@@ -241,13 +266,22 @@ pub fn collect_stylesheets(doc: &Document) -> Vec<(SheetSource, Option<String>)>
 }
 
 fn stylesheet_owners(doc: &Document) -> Vec<(NodeId, SheetSource, Option<String>)> {
+    stylesheet_owners_in(doc, doc.root)
+}
+
+/// The sheet owners of the tree rooted at `root` (a document or a shadow root;
+/// nested shadow trees are not children, so they are not entered).
+fn stylesheet_owners_in(
+    doc: &Document,
+    root: NodeId,
+) -> Vec<(NodeId, SheetSource, Option<String>)> {
     let mut sheets = Vec::new();
-    let mut pending = vec![doc.root];
+    let mut pending = vec![root];
     while let Some(id) = pending.pop() {
         if let Some(e) = DomElement::new(doc, id)
             && e.is_html()
         {
-            let media = e.attr("media").map(str::to_owned);
+            let media = || e.attr("media").map(str::to_owned);
             match e.local_name() {
                 "style" => {
                     #[cfg(feature = "script")]
@@ -257,7 +291,13 @@ fn stylesheet_owners(doc: &Document) -> Vec<(NodeId, SheetSource, Option<String>
                     if e.attr("type").is_none_or(|value| {
                         value.trim().is_empty() || value.eq_ignore_ascii_case("text/css")
                     }) {
-                        sheets.push((id, SheetSource::Inline(doc.text_content(id)), media));
+                        // A sheet whose rules were changed through the CSSOM.
+                        #[cfg(feature = "script")]
+                        if let Some(text) = doc.sheet_text(id) {
+                            sheets.push((id, SheetSource::Inline(text.to_owned()), media()));
+                            continue;
+                        }
+                        sheets.push((id, SheetSource::Inline(doc.text_content(id)), media()));
                     }
                     continue;
                 }
@@ -269,7 +309,7 @@ fn stylesheet_owners(doc: &Document) -> Vec<(NodeId, SheetSource, Option<String>
                         && e.attr("disabled").is_none()
                         && let Some(href) = e.attr("href").filter(|h| !h.trim().is_empty())
                     {
-                        sheets.push((id, SheetSource::Link(href.to_owned()), media));
+                        sheets.push((id, SheetSource::Link(href.to_owned()), media()));
                     }
                 }
                 _ => {}
@@ -282,6 +322,16 @@ fn stylesheet_owners(doc: &Document) -> Vec<(NodeId, SheetSource, Option<String>
         }
     }
     sheets
+}
+
+/// The `<style>` and `<link rel=stylesheet>` elements that own a sheet, in
+/// tree order (`document.styleSheets`).
+#[cfg(feature = "script")]
+pub(crate) fn stylesheet_owner_nodes(doc: &Document) -> Vec<NodeId> {
+    stylesheet_owners(doc)
+        .into_iter()
+        .map(|(node, _, _)| node)
+        .collect()
 }
 
 /// Text of every `<style>` element in tree order (excluding inert template contents).
@@ -357,7 +407,40 @@ fn legacy_length(value: &str) -> Option<String> {
 /// Presentational hints (HTML Standard §15.3) for the supported attributes.
 pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
     let mut out = Vec::new();
-    if &*e.element().name.ns == SVG_NS {
+    let element = e.element();
+    // Most elements have none of the attributes below: skip the name tests.
+    // Iframes and table cells get hints without attributes of their own.
+    let relevant = element.attrs.iter().any(|attr| {
+        attr.name.ns.is_empty()
+            && matches!(
+                &*attr.name.local,
+                "fill"
+                    | "stroke"
+                    | "stroke-width"
+                    | "fill-opacity"
+                    | "stroke-opacity"
+                    | "width"
+                    | "height"
+                    | "bgcolor"
+                    | "text"
+                    | "color"
+                    | "face"
+                    | "size"
+                    | "align"
+                    | "cellspacing"
+                    | "valign"
+                    | "border"
+                    | "type"
+                    | "nowrap"
+            )
+    });
+    if !relevant
+        && !(element.name.ns == html5ever::ns!(html)
+            && matches!(&*element.name.local, "iframe" | "td" | "th"))
+    {
+        return out;
+    }
+    if element.name.ns == html5ever::ns!(svg) {
         // SVG presentation attributes (SVG 2 §6.6) take part in the cascade like hints.
         for name in [
             "fill",
@@ -453,11 +536,21 @@ pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
     }
     if matches!(
         name,
-        "img" | "table" | "td" | "th" | "hr" | "iframe" | "video" | "canvas" | "col"
+        // Not canvas: its attributes size the bitmap, which is its natural
+        // size and ratio (HTML §15.4.3), not CSS dimensions.
+        "img" | "table" | "td" | "th" | "hr" | "iframe" | "video" | "col"
     ) {
         for attr in ["width", "height"] {
             if let Some(v) = e.attr(attr).and_then(legacy_length) {
                 hint(&mut out, attr, &v);
+            } else if name == "iframe" {
+                // The default object size of replaced elements (300x150),
+                // which an iframe's document fills.
+                hint(
+                    &mut out,
+                    attr,
+                    if attr == "width" { "300px" } else { "150px" },
+                );
             }
         }
     }
@@ -533,48 +626,88 @@ const PARALLEL_STYLE_MIN_ELEMENTS: usize = 512;
 
 const NONE: u32 = u32::MAX;
 
+/// The scope of shadow roots no sheet was collected for (no author rules apply).
+const NO_RULES_SCOPE: u32 = u32::MAX - 1;
+
+/// The style scope of each connected shadow root (see [`Element::tree_scope`]).
+/// Roots with the same sheets share a scope, so their rules are indexed once.
+type ShadowScopes = aero_style::FxHashMap<NodeId, u32>;
+
 /// A flat, read-only copy of the element tree for styling: tree links are indices,
 /// attributes and classes are borrowed slices found without walking DOM nodes, and
 /// state and presentational hints are computed once. Unlike `Document` it is `Sync`,
 /// so the parallel traversal can share it across threads.
 struct Snapshot<'a> {
     nodes: Vec<SnapNode<'a>>,
+    /// Elements whose descendants were left out: they and their subtrees
+    /// are unchanged since the prior cascade, so all keep their styles
+    /// (`Snapshot::new`'s `skip`).
+    skipped: Vec<u32>,
     /// No-namespace attributes `(name, value)`; each node owns a range.
     attrs: Vec<(&'a str, &'a str)>,
-    /// Tokens of each node's `class` attribute; each node owns a range.
-    classes: Vec<&'a str>,
 }
 
 struct SnapNode<'a> {
     node: NodeId,
+    /// Tree links (within the element's own tree), for selector matching.
     parent: u32,
     prev: u32,
     next: u32,
     first_child: u32,
+    /// Flat-tree links, which the style traversal and inheritance follow.
+    flat_parent: u32,
+    flat_next: u32,
+    flat_first: u32,
+    tree_scope: u32,
+    /// The scope of the element's shadow root, if it is a host.
+    shadow_scope: u32,
+    /// The host, for the top-level elements of a shadow tree.
+    shadow_host: u32,
+    assigned_slot: u32,
     local_name: &'a str,
     id: Option<&'a str>,
     attrs: (u32, u32),
-    classes: (u32, u32),
+    /// The `class` attribute, scanned for a class only when matching (most
+    /// elements of a restyle keep their styles and are never matched).
+    class: Option<&'a str>,
     state: ElementState,
     document_element: bool,
     empty: bool,
     #[cfg(feature = "script")]
     inline: Option<&'a [Declaration]>,
     hints: PresentationalHints,
+    /// `Document::touched` of the element (child list changes and edits of
+    /// its character data children stamp it too, `:empty`).
+    touched: u64,
+    /// The latest `touched` among the preceding sibling elements, which `+`,
+    /// `~` and `:nth-child(… of S)` look at (adding or removing siblings
+    /// touches the parent).
+    before_touched: u64,
 }
 
 impl<'a> Snapshot<'a> {
-    /// Snapshots the element subtree of `root` in tree order (`root` is index 0).
-    fn new(root: DomElement<'a>) -> Self {
+    /// Snapshots the element subtree of `root` in tree order (`root` is index 0),
+    /// then the shadow trees of its hosts, each scoped by `scopes`.
+    /// With `skip` (the prior cascade and whether sibling combinators are
+    /// used), the subtree of an element that will keep its style and whose
+    /// descendants did not change since the prior cascade is left out: its
+    /// descendants keep their styles too (see `fill_skipped`).
+    fn new(root: DomElement<'a>, scopes: &ShadowScopes, skip: Option<(&StylePrior, bool)>) -> Self {
         let doc = root.doc;
         let ui = &doc.interaction;
-        // Elements that contain the hovered/active/focused node are its inclusive ancestors.
+        // Elements that contain the hovered/active/focused node are its inclusive
+        // flat-tree ancestors (slots and shadow wrappers of slotted content, then
+        // the host); a node outside the flat tree climbs its shadow-including ones.
+        let flat = doc.has_shadow_trees();
         let ancestors = |node: Option<NodeId>| {
             let mut set = aero_style::FxHashSet::default();
             let mut next = node;
             while let Some(id) = next {
                 set.insert(id);
-                next = doc.get(id).and_then(|n| n.parent);
+                next = flat
+                    .then(|| doc.flat_parent(id))
+                    .flatten()
+                    .or_else(|| doc.shadow_including_parent(id));
             }
             set
         };
@@ -585,69 +718,258 @@ impl<'a> Snapshot<'a> {
         );
         let mut snap = Snapshot {
             nodes: Vec::new(),
+            skipped: Vec::new(),
             attrs: Vec::new(),
-            classes: Vec::new(),
         };
-        // Depth-first preorder; `open` holds the chain of ancestors and, for each, the
-        // index of its last child pushed so far.
-        let mut open: Vec<(u32, u32)> = Vec::new();
-        let mut stack = vec![(root, 0usize)];
-        while let Some((e, depth)) = stack.pop() {
-            open.truncate(depth);
-            let index = snap.nodes.len() as u32;
-            let (parent, prev) = open.last().map_or((NONE, NONE), |&(p, last)| (p, last));
-            if prev != NONE {
-                snap.nodes[prev as usize].next = index;
-            } else if parent != NONE {
-                snap.nodes[parent as usize].first_child = index;
-            }
-            if let Some(last) = open.last_mut() {
-                last.1 = index;
-            }
-            let element = e.element();
-            let attrs_start = snap.attrs.len() as u32;
-            for attr in &element.attrs {
-                if attr.name.ns.is_empty() {
-                    snap.attrs.push((&attr.name.local, &attr.value));
+        // One group per tree: its top-level elements, scope, host index and shadow
+        // root. The document tree comes first; hosts queue their shadow trees.
+        let mut groups: Vec<(Vec<DomElement<'a>>, u32, u32, NodeId)> =
+            vec![(vec![root], DOCUMENT_SCOPE, NONE, doc.root)];
+        // Per group: (first index, end index) of its nodes.
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        // Per snapshot node: whether it keeps its prior style (so a host's
+        // shadow tree's top level may).
+        let mut kept_flags: Vec<bool> = Vec::new();
+        let mut g = 0;
+        while g < groups.len() {
+            let tops = std::mem::take(&mut groups[g].0);
+            let (scope, host) = (groups[g].1, groups[g].2);
+            let start = snap.nodes.len() as u32;
+            // Depth-first preorder; `open` holds the chain of ancestors and, for each,
+            // the index of its last child pushed so far (a virtual root first, so the
+            // top-level elements are linked as siblings).
+            let mut open: Vec<(u32, u32)> = vec![(NONE, NONE)];
+            // With each element, whether its flat-tree parent keeps its style
+            // (the document tree's top level has no parent; a shadow tree's
+            // top level inherits from its host).
+            let tops_kept = host == NONE || kept_flags[host as usize];
+            // A slot's flat subtree holds light children of the host, outside
+            // the slot's own subtree: in a shadow tree with assigned slots,
+            // nothing is left out (the host's whole tree is styled anew or
+            // left out with the host).
+            let may_leave_out = host == NONE || !doc.has_assigned_slots(groups[g].3);
+            let mut stack: Vec<(DomElement<'a>, usize, bool)> =
+                tops.into_iter().rev().map(|e| (e, 1, tops_kept)).collect();
+            while let Some((e, depth, parent_kept)) = stack.pop() {
+                open.truncate(depth);
+                let index = snap.nodes.len() as u32;
+                let (parent, prev) = open.last().map_or((NONE, NONE), |&(p, last)| (p, last));
+                if prev != NONE {
+                    snap.nodes[prev as usize].next = index;
+                } else if parent != NONE {
+                    snap.nodes[parent as usize].first_child = index;
                 }
+                if let Some(last) = open.last_mut() {
+                    last.1 = index;
+                }
+                let element = e.element();
+                let attrs_start = snap.attrs.len() as u32;
+                for attr in &element.attrs {
+                    if attr.name.ns.is_empty() {
+                        snap.attrs.push((&attr.name.local, &attr.value));
+                    }
+                }
+                let state = e.state_given(
+                    hovered.contains(&e.id),
+                    active.contains(&e.id),
+                    focus_within.contains(&e.id),
+                );
+                // The element alone: inserting or removing a child, or changing a
+                // text child (`:empty`), stamps the element itself; element
+                // children matter only to `:has()`, whose documents never reuse.
+                let mut touched = doc.touched(e.id);
+                let mut shadow_scope = NONE;
+                if let Some(shadow) = doc.shadow_root(e.id) {
+                    // A change to the shadow root's child list (which stamps the
+                    // root) restyles the host and so its whole shadow tree.
+                    touched = touched.max(doc.touched(shadow));
+                    shadow_scope = scopes.get(&shadow).copied().unwrap_or(NO_RULES_SCOPE);
+                }
+                snap.nodes.push(SnapNode {
+                    node: e.id,
+                    parent,
+                    prev,
+                    next: NONE,
+                    first_child: NONE,
+                    flat_parent: NONE,
+                    flat_next: NONE,
+                    flat_first: NONE,
+                    tree_scope: scope,
+                    shadow_scope,
+                    shadow_host: if depth == 1 { host } else { NONE },
+                    assigned_slot: NONE,
+                    local_name: &element.name.local,
+                    id: element.attr("id"),
+                    attrs: (attrs_start, snap.attrs.len() as u32),
+                    class: element.attr("class"),
+                    state,
+                    document_element: e.is_document_element(),
+                    empty: false,
+                    #[cfg(feature = "script")]
+                    inline: element
+                        .inline_style
+                        .as_ref()
+                        .map(|block| block.declarations.as_slice()),
+                    hints: presentational_hints(e),
+                    touched,
+                    before_touched: if prev == NONE {
+                        0
+                    } else {
+                        let prev = &snap.nodes[prev as usize];
+                        prev.before_touched.max(prev.touched)
+                    },
+                });
+                open.push((index, NONE));
+                // Whether the element keeps its prior style (the cascade's
+                // reuse test, which also needs the same parent style object:
+                // its parent keeps its style), and then whether its whole
+                // subtree is unchanged since the prior cascade.
+                let kept = skip.is_some_and(|(prior, siblings)| {
+                    let node = &snap.nodes[index as usize];
+                    parent_kept
+                        && node.touched <= prior.version
+                        && (!siblings || node.before_touched <= prior.version)
+                        && prior
+                            .styles
+                            .get(e.id.arena_index())
+                            .and_then(Option::as_ref)
+                            .is_some_and(|kept| kept.node == e.id)
+                });
+                kept_flags.push(kept);
+                let leave_out = kept
+                    && may_leave_out
+                    && skip
+                        .is_some_and(|(prior, _)| doc.subtree_generation(e.id) <= prior.generation);
+                if leave_out {
+                    snap.skipped.push(index);
+                } else if let Some(shadow) = doc.shadow_root(e.id) {
+                    // A left-out host's shadow tree is left out with it.
+                    let tops = doc
+                        .children(shadow)
+                        .filter_map(|c| DomElement::new(doc, c))
+                        .collect();
+                    groups.push((tops, shadow_scope, index, shadow));
+                }
+                // One pass over the children finds the element children and
+                // `:empty` (no element child, no non-empty text).
+                let mut is_empty = true;
+                let at = stack.len();
+                // The flat parent of a host's light children is a slot (or
+                // none), and a slot's children are fallback content: their
+                // DOM parent's state says nothing about it.
+                let children_kept = kept
+                    && shadow_scope == NONE
+                    && !(element.name.ns == html5ever::ns!(html) && &*element.name.local == "slot");
+                let mut child = doc.node(e.id).first_child;
+                while let Some(c) = child {
+                    let node = doc.node(c);
+                    match &node.kind {
+                        NodeKind::Element(_) => {
+                            is_empty = false;
+                            if leave_out {
+                                break;
+                            }
+                            if let Some(c) = DomElement::new(doc, c) {
+                                stack.push((c, depth + 1, children_kept));
+                            }
+                        }
+                        NodeKind::Text(t) if !t.is_empty() => {
+                            is_empty = false;
+                            if leave_out {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    child = node.next_sibling;
+                }
+                // Reversed, so the first child is visited first.
+                stack[at..].reverse();
+                snap.nodes[index as usize].empty = is_empty;
             }
-            let classes_start = snap.classes.len() as u32;
-            if let Some(class) = element.attr("class") {
-                snap.classes.extend(class.split_ascii_whitespace());
-            }
-            let state = e.state_given(
-                hovered.contains(&e.id),
-                active.contains(&e.id),
-                focus_within.contains(&e.id),
-            );
-            snap.nodes.push(SnapNode {
-                node: e.id,
-                parent,
-                prev,
-                next: NONE,
-                first_child: NONE,
-                local_name: &element.name.local,
-                id: element.attr("id"),
-                attrs: (attrs_start, snap.attrs.len() as u32),
-                classes: (classes_start, snap.classes.len() as u32),
-                state,
-                document_element: e.is_document_element(),
-                empty: e.is_empty(),
-                #[cfg(feature = "script")]
-                inline: element
-                    .inline_style
-                    .as_ref()
-                    .map(|block| block.declarations.as_slice()),
-                hints: presentational_hints(e),
-            });
-            open.push((index, NONE));
-            // Pushed in reverse, so the first child is visited first.
-            let children: Vec<DomElement<'a>> =
-                std::iter::successors(e.first_child_element(), |c| c.next_sibling_element())
-                    .collect();
-            stack.extend(children.into_iter().rev().map(|c| (c, depth + 1)));
+            spans.push((start, snap.nodes.len() as u32));
+            g += 1;
+        }
+        for node in &mut snap.nodes {
+            node.flat_parent = node.parent;
+            node.flat_next = node.next;
+            node.flat_first = node.first_child;
+        }
+        if groups.len() > 1 {
+            snap.link_flat_tree(doc, &groups, &spans);
         }
         snap
+    }
+
+    /// The flat tree (CSS Scoping §2.2) over the snapshot: a host's children are its
+    /// shadow tree's top-level elements (then light children assigned to no slot,
+    /// which are styled but never rendered), and a slot's children are the elements
+    /// assigned to it (then its fallback content).
+    fn link_flat_tree(
+        &mut self,
+        doc: &Document,
+        groups: &[(Vec<DomElement<'a>>, u32, u32, NodeId)],
+        spans: &[(u32, u32)],
+    ) {
+        let tree_children = |snap: &Self, parent: u32| {
+            let mut out = Vec::new();
+            let mut child = snap.nodes[parent as usize].first_child;
+            while child != NONE {
+                out.push(child);
+                child = snap.nodes[child as usize].next;
+            }
+            out
+        };
+        let mut lists: Vec<(u32, Vec<u32>)> = Vec::new();
+        for (&(_, _, host, shadow), &(start, end)) in groups.iter().zip(spans).skip(1) {
+            let light = tree_children(self, host);
+            let light_ids: aero_style::FxHashMap<NodeId, u32> = light
+                .iter()
+                .map(|&i| (self.nodes[i as usize].node, i))
+                .collect();
+            let slots: aero_style::FxHashMap<NodeId, u32> = (start..end)
+                .filter(|&i| self.nodes[i as usize].local_name == "slot")
+                .map(|i| (self.nodes[i as usize].node, i))
+                .collect();
+            for (slot, assigned) in doc.slot_assignments(shadow) {
+                let Some(&slot_index) = slots.get(&slot) else {
+                    continue;
+                };
+                let mut list: Vec<u32> = assigned
+                    .iter()
+                    .filter_map(|n| light_ids.get(n).copied())
+                    .collect();
+                if list.is_empty() {
+                    continue;
+                }
+                for &i in &list {
+                    self.nodes[i as usize].assigned_slot = slot_index;
+                }
+                list.extend(tree_children(self, slot_index));
+                lists.push((slot_index, list));
+            }
+            // Top-level elements of the shadow tree, linked as siblings at depth 1.
+            let mut list = Vec::new();
+            let mut top = if end > start { start } else { NONE };
+            while top != NONE {
+                list.push(top);
+                top = self.nodes[top as usize].next;
+            }
+            list.extend(
+                light
+                    .into_iter()
+                    .filter(|&i| self.nodes[i as usize].assigned_slot == NONE),
+            );
+            lists.push((host, list));
+        }
+        for (parent, list) in lists {
+            self.nodes[parent as usize].flat_first = list.first().copied().unwrap_or(NONE);
+            for (k, &i) in list.iter().enumerate() {
+                let node = &mut self.nodes[i as usize];
+                node.flat_parent = parent;
+                node.flat_next = list.get(k + 1).copied().unwrap_or(NONE);
+            }
+        }
     }
 
     fn element(&self, index: u32) -> Option<SnapElement<'_, 'a>> {
@@ -660,9 +982,8 @@ impl<'a> Snapshot<'a> {
         doc: &'a Document,
         tree: StyleTree<SnapElement<'_, 'a>>,
     ) -> StyleTree<DomElement<'a>> {
-        let dom = |e: SnapElement<'_, 'a>| DomElement {
-            doc,
-            id: self.nodes[e.index as usize].node,
+        let dom = |e: SnapElement<'_, 'a>| {
+            DomElement::new(doc, self.nodes[e.index as usize].node).expect("snapshot element")
         };
         StyleTree {
             styles: tree.styles.into_iter().map(|(e, s)| (dom(e), s)).collect(),
@@ -738,6 +1059,28 @@ impl Element for SnapElement<'_, '_> {
     fn inline_declarations(&self) -> Option<&[Declaration]> {
         self.node().inline
     }
+    fn tree_scope(&self) -> u32 {
+        self.node().tree_scope
+    }
+    fn shadow_scope(&self) -> Option<u32> {
+        let scope = self.node().shadow_scope;
+        (scope != NONE).then_some(scope)
+    }
+    fn shadow_host(&self) -> Option<Self> {
+        self.snap.element(self.node().shadow_host)
+    }
+    fn assigned_slot(&self) -> Option<Self> {
+        self.snap.element(self.node().assigned_slot)
+    }
+    fn style_first_child(&self) -> Option<Self> {
+        self.snap.element(self.node().flat_first)
+    }
+    fn style_next_sibling(&self) -> Option<Self> {
+        self.snap.element(self.node().flat_next)
+    }
+    fn style_parent(&self) -> Option<Self> {
+        self.snap.element(self.node().flat_parent)
+    }
     fn parent_element(&self) -> Option<Self> {
         self.snap.element(self.node().parent)
     }
@@ -771,13 +1114,9 @@ impl Element for SnapElement<'_, '_> {
         }
     }
     fn has_class(&self, class: &str, case_insensitive: bool) -> bool {
-        let (start, end) = self.node().classes;
-        let classes = &self.snap.classes[start as usize..end as usize];
-        if case_insensitive {
-            classes.iter().any(|c| c.eq_ignore_ascii_case(class))
-        } else {
-            classes.contains(&class)
-        }
+        self.node().class.is_some_and(|list| {
+            aero_style::element::class_list_contains(list, class, case_insensitive)
+        })
     }
     fn state(&self) -> ElementState {
         self.node().state
@@ -791,25 +1130,309 @@ impl Element for SnapElement<'_, '_> {
 fn style_snapshot<'a>(
     stylist: &mut Stylist,
     root: DomElement<'a>,
+    scopes: &ShadowScopes,
     container_size: impl Fn(NodeId) -> Option<(f32, f32)> + Sync,
     previous: Option<&StyleTree<DomElement<'a>>>,
 ) -> StyleTree<DomElement<'a>> {
-    let snap = Snapshot::new(root);
+    style_snapshot_reusing(stylist, root, scopes, container_size, previous, None, false).0
+}
+
+/// A cascade's styles, the styles to keep for the next one, and the elements
+/// whose subtrees were left out (unchanged).
+type Restyled<'a> = (
+    StyleTree<DomElement<'a>>,
+    Option<Vec<Option<PriorStyle>>>,
+    Unchanged,
+);
+
+/// An element's computed styles from an earlier cascade, with the style it
+/// inherited from then (see [`StylePrior`]).
+#[derive(Clone)]
+struct PriorStyle {
+    node: NodeId,
+    style: Arc<aero_style::ComputedStyle>,
+    pseudos: aero_style::Pseudos,
+    parent: Option<Arc<aero_style::ComputedStyle>>,
+}
+
+/// A document's computed styles kept for its next cascade, which reuses the
+/// styles of elements that cannot have changed: the element and its child
+/// nodes were not touched since `version` (attributes, children, `:empty`), no
+/// preceding sibling was (sibling combinators), and it inherits from the very
+/// same parent style object (so an ancestor that was restyled for any reason
+/// restyles its whole subtree, including a host's shadow tree and the light
+/// children slotted into it). The cascade-wide inputs must match too: the
+/// device, the sheets and the trees they apply to, the interaction state and
+/// the flat tree (`flat_epoch`: shadow attachment, manual slot assignment);
+/// documents with `:has()` rules never reuse.
+pub(crate) struct StylePrior {
+    version: u64,
+    /// The cascade's render generation (`Document::begin_render`): subtrees
+    /// with no newer change keep all their styles.
+    generation: u32,
+    device: Device,
+    quirks: bool,
+    /// Holding the sheets keeps their addresses from being reused.
+    sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)>,
+    /// The tree scope of each sheet, and of each shadow root: the same sheets
+    /// in the same trees.
+    sheet_scopes: Vec<u32>,
+    shadow_scopes: ShadowScopes,
+    interaction: crate::dom::Interaction,
+    /// By the node's arena index.
+    styles: Vec<Option<PriorStyle>>,
+}
+
+/// `style_snapshot` that takes element styles from `prior` where they still
+/// hold, and returns this cascade's styles to keep if `keep`.
+fn style_snapshot_reusing<'a>(
+    stylist: &mut Stylist,
+    root: DomElement<'a>,
+    scopes: &ShadowScopes,
+    container_size: impl Fn(NodeId) -> Option<(f32, f32)> + Sync,
+    previous: Option<&StyleTree<DomElement<'a>>>,
+    prior: Option<&StylePrior>,
+    keep: bool,
+) -> Restyled<'a> {
+    // Unchanged subtrees are left out of the snapshot (not with a previous
+    // tree: container query passes restyle everything they reach).
+    let skip = previous.is_none() && std::env::var_os("AERO_NO_STYLE_SKIP").is_none();
+    if skip
+        && let Some(styled) = style_snapshot_pass(
+            stylist,
+            root,
+            scopes,
+            &container_size,
+            previous,
+            prior,
+            keep,
+            true,
+        )
+    {
+        return styled;
+    }
+    if skip && prior.is_some() && std::env::var_os("AERO_STYLE_TIMINGS").is_some() {
+        eprintln!("style skip pass fell back");
+    }
+    style_snapshot_pass(
+        stylist,
+        root,
+        scopes,
+        &container_size,
+        previous,
+        prior,
+        keep,
+        false,
+    )
+    .expect("a pass without left-out subtrees completes")
+}
+
+/// One `style_snapshot_reusing` pass; with `skip`, None if a left-out
+/// subtree turns out not to keep its styles (then nothing is left out).
+#[allow(clippy::too_many_arguments)]
+fn style_snapshot_pass<'a>(
+    stylist: &mut Stylist,
+    root: DomElement<'a>,
+    scopes: &ShadowScopes,
+    container_size: &(impl Fn(NodeId) -> Option<(f32, f32)> + Sync),
+    previous: Option<&StyleTree<DomElement<'a>>>,
+    prior: Option<&StylePrior>,
+    keep: bool,
+    skip: bool,
+) -> Option<Restyled<'a>> {
+    // Earlier siblings' attributes and state matter only to `+` and `~`;
+    // their insertion and removal stamp the parent, which restyles it and so
+    // all of its children.
+    let siblings = prior.is_some() && stylist.uses_sibling_combinators();
+    let snap = Snapshot::new(
+        root,
+        scopes,
+        prior.filter(|_| skip).map(|prior| (prior, siblings)),
+    );
     let previous = previous.map(|tree| snap.snap_tree(tree));
     let first = snap.element(0).expect("the root is snapshotted");
     let hints = |e: SnapElement<'_, '_>| e.node().hints.clone();
     let sizes = |e: SnapElement<'_, '_>| container_size(e.node().node);
-    let tree = if snap.nodes.len() >= PARALLEL_STYLE_MIN_ELEMENTS {
-        stylist.restyle_parallel(first, hints, sizes, previous.as_ref())
-    } else {
-        stylist.restyle_with_containers(first, hints, sizes, previous.as_ref())
+    let reuse = |e: SnapElement<'_, '_>, parent: Option<&Arc<aero_style::ComputedStyle>>| {
+        let prior = prior?;
+        let node = e.node();
+        if node.touched > prior.version
+            || (siblings && node.before_touched > prior.version)
+            || snap
+                .nodes
+                .get(node.flat_parent as usize)
+                .is_some_and(|parent| parent.touched > prior.version)
+        {
+            return None;
+        }
+        let kept = prior
+            .styles
+            .get(node.node.arena_index())?
+            .as_ref()
+            .filter(|kept| kept.node == node.node)?;
+        match (parent, &kept.parent) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (None, None) => {}
+            _ => return None,
+        }
+        Some((kept.style.clone(), kept.pseudos.clone()))
     };
-    snap.dom_tree(root.doc, tree)
+    let reuse: Option<&aero_style::Reuse<'_, SnapElement<'_, '_>>> =
+        prior.is_some().then_some(&reuse);
+    let tree = if snap.nodes.len() >= PARALLEL_STYLE_MIN_ELEMENTS
+        && std::env::var_os("AERO_SEQ_STYLE").is_none()
+    {
+        stylist.restyle_parallel_reusing(first, hints, sizes, previous.as_ref(), reuse)
+    } else {
+        stylist.restyle_reusing(first, hints, sizes, previous.as_ref(), reuse)
+    };
+    // The left-out subtrees: their roots must have kept their styles, and
+    // every descendant keeps its own.
+    let mut left_out: Vec<(DomElement<'a>, &PriorStyle)> = Vec::new();
+    let mut unchanged = Unchanged::default();
+    if let Some(prior) = prior.filter(|_| !snap.skipped.is_empty()) {
+        let doc = root.doc;
+        for &index in &snap.skipped {
+            let element = snap.element(index).expect("snapshotted");
+            let node = snap.nodes[index as usize].node;
+            let kept = prior.styles.get(node.arena_index())?.as_ref()?;
+            if !tree
+                .styles
+                .get(&element)
+                .is_some_and(|style| Arc::ptr_eq(style, &kept.style))
+            {
+                return None;
+            }
+            unchanged.insert(node);
+            // Shadow-including: the shadow trees of hosts inside are
+            // unchanged too (their changes stamp the host).
+            let mut pending = vec![node];
+            while let Some(id) = pending.pop() {
+                if let Some(shadow) = doc.shadow_root(id) {
+                    let mut child = doc.node(shadow).last_child;
+                    while let Some(c) = child {
+                        if DomElement::new(doc, c).is_some() {
+                            let kept = prior
+                                .styles
+                                .get(c.arena_index())?
+                                .as_ref()
+                                .filter(|kept| kept.node == c)?;
+                            left_out.push((DomElement::new(doc, c)?, kept));
+                            unchanged.insert(c);
+                            pending.push(c);
+                        }
+                        child = doc.node(c).previous_sibling;
+                    }
+                }
+                let mut child = doc.node(id).last_child;
+                while let Some(c) = child {
+                    if let Some(e) = DomElement::new(doc, c) {
+                        let kept = prior
+                            .styles
+                            .get(c.arena_index())?
+                            .as_ref()
+                            .filter(|kept| kept.node == c)?;
+                        left_out.push((e, kept));
+                        unchanged.insert(c);
+                        pending.push(c);
+                    }
+                    child = doc.node(c).previous_sibling;
+                }
+            }
+        }
+    }
+    let kept = keep.then(|| {
+        // By snapshot index first, so parents are found without hashing.
+        let mut styles: Vec<Option<&Arc<aero_style::ComputedStyle>>> = vec![None; snap.nodes.len()];
+        for (e, style) in &tree.styles {
+            styles[e.index as usize] = Some(style);
+        }
+        let mut pseudos: Vec<aero_style::Pseudos> = vec![Default::default(); snap.nodes.len()];
+        for ((e, p), style) in &tree.pseudo_styles {
+            let slot = match p {
+                aero_style::PseudoElement::Before => 0,
+                aero_style::PseudoElement::After => 1,
+                _ => continue,
+            };
+            pseudos[e.index as usize][slot] = Some(style.clone());
+        }
+        let len = snap
+            .nodes
+            .iter()
+            .map(|n| n.node.arena_index() + 1)
+            .chain(left_out.iter().map(|(e, _)| e.id.arena_index() + 1))
+            .max()
+            .unwrap_or(0);
+        let mut kept: Vec<Option<PriorStyle>> = Vec::with_capacity(len);
+        kept.resize_with(len, || None);
+        for (i, node) in snap.nodes.iter().enumerate() {
+            let Some(style) = styles[i] else { continue };
+            let parent = styles
+                .get(node.flat_parent as usize)
+                .copied()
+                .flatten()
+                .cloned();
+            kept[node.node.arena_index()] = Some(PriorStyle {
+                node: node.node,
+                style: style.clone(),
+                pseudos: std::mem::take(&mut pseudos[i]),
+                parent,
+            });
+        }
+        for (e, prior_style) in &left_out {
+            kept[e.id.arena_index()] = Some((*prior_style).clone());
+        }
+        kept
+    });
+    let mut out = snap.dom_tree(root.doc, tree);
+    out.styles.reserve(left_out.len());
+    for (e, kept) in left_out {
+        out.styles.insert(e, kept.style.clone());
+        for (pseudo, style) in [
+            aero_style::PseudoElement::Before,
+            aero_style::PseudoElement::After,
+        ]
+        .into_iter()
+        .zip(&kept.pseudos)
+        {
+            if let Some(style) = style {
+                out.pseudo_styles.insert((e, pseudo), style.clone());
+            }
+        }
+    }
+    Some((out, kept, unchanged))
+}
+
+/// A set of elements by arena index.
+#[derive(Default)]
+pub struct Unchanged(Vec<u64>);
+
+impl Unchanged {
+    fn insert(&mut self, id: NodeId) {
+        let index = id.arena_index();
+        if self.0.len() <= index / 64 {
+            self.0.resize(index / 64 + 1, 0);
+        }
+        self.0[index / 64] |= 1 << (index % 64);
+    }
+    pub fn contains(&self, id: NodeId) -> bool {
+        let index = id.arena_index();
+        self.0
+            .get(index / 64)
+            .is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
 }
 
 /// The result of styling a document: computed styles plus stylesheet diagnostics.
 pub struct StyledDocument<'a> {
     pub tree: StyleTree<DomElement<'a>>,
+    /// Elements whose whole subtree is unchanged since the prior cascade
+    /// (no node changed, every style object kept), by arena index.
+    pub unchanged: Unchanged,
+    /// This cascade's render generation (`Document::begin_render`), and that
+    /// of the prior cascade `unchanged` is relative to (None without one).
+    pub generation: u32,
+    pub prior_generation: Option<u32>,
     pub sheet_diagnostics: Vec<String>,
     /// `@font-face` rules from all author sheets, with absolute source URLs.
     pub font_faces: Vec<aero_style::stylesheet::FontFaceRule>,
@@ -817,6 +1440,7 @@ pub struct StyledDocument<'a> {
     stylist: std::cell::RefCell<Stylist>,
     /// Some author rule depends on a `@container` query.
     pub has_container_rules: bool,
+    scopes: ShadowScopes,
 }
 
 impl<'a> StyledDocument<'a> {
@@ -841,15 +1465,20 @@ impl<'a> StyledDocument<'a> {
         let tree = style_snapshot(
             &mut stylist,
             root,
+            &self.scopes,
             |id| sizes.get(&id).copied(),
             Some(&self.tree),
         );
         Some(StyledDocument {
             tree,
+            unchanged: Unchanged::default(),
+            generation: self.generation,
+            prior_generation: None,
             sheet_diagnostics: self.sheet_diagnostics.clone(),
             font_faces: self.font_faces.clone(),
             stylist: std::cell::RefCell::new(Stylist::empty(*stylist.device())),
             has_container_rules: false,
+            scopes: self.scopes.clone(),
         })
     }
 }
@@ -866,12 +1495,98 @@ pub fn style_document_with<'a>(
     device: Device,
     resources: &mut Subresources<'_>,
 ) -> Option<StyledDocument<'a>> {
+    style_document_kept(doc, device, resources, None, false).map(|(styled, _)| styled)
+}
+
+/// Whether `prior`'s styles may be reused with these sheets and shadow scopes:
+/// the document scope has the same sheets, and every shadow root kept from
+/// `prior` has the same sheets as then (scope numbers may differ). Roots new
+/// since `prior` may have any: their hosts are stamped (attachment, adopted
+/// sheets, insertion), so their flat subtrees restyle.
+/// The sheets of one scope, in order, by identity.
+fn scope_sheets<'s>(
+    sheets: &'s [(Origin, Arc<aero_style::Stylesheet>)],
+    ids: &'s [u32],
+    scope: u32,
+) -> impl Iterator<Item = (Origin, *const aero_style::Stylesheet)> + 's {
+    sheets
+        .iter()
+        .zip(ids)
+        .filter(move |(_, id)| **id == scope)
+        .map(|((origin, sheet), _)| (*origin, Arc::as_ptr(sheet)))
+}
+
+fn sheets_compatible(
+    doc: &Document,
+    prior: &StylePrior,
+    sheets: &[(Origin, Arc<aero_style::Stylesheet>)],
+    sheet_scopes: &[u32],
+    scopes: &ShadowScopes,
+) -> bool {
+    if sheet_scopes.len() != sheets.len() || prior.sheet_scopes.len() != prior.sheets.len() {
+        return false;
+    }
+    let same = |old: u32, new: u32| {
+        scope_sheets(&prior.sheets, &prior.sheet_scopes, old).eq(scope_sheets(
+            sheets,
+            sheet_scopes,
+            new,
+        ))
+    };
+    same(aero_style::DOCUMENT_SCOPE, aero_style::DOCUMENT_SCOPE)
+        && scopes
+            .iter()
+            .all(|(root, scope)| match prior.shadow_scopes.get(root) {
+                Some(old) => same(*old, *scope),
+                None => doc
+                    .shadow_data(*root)
+                    .is_some_and(|data| doc.touched(data.host) > prior.version),
+            })
+}
+
+/// `style_document_with` that reuses the element styles of `prior` (an earlier
+/// cascade of `doc`) that still hold, and returns this cascade's styles to keep
+/// if `keep`.
+pub(crate) fn style_document_kept<'a>(
+    doc: &'a Document,
+    device: Device,
+    resources: &mut Subresources<'_>,
+    prior: Option<&StylePrior>,
+    keep: bool,
+) -> Option<(StyledDocument<'a>, Option<StylePrior>)> {
     let root = document_element(doc)?;
+    let generation = doc.begin_render();
     if let Some(href) = find_base_href(doc) {
         resources.set_base(&href);
     }
-    let (mut stylist, sheet_diagnostics) = author_stylist(doc, device, resources);
-    let tree = style_snapshot(&mut stylist, root, |_| None, None);
+    let (mut stylist, sheet_diagnostics, scopes) = author_stylist(doc, device, resources);
+    let sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)> =
+        stylist.stylesheets().cloned().collect();
+    let quirks = doc.quirks == html5ever::interface::QuirksMode::Quirks;
+    let keep = keep && !stylist.uses_has();
+    let sheet_scopes = stylist.sheet_scopes().to_vec();
+    if std::env::var_os("AERO_DEBUG_PRIOR").is_some()
+        && let Some(prior) = prior
+    {
+        eprintln!(
+            "prior: keep {keep} device {} quirks {} interaction {} epoch {} sheets {}",
+            prior.device == device,
+            prior.quirks == quirks,
+            prior.interaction == doc.interaction,
+            doc.flat_epoch() <= prior.version,
+            sheets_compatible(doc, prior, &sheets, &sheet_scopes, &scopes)
+        );
+    }
+    let prior = prior.filter(|prior| {
+        keep && prior.device == device
+            && prior.quirks == quirks
+            && prior.interaction == doc.interaction
+            && doc.flat_epoch() <= prior.version
+            && sheets_compatible(doc, prior, &sheets, &sheet_scopes, &scopes)
+    });
+    let prior_generation = prior.map(|prior| prior.generation);
+    let (tree, kept, unchanged) =
+        style_snapshot_reusing(&mut stylist, root, &scopes, |_| None, None, prior, keep);
     let font_faces = stylist
         .stylesheets()
         .filter(|(origin, _)| *origin == Origin::Author)
@@ -880,13 +1595,33 @@ pub fn style_document_with<'a>(
     let has_container_rules = stylist
         .stylesheets()
         .any(|(_, sheet)| sheet.has_container_rules());
-    Some(StyledDocument {
-        tree,
-        sheet_diagnostics,
-        font_faces,
-        stylist: std::cell::RefCell::new(stylist),
-        has_container_rules,
-    })
+    let kept = kept
+        .filter(|_| !has_container_rules)
+        .map(|styles| StylePrior {
+            version: doc.version(),
+            generation,
+            device,
+            quirks,
+            sheets,
+            sheet_scopes,
+            shadow_scopes: scopes.clone(),
+            interaction: doc.interaction,
+            styles,
+        });
+    Some((
+        StyledDocument {
+            tree,
+            unchanged,
+            generation,
+            prior_generation,
+            sheet_diagnostics,
+            font_faces,
+            stylist: std::cell::RefCell::new(stylist),
+            has_container_rules,
+            scopes,
+        },
+        kept,
+    ))
 }
 
 /// Discover only stylesheet links/imports, without cascading the document tree.
@@ -906,7 +1641,7 @@ fn author_stylist(
     doc: &Document,
     device: Device,
     resources: &mut Subresources<'_>,
-) -> (Stylist, Vec<String>) {
+) -> (Stylist, Vec<String>, ShadowScopes) {
     let mut stylist = Stylist::new(device);
     stylist.quirks_mode = doc.quirks == html5ever::interface::QuirksMode::Quirks;
     if stylist.quirks_mode {
@@ -927,7 +1662,125 @@ fn author_stylist(
     for sheet in loaded {
         add_loaded(&mut stylist, sheet, resources, &mut sheet_diagnostics);
     }
-    (stylist, sheet_diagnostics)
+    // Constructed sheets in `document.adoptedStyleSheets` follow the
+    // document's own sheets.
+    #[cfg(feature = "script")]
+    for (i, css) in doc.adopted_sheets(doc.root).iter().enumerate() {
+        add_sheet(
+            &mut stylist,
+            css,
+            resources.base().cloned().as_ref(),
+            &format!("adopted#{i}"),
+            resources,
+            &mut sheet_diagnostics,
+            0,
+        );
+    }
+    let scopes = shadow_scopes(doc, &mut stylist, resources, &mut sheet_diagnostics);
+    (stylist, sheet_diagnostics, scopes)
+}
+
+/// Connected shadow roots in a deterministic shadow-including tree order.
+fn connected_shadow_roots(doc: &Document) -> Vec<NodeId> {
+    let mut roots = Vec::new();
+    if !doc.has_shadow_trees() {
+        return roots;
+    }
+    let mut pending = vec![doc.root];
+    while let Some(id) = pending.pop() {
+        let mut child = doc.node(id).last_child;
+        while let Some(c) = child {
+            pending.push(c);
+            child = doc.node(c).previous_sibling;
+        }
+        if let Some(root) = doc.shadow_root(id) {
+            roots.push(root);
+            pending.push(root);
+        }
+    }
+    roots
+}
+
+/// Adds the sheets of every connected shadow root (its `<style>` and `<link>`
+/// elements, then its adopted sheets) as scoped author sheets, one scope per
+/// distinct list of sheets.
+fn shadow_scopes(
+    doc: &Document,
+    stylist: &mut Stylist,
+    resources: &mut Subresources<'_>,
+    sheet_diagnostics: &mut Vec<String>,
+) -> ShadowScopes {
+    let mut scopes = ShadowScopes::default();
+    let mut known: Vec<(Vec<*const Stylesheet>, u32)> = Vec::new();
+    let device = *stylist.device();
+    // Parsed adopted sheets by the address of their text (alive while `doc` is
+    // borrowed).
+    #[cfg(feature = "script")]
+    let mut adopted: aero_style::FxHashMap<*const u8, (Vec<Arc<Stylesheet>>, Vec<String>)> =
+        Default::default();
+    for root in connected_shadow_roots(doc) {
+        let mut sheets = Vec::new();
+        let mut diagnostics = Vec::new();
+        for (i, (_, source, media)) in stylesheet_owners_in(doc, root).into_iter().enumerate() {
+            if media
+                .as_deref()
+                .is_some_and(|m| !aero_style::media_matches(m, &device))
+            {
+                continue;
+            }
+            if let Some((css, url, label)) = load_source(source, i, resources, &mut diagnostics) {
+                collect_sheet(
+                    &device,
+                    &css,
+                    url.as_ref(),
+                    &label,
+                    resources,
+                    &mut diagnostics,
+                    0,
+                    &mut sheets,
+                );
+            }
+        }
+        #[cfg(feature = "script")]
+        for (i, css) in doc.adopted_sheets(root).iter().enumerate() {
+            // Roots usually adopt the same constructed sheets: parse (and hash) each
+            // text once per pass.
+            let (parsed, parse_diagnostics) = adopted
+                .entry(Arc::as_ptr(css).cast::<u8>())
+                .or_insert_with(|| {
+                    let mut parsed = Vec::new();
+                    let mut parse_diagnostics = Vec::new();
+                    collect_sheet(
+                        &device,
+                        css,
+                        resources.base().cloned().as_ref(),
+                        &format!("shadow-adopted#{i}"),
+                        resources,
+                        &mut parse_diagnostics,
+                        0,
+                        &mut parsed,
+                    );
+                    (parsed, parse_diagnostics)
+                });
+            sheets.extend(parsed.iter().cloned());
+            diagnostics.extend(parse_diagnostics.iter().cloned());
+        }
+        let key: Vec<*const Stylesheet> = sheets.iter().map(Arc::as_ptr).collect();
+        let scope = match known.iter().find(|(k, _)| *k == key) {
+            Some(&(_, scope)) => scope,
+            None => {
+                let scope = known.len() as u32 + 1;
+                for sheet in sheets {
+                    stylist.add_scoped_stylesheet(Origin::Author, sheet, scope);
+                }
+                sheet_diagnostics.extend(diagnostics);
+                known.push((key, scope));
+                scope
+            }
+        };
+        scopes.insert(root, scope);
+    }
+    scopes
 }
 
 /// A top-level sheet's text, URL and diagnostic label.
@@ -999,8 +1852,13 @@ pub(crate) fn stylesheet_dependencies(
     }
     let mut stylist = Stylist::new(device);
     let mut diagnostics = Vec::new();
+    // Sheets of shadow trees (`<style>` / `<link>` in a shadow root) load too.
+    let shadow_owners = connected_shadow_roots(doc)
+        .into_iter()
+        .flat_map(|root| stylesheet_owners_in(doc, root));
     stylesheet_owners(doc)
         .into_iter()
+        .chain(shadow_owners)
         .enumerate()
         .filter_map(|(i, (node, source, media))| {
             if media
@@ -1025,12 +1883,41 @@ fn add_sheet(
     diagnostics: &mut Vec<String>,
     depth: usize,
 ) {
+    let mut sheets = Vec::new();
+    let device = *stylist.device();
+    collect_sheet(
+        &device,
+        css,
+        url,
+        label,
+        resources,
+        diagnostics,
+        depth,
+        &mut sheets,
+    );
+    for sheet in sheets {
+        stylist.add_stylesheet(Origin::Author, sheet);
+    }
+}
+
+/// Parses a sheet into `out` after the sheets it `@import`s.
+#[allow(clippy::too_many_arguments)]
+fn collect_sheet(
+    device: &Device,
+    css: &str,
+    url: Option<&url::Url>,
+    label: &str,
+    resources: &mut Subresources<'_>,
+    diagnostics: &mut Vec<String>,
+    depth: usize,
+    out: &mut Vec<Arc<Stylesheet>>,
+) {
     let sheet = parse_sheet_cached(css, url, resources);
     for d in &sheet.diagnostics {
         diagnostics.push(format!("{label}:{}:{}: {}", d.line, d.column, d.message));
     }
     for import in &sheet.imports {
-        if !import.media.matches(stylist.device()) {
+        if !import.media.matches(device) {
             continue;
         }
         let import = &import.url;
@@ -1043,18 +1930,19 @@ fn add_sheet(
         };
         if let Some(bytes) = resources.get(&import_url) {
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            add_sheet(
-                stylist,
+            collect_sheet(
+                device,
                 &text,
                 Some(&import_url),
                 import_url.as_str(),
                 resources,
                 diagnostics,
                 depth + 1,
+                out,
             );
         }
     }
-    stylist.add_stylesheet(Origin::Author, sheet);
+    out.push(sheet);
 }
 
 type SheetKey = (u64, usize, Option<String>);
@@ -1191,8 +2079,7 @@ fn absolutize_urls(rules: &mut [aero_style::stylesheet::CssRule], base: &url::Ur
 }
 
 fn find_base_href(doc: &Document) -> Option<String> {
-    let id = doc.find_element("base")?;
-    DomElement::new(doc, id)?.attr("href").map(str::to_owned)
+    doc.base_href(doc.root).map(str::to_owned)
 }
 
 /// Stable per-element dump of non-initial computed values, in tree order.
@@ -1282,11 +2169,12 @@ mod tests {
         doc.interaction.hover = doc.node(doc.get_element_by_id("b7").unwrap()).first_child;
         doc.interaction.focus = doc.get_element_by_id("b9");
         let root = document_element(&doc).unwrap();
-        let (mut stylist, _) = author_stylist(&doc, Device::default(), &mut Subresources::none());
+        let (mut stylist, _, scopes) =
+            author_stylist(&doc, Device::default(), &mut Subresources::none());
         let expected = stylist.style_tree(root, presentational_hints);
         assert!(expected.styles.len() > PARALLEL_STYLE_MIN_ELEMENTS);
-        let parallel = style_snapshot(&mut stylist, root, |_| None, None);
-        let snap = Snapshot::new(root);
+        let parallel = style_snapshot(&mut stylist, root, &scopes, |_| None, None);
+        let snap = Snapshot::new(root, &scopes, None);
         let first = snap.element(0).unwrap();
         let sequential = snap.dom_tree(
             &doc,
@@ -1363,5 +2251,369 @@ mod tests {
         assert_eq!(color("off"), [128, 128, 128]);
         assert_eq!(color("opt"), [128, 128, 128]);
         assert_eq!(color("on"), [0, 128, 0]);
+    }
+
+    #[test]
+    fn kept_styles_in_shadow_trees_follow_hosts_slots_and_shadow_children() {
+        let html = br#"<style>.dark x-card { color: white }</style>
+        <div id=wrap><x-card id=h class=a><span id=s1 slot=t class=x>light</span><b id=s2>other</b>
+        <template shadowrootmode=open><style>
+            :host(.on) p { color: red } p + p { margin-left: 2px } p:first-child { padding: 3px }
+            ::slotted(.x) { font-weight: bold } :host-context(.dark) p { color: blue }
+        </style><p>one</p><p>two</p><slot name=t></slot><slot></slot><p>three</p></template>
+        </x-card></div>"#;
+        let mut doc = crate::parser::parse(html).unwrap();
+        let device = Device::default();
+        let snapshot = |doc: &Document, styled: &StyledDocument<'_>| {
+            let mut styles: Vec<(NodeId, String)> = styled
+                .tree
+                .styles
+                .iter()
+                .map(|(e, s)| (e.id, format!("{s:?}")))
+                .collect();
+            styles.sort_by_key(|(id, _)| format!("{id:?}"));
+            let _ = doc;
+            styles
+        };
+        let (first, prior) =
+            style_document_kept(&doc, device, &mut Subresources::none(), None, true).unwrap();
+        let ptrs = |styled: &StyledDocument<'_>| {
+            let mut ptrs: Vec<(String, usize)> = styled
+                .tree
+                .styles
+                .iter()
+                .map(|(e, s)| (format!("{:?}", e.id), Arc::as_ptr(s) as usize))
+                .collect();
+            ptrs.sort();
+            ptrs
+        };
+        let first = ptrs(&first);
+        let (again, prior) = style_document_kept(
+            &doc,
+            device,
+            &mut Subresources::none(),
+            prior.as_ref(),
+            true,
+        )
+        .unwrap();
+        // Nothing changed: every style object, shadow trees included, is reused.
+        assert_eq!(ptrs(&again), first);
+        let mut prior = prior.unwrap();
+        let id = |doc: &Document, name: &str| doc.get_element_by_id(name).unwrap();
+        let shadow_child = |doc: &Document, index: usize| {
+            let root = doc.shadow_root(id(doc, "h")).unwrap();
+            doc.children(root)
+                .filter(|&c| DomElement::new(doc, c).is_some_and(|e| e.local_name() == "p"))
+                .nth(index)
+                .unwrap()
+        };
+        type Mutation = fn(
+            &mut Document,
+            &dyn Fn(&Document, &str) -> NodeId,
+            &dyn Fn(&Document, usize) -> NodeId,
+        );
+        let mutations: [(&str, Mutation); 6] = [
+            ("host class", |d, id, _| {
+                d.set_attribute(id(d, "h"), "class", "a on").unwrap()
+            }),
+            ("slotted class", |d, id, _| {
+                d.set_attribute(id(d, "s1"), "class", "").unwrap()
+            }),
+            ("slot attribute", |d, id, _| {
+                d.set_attribute(id(d, "s2"), "slot", "t").unwrap()
+            }),
+            ("ancestor class", |d, id, _| {
+                d.set_attribute(id(d, "wrap"), "class", "dark").unwrap()
+            }),
+            ("shadow child removed", |d, _, child| {
+                d.detach(child(d, 0)).unwrap()
+            }),
+            ("shadow child inserted", |d, _, child| {
+                let first = child(d, 0);
+                let root = d.node(first).parent.unwrap();
+                let p = d.create_element(html5ever::QualName::new(
+                    None,
+                    html5ever::ns!(html),
+                    html5ever::local_name!("p"),
+                ));
+                d.insert_before(root, p, Some(first)).unwrap();
+            }),
+        ];
+        for (name, mutate) in mutations {
+            mutate(&mut doc, &id, &shadow_child);
+            let (styled, kept) =
+                style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior), true)
+                    .unwrap();
+            let fresh = style_document(&doc, device).unwrap();
+            assert_eq!(
+                snapshot(&doc, &styled),
+                snapshot(&doc, &fresh),
+                "after {name}"
+            );
+            prior = kept.unwrap();
+        }
+    }
+
+    #[test]
+    fn unchanged_subtrees_are_left_out_and_keep_their_styles() {
+        let html = br#"<style>.hot span { color: red } div > p > span { margin-left: 1px }
+            p:empty { height: 2px }</style>
+            <div id=a><p><span>1</span><span>2</span></p><p></p></div>
+            <div id=b><p><span id=s>3</span></p></div>"#;
+        let mut doc = crate::parser::parse(html).unwrap();
+        let device = Device::default();
+        let styles_of = |styled: &StyledDocument<'_>| {
+            let mut styles: Vec<(String, String, usize)> = styled
+                .tree
+                .styles
+                .iter()
+                .map(|(e, s)| {
+                    (
+                        format!("{:?}", e.id),
+                        format!("{s:?}"),
+                        Arc::as_ptr(s) as usize,
+                    )
+                })
+                .collect();
+            styles.sort();
+            styles
+        };
+        let values = |styles: &[(String, String, usize)]| {
+            styles
+                .iter()
+                .map(|(id, s, _)| (id.clone(), s.clone()))
+                .collect::<Vec<_>>()
+        };
+        let fresh = |doc: &Document| values(&styles_of(&style_document(doc, device).unwrap()));
+        let round = |doc: &Document, prior: Option<&StylePrior>| {
+            let (styled, kept) =
+                style_document_kept(doc, device, &mut Subresources::none(), prior, true).unwrap();
+            (styles_of(&styled), kept.unwrap())
+        };
+        let (first, prior) = round(&doc, None);
+        // Twice without changes: the same style objects (the second round
+        // keeps what the first left out).
+        let (again, prior) = round(&doc, Some(&prior));
+        assert_eq!(again, first);
+        let (again, mut prior) = round(&doc, Some(&prior));
+        assert_eq!(again, first);
+        let id = |doc: &Document, name: &str| doc.get_element_by_id(name).unwrap();
+        // An ancestor's class restyles its subtree only.
+        doc.set_attribute(id(&doc, "b"), "class", "hot").unwrap();
+        let (styles, next) = round(&doc, Some(&prior));
+        assert_eq!(values(&styles), fresh(&doc));
+        let a = id(&doc, "a");
+        let under_a = |doc: &Document, styles: &[(String, String, usize)]| {
+            let mut ids: Vec<String> = Vec::new();
+            let mut pending = vec![a];
+            while let Some(n) = pending.pop() {
+                if DomElement::new(doc, n).is_some() {
+                    ids.push(format!("{n:?}"));
+                }
+                pending.extend(doc.children(n));
+            }
+            ids.sort();
+            styles
+                .iter()
+                .filter(|(i, _, _)| ids.contains(i))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(under_a(&doc, &styles), under_a(&doc, &first));
+        prior = next;
+        // A subtree built before a cascade and inserted after it: its
+        // descendants were not changed since, but are new to the tree.
+        let element = |d: &mut Document, name: &str| {
+            d.create_element(html5ever::QualName::new(
+                None,
+                html5ever::ns!(html),
+                html5ever::LocalName::from(name),
+            ))
+        };
+        let p = element(&mut doc, "p");
+        let span = element(&mut doc, "span");
+        doc.append(p, span).unwrap();
+        let (_, next) = round(&doc, Some(&prior));
+        prior = next;
+        doc.append(id(&doc, "b"), p).unwrap();
+        let (styles, next) = round(&doc, Some(&prior));
+        assert_eq!(values(&styles), fresh(&doc));
+        prior = next;
+        // Text in a left-out empty paragraph.
+        let empty = doc.node(a).last_child.unwrap();
+        let text = doc.create(NodeKind::Text("x".into()));
+        doc.append(empty, text).unwrap();
+        let (styles, _) = round(&doc, Some(&prior));
+        assert_eq!(values(&styles), fresh(&doc));
+    }
+
+    #[test]
+    fn subtrees_in_shadow_trees_are_left_out_only_where_flat_and_dom_trees_agree() {
+        let html = br#"<style>.hot { color: red }</style>
+        <div id=outer><x-a id=a><span id=light class=l>slotted</span>
+          <template shadowrootmode=open><style>div p { margin-left: 2px } .on p { color: blue }</style>
+            <div id=wrap><p>inner</p><slot></slot></div><section id=plain><p>static</p></section>
+          </template></x-a>
+          <x-b id=b><template shadowrootmode=open><style>i { font-weight: bold }</style>
+            <div><i>no slots</i><div><i>deep</i></div></div></template></x-b></div>
+        <div id=other><p>x</p></div>"#;
+        let mut doc = crate::parser::parse(html).unwrap();
+        let device = Device::default();
+        let values = |styled: &StyledDocument<'_>| {
+            let mut styles: Vec<(String, String)> = styled
+                .tree
+                .styles
+                .iter()
+                .map(|(e, s)| (format!("{:?}", e.id), format!("{s:?}")))
+                .collect();
+            styles.sort();
+            styles
+        };
+        let fresh = |doc: &Document| values(&style_document(doc, device).unwrap());
+        let round = |doc: &Document, prior: Option<&StylePrior>| {
+            let (styled, kept) =
+                style_document_kept(doc, device, &mut Subresources::none(), prior, true).unwrap();
+            (values(&styled), kept.unwrap())
+        };
+        let (_, mut prior) = round(&doc, None);
+        let id = |doc: &Document, name: &str| doc.get_element_by_id(name).unwrap();
+        type Mutation = fn(&mut Document, &dyn Fn(&Document, &str) -> NodeId);
+        let mutations: [(&str, Mutation); 5] = [
+            ("nothing", |_, _| {}),
+            ("light child", |d, id| {
+                d.set_attribute(id(d, "light"), "class", "l hot").unwrap()
+            }),
+            ("elsewhere", |d, id| {
+                d.set_attribute(id(d, "other"), "class", "hot").unwrap()
+            }),
+            ("shadow wrapper", |d, id| {
+                let root = d.shadow_root(id(d, "a")).unwrap();
+                let wrap = d
+                    .children(root)
+                    .find(|&c| DomElement::new(d, c).is_some_and(|e| e.local_name() == "div"))
+                    .unwrap();
+                d.set_attribute(wrap, "class", "on").unwrap()
+            }),
+            ("host", |d, id| {
+                d.set_attribute(id(d, "b"), "class", "hot").unwrap()
+            }),
+        ];
+        for (name, mutate) in mutations {
+            mutate(&mut doc, &id);
+            let (styles, next) = round(&doc, Some(&prior));
+            assert_eq!(styles, fresh(&doc), "after {name}");
+            prior = next;
+        }
+    }
+
+    #[test]
+    fn kept_styles_are_reused_only_where_they_still_hold() {
+        let html = br#"<style>
+            .on { color: red } .on b { color: blue } li + li { margin-left: 3px }
+            li.x ~ li { font-weight: bold } p:empty { height: 9px } p:nth-child(2) { padding: 1px }
+            li:nth-last-child(3) { color: green } li:last-child { color: gray }
+        </style>
+        <div id=a class=on><b>bold</b><i>it</i></div>
+        <ul id=u><li id=l1>1</li><li id=l2>2</li><li id=l3>3</li><li id=l4>4</li><li id=l5>5</li></ul>
+        <section><p id=e></p><p id=f>x</p></section>"#;
+        let mut doc = crate::parser::parse(html).unwrap();
+        let device = Device::default();
+        let style_all = |doc: &Document, prior: Option<&StylePrior>| {
+            let (styled, kept) =
+                style_document_kept(doc, device, &mut Subresources::none(), prior, true).unwrap();
+            let mut styles: Vec<(NodeId, String)> = styled
+                .tree
+                .styles
+                .iter()
+                .map(|(e, s)| (e.id, format!("{s:?}")))
+                .collect();
+            styles.sort_by_key(|(id, _)| format!("{id:?}"));
+            let ptrs: aero_style::FxHashMap<NodeId, usize> = styled
+                .tree
+                .styles
+                .iter()
+                .map(|(e, s)| (e.id, Arc::as_ptr(s) as usize))
+                .collect();
+            (styles, ptrs, kept.unwrap())
+        };
+        let fresh = |doc: &Document| {
+            let styled = style_document(doc, device).unwrap();
+            let mut styles: Vec<(NodeId, String)> = styled
+                .tree
+                .styles
+                .iter()
+                .map(|(e, s)| (e.id, format!("{s:?}")))
+                .collect();
+            styles.sort_by_key(|(id, _)| format!("{id:?}"));
+            styles
+        };
+        let (_, first, mut prior) = style_all(&doc, None);
+        // Nothing changed: every style object is reused.
+        let (styles, ptrs, next) = style_all(&doc, Some(&prior));
+        assert_eq!(styles, fresh(&doc));
+        assert!(ptrs.iter().all(|(id, p)| first[id] == *p));
+        prior = next;
+        let id = |doc: &Document, name: &str| doc.get_element_by_id(name).unwrap();
+        type Mutation = fn(&mut Document, &dyn Fn(&Document, &str) -> NodeId);
+        let mutations: [(&str, Mutation); 8] = [
+            ("text data", |d, id| {
+                // Only the text node changes; `p#f` starts matching `:empty`.
+                let text = d.node(id(d, "f")).first_child.unwrap();
+                d.set_text_content(text, "").unwrap()
+            }),
+            ("ancestor class", |d, id| {
+                d.set_attribute(id(d, "a"), "class", "").unwrap()
+            }),
+            ("sibling class", |d, id| {
+                d.set_attribute(id(d, "l1"), "class", "x").unwrap()
+            }),
+            ("empty", |d, id| {
+                d.set_text_content(id(d, "e"), "now").unwrap()
+            }),
+            ("insert", |d, id| {
+                let section = d.node(id(d, "e")).parent.unwrap();
+                let p = d.create_element(html5ever::QualName::new(
+                    None,
+                    html5ever::ns!(html),
+                    html5ever::local_name!("p"),
+                ));
+                d.insert_before(section, p, Some(id(d, "e"))).unwrap();
+            }),
+            ("remove", |d, id| d.detach(id(d, "l2")).unwrap()),
+            ("insert in the middle", |d, id| {
+                let li = d.create_element(html5ever::QualName::new(
+                    None,
+                    html5ever::ns!(html),
+                    html5ever::local_name!("li"),
+                ));
+                // l3 stops being third from last though neither it nor its
+                // neighbours change.
+                d.insert_before(id(d, "u"), li, Some(id(d, "l5"))).unwrap();
+            }),
+            ("append", |d, id| {
+                let li = d.create_element(html5ever::QualName::new(
+                    None,
+                    html5ever::ns!(html),
+                    html5ever::local_name!("li"),
+                ));
+                d.append(id(d, "u"), li).unwrap();
+            }),
+        ];
+        for (name, mutate) in mutations {
+            let before = style_all(&doc, Some(&prior)).1;
+            mutate(&mut doc, &id);
+            let (styles, ptrs, next) = style_all(&doc, Some(&prior));
+            assert_eq!(styles, fresh(&doc), "after {name}");
+            // Untouched parts before the change keep their style objects.
+            if name == "sibling class" {
+                // Neither earlier elements nor the parent of the changed element
+                // restyle.
+                for kept in ["a", "u"] {
+                    let node = id(&doc, kept);
+                    assert_eq!(ptrs[&node], before[&node], "{kept} after {name}");
+                }
+            }
+            prior = next;
+        }
     }
 }

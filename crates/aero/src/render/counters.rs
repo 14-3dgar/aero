@@ -169,7 +169,14 @@ pub(super) fn compute(doc: &Document, styled: &StyledDocument<'_>) -> CounterTex
             }
         }
         steps.push(Step::Leave(id));
-        // Children in reverse so the first child is entered first.
+        // Children in reverse so the first child is entered first; in flat-tree
+        // order when shadow trees exist.
+        if doc.has_shadow_trees() {
+            for c in doc.flat_children(id).into_iter().rev() {
+                steps.push(Step::Enter(c, id));
+            }
+            continue;
+        }
         let mut child = doc.node(id).last_child;
         while let Some(c) = child {
             steps.push(Step::Enter(c, id));

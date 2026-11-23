@@ -1,6 +1,6 @@
 // Rectangle values are snapshots. Native observations share layout work, but
 // changing a returned DOMRect never changes the element or another observation.
-const rectSlots = new WeakMap(), rectListSlots = new WeakMap();
+const rectSlots = K.table('rects'), rectListSlots = K.table('rectLists');
 const rectMin = Math.min, rectMax = Math.max, rectNumber = Number;
 const rectApply = Reflect.apply, rectArrayIterator = Array.prototype[Symbol.iterator];
 const rectState = object => {
@@ -88,8 +88,11 @@ const rectList = values => {
   rectListSlots.set(target, values); rectListSlots.set(proxy, values);
   return proxy;
 };
-const nativeRects = node => call('clientRects', id(node)).map(r =>
-  new DOMRect(rectNumber(r.x), rectNumber(r.y), rectNumber(r.width), rectNumber(r.height)));
+const nativeRects = node => {
+  const flat = N.clientRects(id(node)), rects = [];
+  for (let i = 0; i < flat.length; i += 4) rects.push(new DOMRect(flat[i], flat[i + 1], flat[i + 2], flat[i + 3]));
+  return rects;
+};
 Object.defineProperties(Element.prototype, {
   getClientRects: {value:function getClientRects() { return rectList(nativeRects(this)); }, enumerable:true, configurable:true, writable:true},
   getBoundingClientRect: {value:function getBoundingClientRect() {

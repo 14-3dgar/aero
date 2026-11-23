@@ -4,7 +4,8 @@ use std::time::Duration;
 
 #[test]
 fn real_dom_mutation_microtasks_realm_reset_and_runaway_recovery() {
-    let engine = ScriptEngine::new().unwrap();
+    let mut engine = ScriptEngine::new().unwrap();
+    benchmark_profile_limits(&mut engine);
     let result = engine.execute_html_in_view(
         br#"<!doctype html><body><script>
         if (innerWidth !== 720 || innerHeight !== 310 || scrollY !== 25 || pageYOffset !== 25 || scrollX !== 0 || pageXOffset !== 0) throw Error('initial view');
@@ -318,6 +319,9 @@ fn real_dom_mutation_microtasks_realm_reset_and_runaway_recovery() {
             .dump()
             .contains("data-dynamic-shadow-current-move=\"true\"")
     );
+    diagnostics_console_errors_and_rejections(&engine);
+    query_session_values(&engine);
+    native_bridge_bindings(&engine);
     dynamic_script_limits_and_errors(&engine);
     ordered_external_scripts(&engine);
     active_script_budget_excludes_loading(&engine);
@@ -402,19 +406,26 @@ fn real_dom_mutation_microtasks_realm_reset_and_runaway_recovery() {
         "🌍"
     );
 
-    for html in [
-        b"<script src='missing.js'></script>".as_slice(),
-        b"<script type=module>export default 1</script>",
-    ] {
-        assert!(
-            engine
-                .execute_html(html, Duration::from_secs(1))
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("not implemented")
-        );
-    }
+    assert!(
+        engine
+            .execute_html(
+                b"<script src='missing.js'></script>",
+                Duration::from_secs(1)
+            )
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not implemented")
+    );
+    // Inline module scripts run without a resource loader (step 5).
+    let result = engine
+        .execute_html(
+            b"<script type=module>export default 1; document.documentElement.id = 'module'</script>",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(result.document.get_element_by_id("module").is_some());
     let result = engine.execute_html(b"<noscript><p id=hidden>inert</p></noscript><p id=visible>ok</p><script>throw Error('unterminated script must not run')", Duration::from_secs(1)).unwrap();
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     assert!(result.document.get_element_by_id("hidden").is_none());
@@ -448,6 +459,7 @@ fn real_dom_mutation_microtasks_realm_reset_and_runaway_recovery() {
     cssom_bindings(&engine);
     collection_bindings(&engine);
     markup_bindings(&engine);
+    speculation_rules_scripts_are_ignored(&engine);
     retained_document_resources(&engine);
     retained_vm_turns(&engine);
     let result = engine
@@ -458,6 +470,20 @@ fn real_dom_mutation_microtasks_realm_reset_and_runaway_recovery() {
         )
         .unwrap();
     assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+fn speculation_rules_scripts_are_ignored(engine: &ScriptEngine) {
+    let result = engine
+        .execute_html_in_view(
+            br#"<!doctype html><script type=speculationrules>{"prerender": [{"source": "list", "urls": ["next.html"]}]}</script>
+            <script>document.documentElement.dataset.ran = 'yes'</script>"#,
+            Duration::from_secs(2),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(result.document.dump().contains("data-ran=\"yes\""));
 }
 
 fn markup_bindings(engine: &ScriptEngine) {
@@ -793,6 +819,8 @@ fn lifecycle_events_timers_and_animation_frames_run_after_parsing(engine: &Scrip
     );
 
     // A runaway interval stops at the virtual horizon instead of hanging rendering.
+    // Since PLAN step 3 repeats nest: after five levels a 1 ms interval runs
+    // every 4 ms, so 6 + (5000 - 6) / 4 runs fit in the horizon.
     let result = engine
         .execute_html(b"<p id=c>0</p><script>let k=0; setInterval(() => document.getElementById('c').textContent = ++k, 1)</script>", Duration::from_secs(5))
         .unwrap();
@@ -801,7 +829,7 @@ fn lifecycle_events_timers_and_animation_frames_run_after_parsing(engine: &Scrip
         .text_content(result.document.get_element_by_id("c").unwrap())
         .parse()
         .unwrap();
-    assert!((4000..=5001).contains(&count), "{count}");
+    assert!((1250..=1256).contains(&count), "{count}");
 }
 
 fn retained_document_resources(engine: &ScriptEngine) {
@@ -885,14 +913,19 @@ fn retained_vm_turns(engine: &ScriptEngine) {
                 1 => {
                     assert!(errors.is_empty());
                     assert!(doc.dump().contains("data-micro=\"done\""));
-                    Some("if (button !== document.getElementById('counter')) throw Error('identity'); button.dispatchEvent(new Event('click')); globalThis[Symbol.for('aero.lifecycle')].runNextTask(20);".into())
+                    Some("if (button !== document.getElementById('counter')) throw Error('identity'); button.dispatchEvent(new Event('click'));".into())
                 },
+                // Timers run in host Advance turns (the JS runNextTask hook is gone).
                 2 => {
+                    assert!(errors.is_empty());
+                    Some(aero::script::SessionAction::Advance(20.))
+                },
+                3 => {
                     assert!(errors.is_empty());
                     assert!(doc.dump().contains("data-timer=\"done\""));
                     Some("while (true) {}".into())
                 },
-                3 => {
+                4 => {
                     assert!(errors.iter().any(|e| e.contains("budget")), "{errors:?}");
                     Some("button.dispatchEvent(new Event('click'));".into())
                 },
@@ -901,7 +934,7 @@ fn retained_vm_turns(engine: &ScriptEngine) {
             step += 1;
             Ok(next)
         }).unwrap();
-    assert_eq!(step, 5);
+    assert_eq!(step, 6);
     assert_eq!(
         result
             .document
@@ -1310,4 +1343,365 @@ fn concurrent_loader_script_scheduling(engine: &ScriptEngine) {
     assert_eq!(started.load(Ordering::SeqCst), 2);
     assert_eq!(ended.load(Ordering::SeqCst), 2);
     assert!(result.document.dump().contains("data-fresh-async=\"PASS\""));
+}
+
+fn diagnostics_console_errors_and_rejections(engine: &ScriptEngine) {
+    let result = engine
+        .execute_html(
+            br#"<!doctype html><body><script>
+        console.log('plain', 1, -0, [1, 'two'], {a: {b: [3]}}, null, undefined);
+        console.warn('%s=%d%%', 'x', 5.7, 'extra');
+        console.error(new TypeError('shown'));
+        console.assert(true, 'hidden'); console.assert(false, 'checked %s', 'value');
+        console.group('outer'); console.info('inner'); console.groupEnd(); console.debug('after');
+        console.count(); console.count();
+        const cycle = {}; cycle.self = cycle; console.log(cycle, document.body);
+        document.body.setAttribute('data-dialogs', [alert('hi'), confirm('ok?'), prompt('name?')].map(String).join());
+        </script>"#,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(
+        result
+            .document
+            .dump()
+            .contains("data-dialogs=\"undefined,false,null\"")
+    );
+    let console: Vec<_> = result
+        .console
+        .iter()
+        .map(|message| format!("{}:{}", message.level, message.text))
+        .collect();
+    assert_eq!(
+        console[..2],
+        [
+            "log:plain 1 -0 [ 1, 'two' ] { a: { b: [ 3 ] } } null undefined".replace('\'', "\""),
+            "warn:x=5% extra".into(),
+        ],
+        "{console:#?}"
+    );
+    assert!(console[2].starts_with("error:TypeError: shown (inline:about:blank:"));
+    assert_eq!(
+        console[3..],
+        [
+            "error:Assertion failed: checked value",
+            "log:outer",
+            "info:  inner",
+            "debug:after",
+            "info:default: 1",
+            "info:default: 2",
+            "log:{ self: [Circular] } <body>",
+        ],
+        "{console:#?}"
+    );
+
+    // Inline sources are named after their document and start tag line;
+    // external sources keep their URL. Uncaught errors carry the stack.
+    let result = engine
+        .execute_html_in_view(
+            b"<!doctype html>\n<title>errors</title>\n<script>\nfunction fail() { missing.value; }\nfail();\n</script>\n<script src=broken.js></script>\n<script>setTimeout(() => { null.x; });</script>",
+            Duration::from_secs(2),
+            aero::script::ScriptView {
+                url: Some("file:///fixture/errors.html".into()),
+                ..Default::default()
+            },
+            Some(&mut |url| {
+                assert_eq!(url, "file:///fixture/broken.js");
+                Ok(Some(b"// first line\nthrow new RangeError('external');".to_vec()))
+            }),
+        )
+        .unwrap();
+    assert_eq!(result.errors.len(), 3, "{:?}", result.errors);
+    let inline = &result.errors[0];
+    assert!(
+        inline.starts_with(
+            "ReferenceError: missing is not defined (inline:file:///fixture/errors.html:3:4:"
+        ),
+        "{inline}"
+    );
+    assert!(
+        inline.contains("\nfail@inline:file:///fixture/errors.html:3:4:"),
+        "{inline}"
+    );
+    assert!(
+        result.errors[1].starts_with("RangeError: external (file:///fixture/broken.js:2:"),
+        "{}",
+        result.errors[1]
+    );
+    assert!(
+        result.errors[2].contains("(inline:file:///fixture/errors.html:8:"),
+        "{}",
+        result.errors[2]
+    );
+
+    // Rejections still unhandled at a checkpoint are console errors, not
+    // script errors; handlers attached before the checkpoint suppress them.
+    let result = engine
+        .execute_html(
+            br#"<script>
+        Promise.reject(new Error('lost'));
+        const handled = Promise.reject(1); handled.catch(() => {});
+        (async () => { await null; throw 'async value'; })();
+        new Promise((_, reject) => setTimeout(() => reject(7))).then(() => {});
+        </script>"#,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let rejections: Vec<_> = result
+        .console
+        .iter()
+        .filter(|message| message.level == "error")
+        .map(|message| message.text.as_str())
+        .collect();
+    assert_eq!(rejections.len(), 3, "{rejections:?}");
+    assert!(
+        rejections[0].starts_with("Uncaught (in promise) Error: lost (inline:about:blank:1:"),
+        "{rejections:?}"
+    );
+    assert_eq!(rejections[1], "Uncaught (in promise) async value");
+    assert_eq!(rejections[2], "Uncaught (in promise) 7");
+}
+
+fn query_session_values(engine: &ScriptEngine) {
+    use aero::script::{SessionAction, take_query_result};
+    let mut step = 0;
+    let mut results = Vec::new();
+    engine
+        .with_html_session(
+            b"<script>let ticks = 0; setTimeout(() => ticks++, 10);</script>",
+            Duration::from_secs(1),
+            &mut |_, errors| {
+                assert!(errors.is_empty(), "{errors:?}");
+                results.extend(take_query_result());
+                step += 1;
+                Ok(match step {
+                    1 => Some(SessionAction::Query("{ticks, list: [1, 'a', null]}".into())),
+                    2 => Some(SessionAction::Advance(20.)),
+                    3 => Some(SessionAction::Query("ticks".into())),
+                    4 => Some(SessionAction::Query("undefinedName".into())),
+                    5 => Some(SessionAction::Query("undefined".into())),
+                    _ => None,
+                })
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        results,
+        [
+            Ok(serde_json::json!({"ticks": 0, "list": [1, "a", null]})),
+            Ok(serde_json::json!(1)),
+            Err("ReferenceError: undefinedName is not defined".into()),
+            Ok(serde_json::Value::Null),
+        ]
+    );
+}
+
+fn benchmark_profile_limits(engine: &mut ScriptEngine) {
+    use aero::script::ScriptLimits;
+    let observers = br#"<body><script>
+    for (let i = 0; i < 5000; ++i) new MutationObserver(() => {});
+    document.body.setAttribute('data-done', 'yes');
+    </script>"#;
+    // Nodes beyond the default arena cap, created through the DOM bridge.
+    let nodes = br#"<body><script>
+    const holder = document.createElement('div');
+    for (let i = 0; i < 1000; ++i) holder.appendChild(document.createElement('i'));
+    for (let i = 0; i < 101; ++i) holder.cloneNode(true);
+    document.body.setAttribute('data-done', 'yes');
+    </script>"#;
+    assert_eq!(engine.limits(), ScriptLimits::default());
+    let result = engine
+        .execute_html(observers, Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        result.errors[0].contains("mutation observer identity limit"),
+        "{:?}",
+        result.errors
+    );
+    let result = engine.execute_html(nodes, Duration::from_secs(2)).unwrap();
+    assert!(
+        result.errors[0].contains("DOM node budget exceeded"),
+        "{:?}",
+        result.errors
+    );
+    let Err(error) = engine.execute_html(b"", Duration::from_secs(45)) else {
+        panic!("default profile accepted a 45 s budget");
+    };
+    assert!(error.to_string().contains("<=30s"), "{error}");
+
+    let benchmark = ScriptLimits::benchmark();
+    assert_eq!(benchmark.max_nodes, 8_000_000);
+    assert_eq!(benchmark.mutation_bytes, 1 << 30);
+    assert_eq!(benchmark.script_bytes, 64 << 20);
+    assert_eq!(benchmark.total_script_bytes, 512 << 20);
+    assert_eq!(benchmark.observers, None);
+    assert_eq!(benchmark.max_budget, Duration::from_secs(60));
+    engine.set_limits(benchmark);
+    let result = engine
+        .execute_html(observers, Duration::from_secs(45))
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(result.document.dump().contains("data-done=\"yes\""));
+    let result = engine.execute_html(nodes, Duration::from_secs(45)).unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(result.document.len() > aero::parser::MAX_NODES);
+    assert!(result.document.dump().contains("data-done=\"yes\""));
+    engine.set_limits(ScriptLimits::default());
+}
+
+/// The typed native bridge: lossless strings, identity shared with the JSON
+/// path, cached node facts, native errors and observer scheduling.
+fn native_bridge_bindings(engine: &ScriptEngine) {
+    let result = engine
+        .execute_html(
+            br#"<!doctype html><html><head><title>t</title></head><body><div id=box><p>a</p>text<b>b</b><!--c--></div><div id=pua>a&#x10FFFD;b</div><script>
+        const check = (condition, label) => { if (!condition) throw Error(label); };
+        const box = document.getElementById('box');
+        // Real text in U+10F800..U+10FFFF is not mistaken for a stored surrogate.
+        const pua = document.getElementById('pua');
+        check(pua.textContent === 'a\u{10FFFD}b' && pua.textContent.length === 4, 'parsed private use');
+        pua.setAttribute('data-pua', '\u{10F800}\uFDD0x\u{10FFFF}');
+        check(pua.getAttribute('data-pua') === '\u{10F800}\uFDD0x\u{10FFFF}', 'attribute private use');
+        check(pua.outerHTML.includes('\u{10F800}'), 'json path private use');
+        // Kind facts are built without running Array.prototype accessors.
+        Object.defineProperty(Array.prototype, '1', {configurable: true, get() { return 'SPOOF'; }, set(v) {}});
+        try { check(document.createElement('marquee').tagName === 'MARQUEE', 'facts ignore prototype accessors'); }
+        finally { delete Array.prototype[1]; }
+        // WebIDL argument and receiver checks.
+        for (const target of [document, box]) {
+          try { target.querySelector(); check(false, 'querySelector()'); } catch (e) { check(e instanceof TypeError, 'querySelector()'); }
+        }
+        try { Object.getOwnPropertyDescriptor(Document.prototype, 'body').get.call(box); check(false, 'body brand'); }
+        catch (e) { check(e instanceof TypeError, 'body brand'); }
+        // Live collections cache members until the document changes.
+        const live = box.childNodes, kids = box.children, bs = document.getElementsByTagName('b');
+        const before = live.length, kidsBefore = kids.length;
+        check(live[0] === box.firstChild && live[before - 1] === box.lastChild, 'cached child list');
+        box.appendChild(document.createElement('b'));
+        check(live.length === before + 1 && kids.length === kidsBefore + 1 && bs[bs.length - 1] === box.lastChild, 'collections see appends');
+        box.lastChild.remove();
+        check(live.length === before && bs.length === 1, 'collections see removals');
+        box.firstChild.setAttribute('name', 'named');
+        check(kids.named === box.firstChild, 'named items see attribute changes');
+        box.firstChild.removeAttribute('name');
+        check(kids.named === undefined, 'named items see removals');
+        // Native string arguments share the JSON bridge's per-request size limit.
+        const huge = 'a'.repeat(5 << 20);
+        for (const run of [() => box.querySelector(huge), () => box.getAttribute(huge), () => { box.textContent = huge; }]) {
+          try { run(); check(false, 'size limit'); } catch (e) { check(e instanceof TypeError && /size limit/.test(e.message), 'size limit'); }
+        }
+        // Lone surrogates and -0 survive attributes, text and character data.
+        const odd = 'a\uD800b\uDFFF\uD83D\uDE00c\uDC00';
+        box.setAttribute('data-odd', odd);
+        check(box.getAttribute('data-odd') === odd, 'attribute surrogates');
+        check(box.getAttribute('DATA-ODD') === odd, 'html attribute names are lowercased');
+        const text = document.createTextNode(odd);
+        check(text.data === odd && text.textContent === odd && text.nodeValue === odd, 'text surrogates');
+        const span = document.createElement('span');
+        span.textContent = odd;
+        check(span.textContent === odd && span.firstChild.data === odd, 'element text surrogates');
+        check(span.innerHTML === odd, 'json path returns surrogates');
+        box.setAttribute('data-zero', -0);
+        check(box.getAttribute('data-zero') === '0', 'minus zero attribute');
+        text.data = -0;
+        check(text.data === '0', 'minus zero data');
+        span.textContent = null;
+        check(span.textContent === '' && span.firstChild === null, 'null text clears');
+        // One wrapper per node across native navigation and JSON operations.
+        const p = box.firstChild;
+        check(p === box.firstElementChild && p === box.children[0] && p === box.childNodes[0], 'child identity');
+        check(p === box.querySelector('p') && p === box.querySelectorAll('p')[0], 'query identity');
+        check(p.getRootNode() === document && p.closest('div') === box && p.parentElement === box, 'ancestor identity');
+        check(box.lastChild.nodeType === 8 && box.lastElementChild.tagName === 'B', 'last children');
+        check(box.childNodes[1].nextElementSibling === box.lastElementChild && box.lastElementChild.previousElementSibling === p, 'element siblings');
+        check(box.childElementCount === 2 && box.hasChildNodes() && !text.hasChildNodes(), 'counts');
+        const template = document.createElement('template');
+        template.innerHTML = '<i>x</i>';
+        check(template.content.firstChild.parentNode === template.content, 'json created wrappers');
+        const clone = box.cloneNode(true);
+        check(clone.firstChild.parentNode === clone && clone.firstChild !== p, 'clone wrappers');
+        // Immutable facts are cached on the wrapper.
+        check(p.nodeName === 'P' && p.localName === 'p' && p.namespaceURI === 'http://www.w3.org/1999/xhtml' && p.prefix === null, 'element facts');
+        check(text.nodeName === '#text' && document.nodeType === 9 && document.nodeName === '#document', 'node facts');
+        check(document.documentElement.localName === 'html' && document.head.localName === 'head' && document.body.localName === 'body', 'direct lookups');
+        check(box.contains(p) && !p.contains(box) && !box.contains(null), 'contains');
+        check(p.matches('#box > p') && !p.matches('b'), 'matches');
+        check(document.getElementsByTagName('b')[0] === box.lastElementChild, 'tag collection');
+        // Errors become DOMExceptions or TypeErrors through the kernel.
+        let error;
+        try { p.appendChild(box); } catch (e) { error = e; }
+        check(error instanceof DOMException && error.name === 'HierarchyRequestError', 'cycle error');
+        error = undefined;
+        try { text.appendChild(span); } catch (e) { error = e; }
+        check(error instanceof TypeError && /element or fragment parent/.test(error.message), 'parent error');
+        error = undefined;
+        try { box.querySelector('::bogus('); } catch (e) { error = e; }
+        check(error instanceof TypeError, 'selector error');
+        error = undefined;
+        try { Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get.call({}); } catch (e) { error = e; }
+        check(error instanceof TypeError && error.message === 'Illegal invocation', 'brand check');
+        try { box.contains({}); check(false, 'contains brand'); } catch (e) { check(e instanceof TypeError, 'contains brand'); }
+        // Native mutations schedule observer delivery.
+        globalThis.records = [];
+        new MutationObserver(list => records.push(...list.map(r => r.type + ':' + (r.attributeName || '')))).observe(box, {attributes: true, childList: true, subtree: true});
+        box.setAttribute('data-x', '1');
+        box.removeChild(box.lastChild);
+        p.remove();
+        box.style.color = 'red';
+        box.classList.add('k');
+        check(box.className === 'k' && box.style.color === box.style.getPropertyValue('color') && box.style.color !== '', 'reflection');
+        </script><script>
+        document.body.setAttribute('data-records', records.join(' '));
+        </script>"#,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(
+        result.document.dump().contains(
+            "data-records=\"attributes:data-x childList: childList: attributes:style attributes:class\""
+        ),
+        "{}",
+        result.document.dump()
+    );
+    let box_node = result.document.get_element_by_id("box").unwrap();
+    let crate_dom = &result.document;
+    let aero::dom::NodeKind::Element(element) = &crate_dom.node(box_node).kind else {
+        panic!("box is an element");
+    };
+    // Unpaired surrogates are stored as U+FDD0 plus a private-use code point,
+    // not replaced; real private-use text from the parser is kept as is.
+    let stored = element.attr("data-odd").unwrap();
+    assert!(!stored.contains('\u{FFFD}'));
+    assert_eq!(stored.chars().count(), 10);
+    let parsed = result.document.get_element_by_id("pua").unwrap();
+    assert_eq!(result.document.text_content(parsed), "a\u{10FFFD}b");
+    // Inserted scripts run synchronously on the native path; observer delivery
+    // was scheduled before them and runs at the next checkpoint (the second
+    // record comes from the parser inserting the next script).
+    let result = engine
+        .execute_html(
+            br#"<body><script>
+        const log = [];
+        new MutationObserver(() => log.push('observer')).observe(document.body, {childList: true});
+        const script = document.createElement('script');
+        script.textContent = "log.push('script')";
+        document.body.appendChild(script);
+        log.push('after');
+        document.body.setAttribute('data-order', log.join());
+        </script><script>document.body.setAttribute('data-later', log.join());</script>"#,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(
+        result
+            .document
+            .dump()
+            .contains("data-order=\"script,after\" data-later=\"script,after,observer,observer\""),
+        "{}",
+        result.document.dump()
+    );
 }

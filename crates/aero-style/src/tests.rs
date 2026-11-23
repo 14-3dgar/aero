@@ -8,6 +8,13 @@ struct Node {
     parent: Option<usize>,
     children: Vec<usize>,
     has_text: bool,
+    /// Shadow trees: the element's tree scope, its shadow root's scope and
+    /// top-level children (hosts), its host (shadow tree top-level elements) and
+    /// assigned slot (slotted elements).
+    scope: u32,
+    shadow: Option<(u32, Vec<usize>)>,
+    host: Option<usize>,
+    slot: Option<usize>,
 }
 
 /// Builds a tree from a compact notation: `div#id.a.b[k=v](child child)`.
@@ -41,11 +48,55 @@ impl Tree {
             parent,
             children: Vec::new(),
             has_text: false,
+            scope: parent.map_or(DOCUMENT_SCOPE, |p| self.nodes[p].scope),
+            shadow: None,
+            host: None,
+            slot: None,
         });
         if let Some(p) = parent {
             self.nodes[p].children.push(index);
         }
         index
+    }
+    /// Adds a top-level element to the shadow root (of scope `scope`) of `host`.
+    pub(crate) fn add_shadow(
+        &mut self,
+        host: usize,
+        scope: u32,
+        name: &str,
+        attrs: &[(&str, &str)],
+    ) -> usize {
+        let index = self.add(None, name, attrs);
+        self.nodes[index].scope = scope;
+        self.nodes[index].host = Some(host);
+        self.nodes[host]
+            .shadow
+            .get_or_insert_with(|| (scope, Vec::new()))
+            .1
+            .push(index);
+        index
+    }
+    pub(crate) fn assign(&mut self, element: usize, slot: usize) {
+        self.nodes[element].slot = Some(slot);
+    }
+    /// Children in the flat tree: a host's shadow tree, a slot's assigned
+    /// elements (else its fallback).
+    fn flat_children(&self, index: usize) -> Vec<usize> {
+        if let Some((_, top)) = &self.nodes[index].shadow {
+            return top.clone();
+        }
+        let assigned: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| self.nodes[i].slot == Some(index))
+            .collect();
+        if assigned.is_empty() {
+            self.nodes[index].children.clone()
+        } else {
+            assigned
+        }
+    }
+    fn flat_parent(&self, index: usize) -> Option<usize> {
+        let node = &self.nodes[index];
+        node.slot.or(node.host).or(node.parent)
     }
     pub(crate) fn el(&self, index: usize) -> El<'_> {
         El { tree: self, index }
@@ -98,7 +149,34 @@ impl Element for El<'_> {
         self.node().children.first().map(|&c| self.tree.el(c))
     }
     fn is_document_element(&self) -> bool {
-        self.node().parent.is_none()
+        self.node().parent.is_none() && self.node().host.is_none()
+    }
+    fn tree_scope(&self) -> u32 {
+        self.node().scope
+    }
+    fn shadow_scope(&self) -> Option<u32> {
+        self.node().shadow.as_ref().map(|(scope, _)| *scope)
+    }
+    fn shadow_host(&self) -> Option<Self> {
+        self.node().host.map(|h| self.tree.el(h))
+    }
+    fn assigned_slot(&self) -> Option<Self> {
+        self.node().slot.map(|s| self.tree.el(s))
+    }
+    fn style_first_child(&self) -> Option<Self> {
+        self.tree
+            .flat_children(self.index)
+            .first()
+            .map(|&c| self.tree.el(c))
+    }
+    fn style_next_sibling(&self) -> Option<Self> {
+        let parent = self.tree.flat_parent(self.index)?;
+        let siblings = self.tree.flat_children(parent);
+        let pos = siblings.iter().position(|&c| c == self.index)?;
+        siblings.get(pos + 1).map(|&c| self.tree.el(c))
+    }
+    fn style_parent(&self) -> Option<Self> {
+        self.tree.flat_parent(self.index).map(|p| self.tree.el(p))
     }
     fn local_name(&self) -> &str {
         &self.node().name
@@ -1084,5 +1162,192 @@ fn parallel_speed() {
         let t2 = std::time::Instant::now();
         assert_eq!(a.styles.len(), b.styles.len());
         eprintln!("sequential {:?} parallel {:?}", t1 - t0, t2 - t1);
+    }
+}
+
+/// html > body > [x-host#h.on > (span.a, b), p] with a shadow tree (scope 1)
+/// `div.inner > slot`, `em`; `span.a` is assigned to the slot.
+#[test]
+fn shadow_trees_scope_rules_and_follow_the_flat_tree() {
+    let mut t = Tree::new();
+    let html = t.add(None, "html", &[]);
+    let body = t.add(Some(html), "body", &[]);
+    let host = t.add(Some(body), "x-host", &[("id", "h"), ("class", "on")]);
+    let span = t.add(Some(host), "span", &[("class", "a")]);
+    let b = t.add(Some(host), "b", &[]);
+    let p = t.add(Some(body), "p", &[]);
+    let inner = t.add_shadow(host, 1, "div", &[("class", "inner")]);
+    let slot = t.add(Some(inner), "slot", &[]);
+    let em = t.add_shadow(host, 1, "em", &[]);
+    t.assign(span, slot);
+    let mut s = Stylist::new(Device::default());
+    s.add_stylesheet(
+        Origin::Author,
+        Arc::new(Stylesheet::parse(
+            "body { color: rgb(0, 0, 255) } em, div { font-weight: 900 } \
+             #h { width: 10px } :host { width: 99px }",
+        )),
+    );
+    s.add_scoped_stylesheet(
+        Origin::Author,
+        Arc::new(Stylesheet::parse(
+            ":host { display: block; width: 20px; height: 5px } \
+             :host(.on) { height: 6px !important } \
+             :host-context(body) em { font-style: italic } \
+             :host(.off) em { font-weight: 100 } \
+             .inner { color: rgb(0, 128, 0) } \
+             ::slotted(.a) { font-weight: 700 } ::slotted(b) { font-weight: 300 } \
+             span, p { text-decoration-line: underline } \
+             :host > em { margin-left: 3px } body em { margin-right: 4px }",
+        )),
+        1,
+    );
+    let styles = s.style_tree(t.el(html), |_| Vec::new());
+    let get = |i| styles.get(t.el(i)).unwrap();
+    // `:host` rules lose to outer rules unless important.
+    assert_eq!(get(host).display, Display::Block);
+    assert_eq!(
+        get(host).width,
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(10.0))
+    );
+    assert_eq!(
+        get(host).height,
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(6.0))
+    );
+    // Document rules do not reach the shadow tree, shadow rules not the light tree.
+    assert_eq!(get(em).font_weight, 400);
+    assert_eq!(get(inner).font_weight, 400);
+    assert_eq!(get(p).text_decoration_line, TextDecorationLine::default());
+    assert_eq!(
+        get(span).text_decoration_line,
+        TextDecorationLine::default()
+    );
+    // `:host-context()` and the host as the parent of top-level elements.
+    assert_eq!(get(em).font_style, FontStyle::Italic);
+    assert_eq!(
+        get(em).margin[LEFT],
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(3.0))
+    );
+    assert_eq!(get(em).margin[RIGHT], ComputedSize::ZERO);
+    // Inheritance follows the flat tree: host -> div -> slot -> slotted span.
+    assert_eq!(get(em).color, Rgba::new(0, 0, 255, 255));
+    assert_eq!(get(slot).color, Rgba::new(0, 128, 0, 255));
+    assert_eq!(get(slot).display, Display::Contents);
+    assert_eq!(get(span).color, Rgba::new(0, 128, 0, 255));
+    assert_eq!(get(span).font_weight, 700);
+    // Unassigned light children are not in the flat tree.
+    assert!(styles.get(t.el(b)).is_none());
+}
+
+#[test]
+fn shadow_keyframes_are_tree_scoped_and_star_skips_the_featureless_host() {
+    let mut t = Tree::new();
+    let html = t.add(None, "html", &[]);
+    let body = t.add(Some(html), "body", &[]);
+    let host = t.add(Some(body), "x-host", &[]);
+    let p = t.add(Some(body), "p", &[]);
+    let em = t.add_shadow(host, 1, "em", &[]);
+    let i = t.add_shadow(host, 1, "i", &[]);
+    let mut s = Stylist::new(Device::default());
+    s.add_stylesheet(
+        Origin::Author,
+        Arc::new(Stylesheet::parse(
+            "@keyframes fade { to { color: rgb(0, 0, 255) } }              @keyframes outer { to { color: rgb(0, 128, 0) } }              p { animation: fade .1s forwards }",
+        )),
+    );
+    s.add_scoped_stylesheet(
+        Origin::Author,
+        Arc::new(Stylesheet::parse(
+            "@keyframes fade { to { color: rgb(255, 0, 0) } }              em { animation: fade .1s forwards } i { animation: outer .1s forwards }              * > em { font-weight: 900 } :host > em { font-style: italic }              :is(*) > i { font-weight: 100 }",
+        )),
+        1,
+    );
+    let styles = s.style_tree(t.el(html), |_| Vec::new());
+    let get = |n| styles.get(t.el(n)).unwrap();
+    // Each tree sees its own `fade`; a name the shadow tree lacks resolves outside.
+    assert_eq!(get(p).color, Rgba::new(0, 0, 255, 255));
+    assert_eq!(get(em).color, Rgba::new(255, 0, 0, 255));
+    assert_eq!(get(i).color, Rgba::new(0, 128, 0, 255));
+    // `*` alone does not match the featureless host; `:host` does.
+    assert_eq!(get(em).font_weight, 400);
+    assert_eq!(get(i).font_weight, 400);
+    assert_eq!(get(em).font_style, FontStyle::Italic);
+}
+
+/// `:host` / `::slotted()` animations find the shadow tree's `@keyframes` (the
+/// declaring rule's tree), and `:is(:host)` subjects match the featureless host.
+#[test]
+fn host_and_slotted_rules_resolve_shadow_keyframes_and_is_host() {
+    let mut t = Tree::new();
+    let html = t.add(None, "html", &[]);
+    let body = t.add(Some(html), "body", &[]);
+    let host = t.add(Some(body), "x-host", &[]);
+    let span = t.add(Some(host), "span", &[]);
+    let div = t.add_shadow(host, 1, "div", &[("class", "a")]);
+    let slot = t.add(Some(div), "slot", &[]);
+    t.assign(span, slot);
+    let mut s = Stylist::new(Device::default());
+    s.add_stylesheet(
+        Origin::Author,
+        Arc::new(Stylesheet::parse(
+            "@keyframes doc { to { color: rgb(1, 2, 3) } }",
+        )),
+    );
+    s.add_scoped_stylesheet(
+        Origin::Author,
+        Arc::new(Stylesheet::parse(
+            "@keyframes spin { to { color: rgb(9, 8, 7) } } \
+             @keyframes sk { to { color: rgb(4, 5, 6) } } \
+             :host { animation: spin 0s forwards } \
+             ::slotted(span) { animation: sk 0s forwards } \
+             :is(:host) { width: 10px } :where(:host, .a) { height: 7px }",
+        )),
+        1,
+    );
+    let styles = s.style_tree(t.el(html), |_| Vec::new());
+    let get = |n| styles.get(t.el(n)).unwrap();
+    assert_eq!(get(host).color, Rgba::new(9, 8, 7, 255));
+    assert_eq!(get(span).color, Rgba::new(4, 5, 6, 255));
+    assert_eq!(
+        get(host).width,
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(10.0))
+    );
+    assert_eq!(
+        get(host).height,
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(7.0))
+    );
+    assert_eq!(
+        get(div).height,
+        ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(7.0))
+    );
+}
+
+#[test]
+fn shadow_selectors_parse() {
+    let valid = [
+        ":host",
+        ":host(.a)",
+        ":host(div#x.y)",
+        ":host-context(.dark) p",
+        "::slotted(span)",
+        "slot::slotted(*)",
+        ":host(.a) ::slotted(.b)",
+        "::slotted(span)::before",
+    ];
+    for selector in valid {
+        let sheet = Stylesheet::parse(&format!("{selector} {{ color: red }}"));
+        assert_eq!(sheet.rules.len(), 1, "{selector} parses");
+    }
+    let invalid = [
+        ":host(.a .b)",
+        ":host()",
+        "::slotted(a b)",
+        "::slotted(span) b",
+        "::slotted(span)::slotted(b)",
+        ":host-context()",
+    ];
+    for selector in invalid {
+        let sheet = Stylesheet::parse(&format!("{selector} {{ color: red }}"));
+        assert!(sheet.rules.is_empty(), "{selector} is invalid");
     }
 }

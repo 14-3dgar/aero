@@ -1,6 +1,6 @@
 // Live classList binding, following DOM Standard §7.1. This hand-written binding
 // does not replace the roadmap's generated WebIDL implementation.
-const tokenOwners = new WeakMap(), tokenLists = new WeakMap();
+const tokenOwners = K.table('tokenOwners'), tokenLists = K.table('tokenLists');
 const tokenOwner = list => {
   const owner = tokenOwners.get(list);
   if (!owner) throw new TypeError('Illegal DOMTokenList invocation');
@@ -10,15 +10,27 @@ const domString = value => {
   if (typeof value === 'symbol') throw new TypeError('Cannot convert Symbol to DOMString');
   return String(value);
 };
-const tokens = list => [...new Set((tokenOwner(list).element.getAttribute(tokenOwner(list).attribute) || '').split(/[\t\n\f\r ]+/).filter(Boolean))];
+// The owner's attribute is read and written natively, not through the
+// element's (page-replaceable) getAttribute/setAttribute methods.
+const tokenValue = owner => N.getAttribute(id(owner.element), owner.attribute);
+// The ordered set of tokens; parsed again only when the attribute changed
+// (callers never modify the array).
+const tokens = list => {
+  const owner = tokenOwner(list), value = tokenValue(owner) || '';
+  if (owner.parsed !== value) {
+    owner.tokens = value === '' ? [] : [...new Set(value.split(/[\t\n\f\r ]+/).filter(Boolean))];
+    owner.parsed = value;
+  }
+  return owner.tokens;
+};
 const validateToken = token => {
   if (!token) throw new DOMException('Token is empty', 'SyntaxError');
   if (/[\t\n\f\r ]/.test(token)) throw new DOMException('Token contains ASCII whitespace', 'InvalidCharacterError');
 };
 const updateTokens = (list, values) => {
   const owner = tokenOwner(list);
-  if (!values.length && !owner.element.hasAttribute(owner.attribute)) return;
-  owner.element.setAttribute(owner.attribute, values.join(' '));
+  if (!values.length && tokenValue(owner) === null) return;
+  setAttribute(id(owner.element), owner.attribute, values.join(' '));
 };
 const requireArguments = (count, required) => {
   if (count < required) throw new TypeError('Not enough arguments');
@@ -26,8 +38,8 @@ const requireArguments = (count, required) => {
 class DOMTokenList {
   constructor() { throw new TypeError('Illegal constructor'); }
   get length() { return tokens(this).length; }
-  get value() { const owner = tokenOwner(this); return owner.element.getAttribute(owner.attribute) || ''; }
-  set value(value) { const owner = tokenOwner(this); owner.element.setAttribute(owner.attribute, domString(value)); }
+  get value() { return tokenValue(tokenOwner(this)) || ''; }
+  set value(value) { const owner = tokenOwner(this); setAttribute(id(owner.element), owner.attribute, domString(value)); }
   item(index) { tokenOwner(this); requireArguments(arguments.length, 1); return tokens(this)[+index >>> 0] ?? null; }
   contains(token) { tokenOwner(this); requireArguments(arguments.length, 1); token = domString(token); return tokens(this).includes(token); }
   add(...values) {
@@ -73,7 +85,12 @@ class DOMTokenList {
   }
 }
 Object.defineProperty(DOMTokenList.prototype, Symbol.toStringTag, {value: 'DOMTokenList', configurable: true});
-const tokenIndex = key => typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < 4294967295;
+// Array index keys (method names fail on their first character).
+const tokenIndex = key => {
+  if (typeof key !== 'string') return false;
+  const first = key.charCodeAt(0);
+  return first >= 48 && first <= 57 && /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < 4294967295;
+};
 const tokenListFor = (element, attribute, supported = null) => {
   id(element);
   let lists = tokenLists.get(element);
@@ -94,7 +111,7 @@ const tokenListFor = (element, attribute, supported = null) => {
     deleteProperty(target, key) { return tokenIndex(key) && Number(key) < tokens(target).length ? false : Reflect.deleteProperty(target, key); },
     preventExtensions() { return false; },
   });
-  const owner = {element, attribute, supported};
+  const owner = {element, attribute, supported, parsed: null, tokens: []};
   tokenOwners.set(target, owner); tokenOwners.set(list, owner); lists.set(attribute, list);
   return list;
 };

@@ -552,7 +552,7 @@ impl SpecifiedCalc {
             if calc.min.is_none() && calc.max.is_none() && calc.value.px == 0.0 {
                 ComputedLengthPercentage::Percent(calc.value.percent)
             } else {
-                ComputedLengthPercentage::Calc(calc)
+                ComputedLengthPercentage::Calc(calc.into())
             }
         } else {
             ComputedLengthPercentage::Px(calc.resolve(0.0))
@@ -655,13 +655,88 @@ impl ComputedCalc {
     }
 }
 
+/// An interned [`ComputedCalc`]: a shared reference, so lengths stay `Copy` at
+/// 16 bytes instead of carrying the whole expression (every computed style has
+/// some forty of them). Equal expressions share one allocation, so the table
+/// holds each distinct expression a document's styles produce once; it is
+/// never freed, which bounds it by the distinct values seen, not by use.
+#[derive(Clone, Copy)]
+pub struct CalcRef(&'static ComputedCalc);
+
+impl CalcRef {
+    pub fn new(calc: ComputedCalc) -> Self {
+        type Key = [u32; 8];
+        fn key(c: &ComputedCalc) -> Key {
+            let lin = |l: Option<Linear>| {
+                l.map_or([u32::MAX, 0, 0], |l| {
+                    [0, l.px.to_bits(), l.percent.to_bits()]
+                })
+            };
+            let (min, max) = (lin(c.min), lin(c.max));
+            [
+                min[0],
+                min[1],
+                min[2],
+                c.value.px.to_bits(),
+                c.value.percent.to_bits(),
+                max[0],
+                max[1],
+                max[2],
+            ]
+        }
+        thread_local! {
+            static RECENT: std::cell::RefCell<crate::FxHashMap<Key, CalcRef>> = Default::default();
+        }
+        static TABLE: std::sync::OnceLock<std::sync::Mutex<crate::FxHashMap<Key, CalcRef>>> =
+            std::sync::OnceLock::new();
+        let key = key(&calc);
+        if let Some(found) = RECENT.with(|r| r.borrow().get(&key).copied()) {
+            return found;
+        }
+        let table = TABLE.get_or_init(Default::default);
+        let found = match table.lock() {
+            Ok(mut table) => *table
+                .entry(key)
+                .or_insert_with(|| CalcRef(Box::leak(Box::new(calc)))),
+            Err(_) => CalcRef(Box::leak(Box::new(calc))),
+        };
+        RECENT.with(|r| r.borrow_mut().insert(key, found));
+        found
+    }
+}
+
+impl From<ComputedCalc> for CalcRef {
+    fn from(calc: ComputedCalc) -> Self {
+        Self::new(calc)
+    }
+}
+
+impl std::ops::Deref for CalcRef {
+    type Target = ComputedCalc;
+    fn deref(&self) -> &ComputedCalc {
+        self.0
+    }
+}
+
+impl PartialEq for CalcRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0) || *self.0 == *other.0
+    }
+}
+
+impl std::fmt::Debug for CalcRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Lengths are absolute after computation; percentages resolve during layout.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ComputedLengthPercentage {
     Px(f32),
     Percent(f32),
     /// A calc expression that involves percentages.
-    Calc(ComputedCalc),
+    Calc(CalcRef),
 }
 
 impl ComputedLengthPercentage {

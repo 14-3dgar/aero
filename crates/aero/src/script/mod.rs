@@ -1,22 +1,31 @@
 //! Experimental synchronous DOM bindings. This is a correctness bootstrap, not
 //! generated WebIDL or the production JIT binding path. DOM storage is still UTF-8.
+mod bindings;
 mod broker;
+mod browsing_context;
 pub mod client;
 mod collections;
 mod computed_style;
+mod console;
 pub(crate) mod cssom;
+mod event_loop;
 mod host;
+mod limits;
 pub(crate) mod loading;
 mod markup;
+mod modules;
 mod observation;
 pub mod process;
 mod queue;
+mod realm;
 pub mod resources;
 mod scheduling;
-mod task_clock;
 mod transport_resources;
 mod tree;
 mod view;
+pub use console::ConsoleMessage;
+pub use event_loop::ClockMode;
+pub use limits::ScriptLimits;
 pub use view::{ScriptView, ScriptViewport};
 
 use crate::dom::Document;
@@ -25,42 +34,100 @@ pub use loading::ScriptLoader;
 use loading::Source;
 use mozjs::realm::AutoRealm;
 use mozjs::rust::wrappers2::*;
-use mozjs::rust::{
-    CompileOptionsWrapper, JSEngine, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS, evaluate_script,
+use mozjs::rust::{CompileOptionsWrapper, JSEngine, Runtime, evaluate_script};
+use mozjs::{
+    conversions::{ConversionResult, FromJSValConvertible},
+    jsapi::JSGCParamKey,
+    jsval::{DoubleValue, Int32Value, UndefinedValue},
+    rooted,
 };
-use mozjs::{jsapi::OnNewGlobalHookOption, jsval::UndefinedValue, rooted};
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::mpsc,
     time::{Duration, Instant},
 };
 
-/// Tasks (timers, animation frames) run after load before the document is rendered.
-const MAX_TASKS: usize = 10_000;
-/// Virtual milliseconds of timer activity simulated after load.
-const TASK_HORIZON_MS: u32 = 5_000;
-
 pub struct ScriptEngine {
+    /// One runtime for the renderer session, created on first use and reused
+    /// by every document. Declared before `engine` so it is dropped first.
+    runtime: RefCell<Option<Runtime>>,
     engine: JSEngine,
+    limits: ScriptLimits,
+    clock: Option<ClockMode>,
 }
 
 pub struct ScriptResult {
     pub document: Document,
     pub errors: Vec<String>,
+    /// Console output not already drained by a session driver.
+    pub console: Vec<ConsoleMessage>,
     pub elapsed: Duration,
 }
 
 impl ScriptEngine {
     pub fn new() -> Result<Self> {
+        Self::with_limits(ScriptLimits::default())
+    }
+
+    pub fn with_limits(limits: ScriptLimits) -> Result<Self> {
         Ok(Self {
+            runtime: RefCell::new(None),
             engine: JSEngine::init()
                 .map_err(|e| anyhow::anyhow!("initialize SpiderMonkey: {e:?}"))?,
+            limits,
+            clock: None,
         })
     }
 
-    /// Executes scripts against a fully parsed document in a fresh realm.
-    /// Runtime teardown releases all wrappers. This explicit mode does not execute
+    /// The session runtime, configured once: incremental GC slices, the heap
+    /// limit and the budget interrupt callback.
+    fn runtime(&self) -> Result<std::cell::RefMut<'_, Runtime>> {
+        let mut slot = self
+            .runtime
+            .try_borrow_mut()
+            .map_err(|_| anyhow::anyhow!("the script runtime is already running a document"))?;
+        if slot.is_none() {
+            let mut runtime = Runtime::new(self.engine.handle());
+            unsafe {
+                // Collections are left to SpiderMonkey's own scheduling, in
+                // incremental slices that keep pauses short.
+                JS_SetGCParameter(runtime.cx(), JSGCParamKey::JSGC_INCREMENTAL_GC_ENABLED, 1);
+                JS_SetGCParameter(runtime.cx(), JSGCParamKey::JSGC_SLICE_TIME_BUDGET_MS, 5);
+                JS_SetGCParameter(
+                    runtime.cx(),
+                    JSGCParamKey::JSGC_MAX_BYTES,
+                    self.limits.heap_bytes,
+                );
+            }
+            queue::install_interrupt(&mut runtime)?;
+            modules::install_hooks(&runtime);
+            *slot = Some(runtime);
+        }
+        Ok(std::cell::RefMut::map(slot, |slot| {
+            slot.as_mut().expect("runtime created")
+        }))
+    }
+
+    pub fn limits(&self) -> ScriptLimits {
+        self.limits
+    }
+
+    /// The clock of documents opened after this call. By default sessions with
+    /// an asynchronous resource loader use `ClockMode::Real` and the others,
+    /// whose hosts drive time explicitly, `ClockMode::Virtual`.
+    pub fn set_clock_mode(&mut self, clock: Option<ClockMode>) {
+        self.clock = clock;
+    }
+
+    /// Limits for documents opened after this call. SpiderMonkey initializes
+    /// once per process, so one engine is reused across profiles.
+    pub fn set_limits(&mut self, limits: ScriptLimits) {
+        self.limits = limits;
+    }
+
+    /// Executes scripts against a fully parsed document in a fresh agent (its
+    /// realms are unreachable afterwards and collected by the session runtime,
+    /// which later documents reuse). This explicit mode does not execute
     /// script elements from the input document.
     pub fn execute(
         &self,
@@ -85,6 +152,17 @@ impl ScriptEngine {
         self.run(
             document,
             |phase| {
+                // Without a loader, module fetches fail at once.
+                for fetch in modules::take_fetches() {
+                    modules::deliver(scheduling::ModuleResponse {
+                        realm: fetch.realm,
+                        url: fetch.url,
+                        code: None,
+                    });
+                }
+                if modules::has_work() {
+                    return Ok(SourceStep::Modules);
+                }
                 Ok(match phase {
                     SourcePhase::Parser => sources.next().cloned().map(Source::inline),
                     SourcePhase::Dynamic => {
@@ -256,15 +334,21 @@ impl ScriptEngine {
             "progressive loading requires an asynchronous loader and host driver"
         );
         let view = Rc::new(RefCell::new(view::ViewState::new(view)?));
-        let script_view = Rc::clone(&view);
         let document = Rc::new(RefCell::new(Document::new()));
-        let mut parser = crate::parser::ScriptParser::new(bytes, Rc::clone(&document))?;
-        let shared = Rc::clone(&document);
+        // The top-level document is realm 0; child documents' loaders are
+        // stepped by `browsing_context::poll` in the same loop.
+        let mut top = browsing_context::DocumentLoader::new(
+            0,
+            Rc::clone(&document),
+            Rc::clone(&view),
+            bytes,
+            self.limits.max_nodes,
+        )?;
+        // A progressive (renderer process) host supplies the stylesheets
+        // links inserted after the load need, as render inputs.
+        top.host_styles = progressive;
+        let max_tasks = self.limits.max_tasks;
         let mut scheduler = Scheduler::new(loader);
-        let mut parsed = false;
-        let mut paused_script = None;
-        let mut blocking = None;
-        let mut inline_blocking = None;
         let mut timer_last = false;
         let mut wait_tasks = 0;
         let next_source = move |phase| {
@@ -277,29 +361,59 @@ impl ScriptEngine {
             loop {
                 if allow_async || tasks {
                     while let Some(request) = host::take_external() {
-                        scheduler.start(
-                            request.node,
-                            request.url,
-                            if request.asynchronous {
-                                Schedule::Async
-                            } else {
-                                Schedule::Ordered
-                            },
-                        )?;
+                        let realm = host::node_realm(request.node).unwrap_or(0);
+                        let schedule = if request.asynchronous {
+                            Schedule::Async
+                        } else {
+                            Schedule::Ordered
+                        };
+                        if let Some((realm, root)) = request.module {
+                            let id = scheduler.start_module(realm, request.node, schedule)?;
+                            modules::request_graph(
+                                id,
+                                request.node,
+                                realm,
+                                root,
+                                request.fetch.integrity,
+                            );
+                        } else {
+                            scheduler.start_fetch(
+                                realm,
+                                request.node,
+                                request.url,
+                                schedule,
+                                request.fetch,
+                            )?;
+                        }
                         scheduler.poll()?;
                     }
                 }
+                // Module graphs: start requested fetches, hand completions to
+                // the module loader (which needs the VM) and queue finished
+                // graphs as their elements' sources.
+                for fetch in modules::take_fetches() {
+                    scheduler.start_module_fetch(fetch.realm, fetch.url, fetch.integrity)?;
+                }
                 scheduler.poll()?;
-                let styles_pending = allow_async
-                    && view::synchronize_async_styles(&mut scheduler, &shared, &script_view)?;
-                if allow_async && scheduler.pending() && !timer_last && host::task_timing().1 {
-                    anyhow::ensure!(wait_tasks < MAX_TASKS, "resource wait task limit exceeded");
+                while let Some(response) = scheduler.take_module_response() {
+                    modules::deliver(response);
+                }
+                for ready in modules::take_ready() {
+                    scheduler.module_ready(ready.id, module_source(ready));
+                }
+                if modules::has_work() {
+                    return Ok(SourceStep::Modules);
+                }
+                // Navigations, child documents' loads and discarded documents.
+                if let Some(step) = browsing_context::poll(&mut scheduler)? {
+                    return Ok(step);
+                }
+                let styles_pending = allow_async && top.synchronize_styles(&mut scheduler)?;
+                if allow_async && scheduler.pending() && !timer_last && event_loop::runnable() {
+                    anyhow::ensure!(wait_tasks < max_tasks, "resource wait task limit exceeded");
                     wait_tasks += 1;
                     timer_last = true;
-                    return Ok(SourceStep::Ready(Source::inline(format!(
-                        "globalThis[Symbol.for('aero.lifecycle')].runNextTask({})",
-                        host::task_timing().0
-                    ))));
+                    return Ok(SourceStep::Task);
                 }
                 timer_last = false;
                 if (allow_async || tasks)
@@ -309,6 +423,14 @@ impl ScriptEngine {
                 }
                 if tasks {
                     if !scheduler.pending() {
+                        // Child loads and queued iframe load events delay the
+                        // load event; their tasks run first.
+                        if browsing_context::delays_load() && event_loop::runnable() {
+                            return Ok(SourceStep::Task);
+                        }
+                        // The first Done lets the top-level load event fire;
+                        // fetches in flight count as pending after it.
+                        scheduler.top_loaded = true;
                         return Ok(SourceStep::Done);
                     }
                     if progressive {
@@ -318,136 +440,18 @@ impl ScriptEngine {
                     wait_resource(&mut scheduler, allow_async)?;
                     continue;
                 }
-                if inline_blocking.is_some() || blocking.is_some() {
-                    if !styles_pending && let Some(source) = inline_blocking.take() {
+                match top.parse_step(&mut scheduler, styles_pending, allow_async)? {
+                    browsing_context::ParseStep::Ready(source) => {
                         return Ok(SourceStep::Ready(source));
                     }
-                    if !styles_pending
-                        && let Some(id) = blocking
-                        && let Some(source) = scheduler.take(id)
-                    {
-                        blocking = None;
-                        return Ok(SourceStep::Ready(source));
-                    }
-                    if progressive {
-                        scheduler.wait_remaining()?;
-                        return Ok(SourceStep::Pending);
-                    }
-                    wait_resource(&mut scheduler, allow_async)?;
-                    continue;
-                }
-                if parsed {
-                    if !allow_async && let Some(loader) = scheduler.loader.as_deref_mut() {
-                        view::synchronize_styles(
-                            &shared,
-                            &script_view,
-                            Some(&mut |url| loader.blocking(url)),
-                        )?;
-                    }
-                    if scheduler.deferred_front().is_none() {
-                        return Ok(SourceStep::Done);
-                    }
-                    if !styles_pending && let Some(source) = scheduler.take_deferred() {
-                        return Ok(SourceStep::Ready(source));
-                    }
-                    if progressive {
-                        scheduler.wait_remaining()?;
-                        return Ok(SourceStep::Pending);
-                    }
-                    wait_resource(&mut scheduler, allow_async)?;
-                    continue;
-                }
-                let node = if let Some(node) = paused_script.take() {
-                    Some(node)
-                } else {
-                    let node = parser.next_script()?;
-                    host::mark_parser_progress();
-                    node
-                };
-                let Some(node) = node else {
-                    if !allow_async && let Some(loader) = scheduler.loader.as_deref_mut() {
-                        view::synchronize_styles(
-                            &shared,
-                            &script_view,
-                            Some(&mut |url| loader.blocking(url)),
-                        )?;
-                    }
-                    if allow_async {
-                        view::synchronize_async_styles(&mut scheduler, &shared, &script_view)?;
-                    }
-                    parsed = true;
-                    return if scheduler.deferred_front().is_some() {
-                        Ok(SourceStep::Ready(Source::inline(
-                            "globalThis[Symbol.for('aero.lifecycle')].interactive()".into(),
-                        )))
-                    } else {
-                        Ok(SourceStep::Done)
-                    };
-                };
-                if shared.borrow().observers.pending() {
-                    paused_script = Some(node);
-                    return Ok(SourceStep::Ready(Source::inline(
-                        "globalThis[Symbol.for('aero.observers')].flush()".into(),
-                    )));
-                }
-                if !allow_async && let Some(loader) = scheduler.loader.as_deref_mut() {
-                    view::synchronize_styles(
-                        &shared,
-                        &script_view,
-                        Some(&mut |url| loader.blocking(url)),
-                    )?;
-                }
-                let prepared = loading::prepare(&mut shared.borrow_mut(), node, true);
-                match prepared {
-                    None => continue,
-                    Some(loading::Prepared::Unsupported(error)) => anyhow::bail!(error),
-                    Some(loading::Prepared::Inline(source)) => {
-                        if allow_async {
-                            inline_blocking = Some(source);
-                        } else {
-                            return Ok(SourceStep::Ready(source));
+                    browsing_context::ParseStep::Continue => {}
+                    browsing_context::ParseStep::Done => return Ok(SourceStep::Done),
+                    browsing_context::ParseStep::Blocked => {
+                        if progressive {
+                            scheduler.wait_remaining()?;
+                            return Ok(SourceStep::Pending);
                         }
-                    }
-                    Some(loading::Prepared::External {
-                        src,
-                        defer,
-                        asynchronous,
-                        integrity,
-                    }) => {
-                        anyhow::ensure!(
-                            scheduler.loader.is_some(),
-                            "external script elements are not implemented without a resource loader"
-                        );
-                        anyhow::ensure!(
-                            !asynchronous || allow_async,
-                            "async script elements are not implemented by the serial resource loader"
-                        );
-                        anyhow::ensure!(
-                            !integrity,
-                            "script integrity verification is not implemented"
-                        );
-                        host::reserve_external()?;
-                        let url = if src.trim().is_empty() {
-                            None
-                        } else {
-                            loading::document_base(
-                                &shared.borrow(),
-                                script_view.borrow().inputs.url.as_deref(),
-                            )
-                            .resolve(&src, None)
-                            .map(|url| url.to_string())
-                        };
-                        let schedule = if asynchronous {
-                            Schedule::Async
-                        } else if defer {
-                            Schedule::Deferred
-                        } else {
-                            Schedule::Blocking
-                        };
-                        let id = scheduler.start(node, url, schedule)?;
-                        if schedule == Schedule::Blocking {
-                            blocking = Some(id);
-                        }
+                        wait_resource(&mut scheduler, allow_async)?;
                     }
                 }
             }
@@ -478,72 +482,65 @@ impl ScriptEngine {
             allow_async,
             progressive,
         } = mode;
+        let limits = self.limits;
         anyhow::ensure!(
-            !budget.is_zero() && budget <= Duration::from_secs(30),
-            "script budget must be >0 and <=30s"
+            !budget.is_zero() && budget <= limits.max_budget,
+            "script budget must be >0 and <={}s",
+            limits.max_budget.as_secs()
         );
         let start = Instant::now();
-        let mut runtime = Runtime::new(self.engine.handle());
-        let host = host::HostGuard::install(Rc::clone(&document), view, allow_async)?;
+        let mut runtime = self.runtime()?;
+        let runtime = &mut *runtime;
+        // Declared after the runtime borrow, so the guards are dropped first.
+        let _watchdog = queue::Watchdog::install(runtime);
+        let _event_loop = event_loop::LoopGuard::install(self.clock.unwrap_or(if allow_async {
+            ClockMode::Real
+        } else {
+            ClockMode::Virtual
+        }));
+        let host = host::AgentGuard::install(Rc::clone(&document), view, allow_async, limits)?;
+        let _frames = browsing_context::FramesGuard::install();
         let _queue = queue::QueueGuard::install(runtime.cx())?;
+        let _console = console::ConsoleGuard::install(runtime.cx(), limits.console_messages);
+        let _modules = modules::ModulesGuard::install();
         let mut execution = ScriptBudget::new(budget);
         let result = (|| -> Result<Vec<String>> {
-            let options = RealmOptions::default();
+            // The agent's first realm: the top-level document's (realm 0).
             // SAFETY: Context is thread-confined; all live GC values stay rooted.
             rooted!(&in(runtime.cx()) let global = unsafe {
-                JS_NewGlobalObject(runtime.cx(), &SIMPLE_GLOBAL_CLASS, std::ptr::null_mut(), OnNewGlobalHookOption::FireOnNewGlobalHook, &*options)
+                realm::new_global(runtime.cx(), std::ptr::null_mut())
             });
             anyhow::ensure!(!global.get().is_null(), "create script realm");
-            unsafe {
-                let mut realm = AutoRealm::new_from_handle(runtime.cx(), global.handle());
-                let (global, cx) = realm.global_and_reborrow();
-                anyhow::ensure!(
-                    !JS_DefineFunction(
-                        cx,
-                        global,
-                        c"__aeroHost".as_ptr(),
-                        Some(host::dispatch),
-                        1,
-                        0
-                    )
-                    .is_null(),
-                    "install host callback"
-                );
-            }
+            anyhow::ensure!(
+                realm::install(runtime.cx(), global.handle(), 0),
+                "install native bindings"
+            );
+            host::with_agent(|agent| agent.set_global(0, global.get()))?;
             rooted!(&in(runtime.cx()) let mut value = UndefinedValue());
             let mut errors = Vec::new();
             let hooks = "globalThis[Symbol.for('aero.lifecycle')]";
-            let bootstrap = Source::inline(
-                include_str!("bootstrap.js")
-                    .replace("// AERO_EVENT_BINDINGS", include_str!("events.js"))
-                    .replace("// AERO_ABORT_BINDINGS", include_str!("abort.js"))
-                    .replace("// AERO_LIFECYCLE", include_str!("lifecycle.js"))
-                    .replace("// AERO_TOKEN_BINDINGS", include_str!("tokens.js"))
-                    .replace(
-                        "// AERO_COLLECTION_BINDINGS",
-                        include_str!("collections.js"),
-                    )
-                    .replace("// AERO_OBSERVER_BINDINGS", include_str!("observers.js"))
-                    .replace("// AERO_EXCEPTION_BINDINGS", include_str!("exceptions.js"))
-                    .replace("// AERO_STYLE_BINDINGS", include_str!("cssom.js"))
-                    .replace("// AERO_MARKUP_BINDINGS", include_str!("markup.js"))
-                    .replace("// AERO_GEOMETRY_BINDINGS", include_str!("geometry.js"))
-                    .replace("// AERO_SHADOW_BINDINGS", include_str!("shadow.js"))
-                    .replace("// AERO_SCRIPT_BINDINGS", include_str!("script_element.js"))
-                    .replace(
-                        "// AERO_STYLESHEET_BINDINGS",
-                        include_str!("stylesheet_element.js"),
-                    ),
-            );
+            // The kernel (once per agent), then this realm's interfaces.
             if !evaluate_source(
-                &mut runtime,
+                runtime,
                 global.handle(),
                 &mut value.handle_mut(),
-                bootstrap,
+                realm::kernel_source(),
                 &mut errors,
                 &mut execution,
-            ) {
-                anyhow::bail!("binding bootstrap failed: {}", errors.last().unwrap());
+            ) || !realm::attach_kernel(runtime.cx(), global.handle(), value.handle())
+                || !evaluate_source(
+                    runtime,
+                    global.handle(),
+                    &mut value.handle_mut(),
+                    realm::realm_source(&limits),
+                    &mut errors,
+                    &mut execution,
+                )
+            {
+                anyhow::bail!(
+                    "binding bootstrap failed: {}",
+                    errors.last().map_or("kernel setup failed", String::as_str)
+                );
             }
             let mut stage = LoadStage::Parser;
             let mut closed = false;
@@ -568,7 +565,7 @@ impl ScriptEngine {
                 }
                 if document.borrow().observers.pending() || document.borrow().slots_pending() {
                     evaluate_source(
-                        &mut runtime,
+                        runtime,
                         global.handle(),
                         &mut value.handle_mut(),
                         Source::inline("globalThis[Symbol.for('aero.observers')].flush()".into()),
@@ -583,7 +580,7 @@ impl ScriptEngine {
                     SourceStep::Done => stage = stage.finished(),
                     SourceStep::Ready(source) => {
                         evaluate_source(
-                            &mut runtime,
+                            runtime,
                             global.handle(),
                             &mut value.handle_mut(),
                             source,
@@ -595,9 +592,18 @@ impl ScriptEngine {
                         } else if stage == LoadStage::Loaded {
                             stage = LoadStage::AfterLoad;
                         }
-                        unsafe {
-                            JS_GC(runtime.cx(), mozjs::jsapi::GCReason::API);
+                        gc_stress(runtime);
+                    }
+                    SourceStep::Task => {
+                        if let Some(task) = event_loop::next(event_loop::now()) {
+                            run_task(runtime, global.handle(), task, &mut errors, &mut execution);
                         }
+                    }
+                    SourceStep::Modules => {
+                        run_modules(runtime, global.handle(), &mut errors, &mut execution);
+                    }
+                    SourceStep::Navigate(response) => {
+                        browsing_context::commit(runtime.cx(), response);
                     }
                     SourceStep::Pending => {
                         anyhow::ensure!(progressive, "unexpected suspended resource load");
@@ -615,7 +621,7 @@ impl ScriptEngine {
                         next_source(SourcePhase::TurnStart)?;
                         let mut turn = ScriptBudget::new(budget);
                         evaluate_turn(
-                            &mut runtime,
+                            runtime,
                             global.handle(),
                             &mut value.handle_mut(),
                             SessionTurn {
@@ -634,35 +640,25 @@ impl ScriptEngine {
             }
             host::set_loading(false);
             if !closed && !execution.expired() && driver.is_none() {
-                let task_horizon = if allow_async {
-                    host::task_timing().0 + f64::from(TASK_HORIZON_MS)
-                } else {
-                    f64::from(TASK_HORIZON_MS)
-                };
-                for _ in 0..MAX_TASKS {
+                // Without a host, tasks run up to a horizon of document time;
+                // later timers and frames run at once with the clock moved.
+                let task_horizon = event_loop::now() + f64::from(limits.task_horizon_ms);
+                for _ in 0..limits.max_tasks {
                     if execution.expired() {
                         break;
                     }
-                    let ran = evaluate_source(
-                        &mut runtime,
-                        global.handle(),
-                        &mut value.handle_mut(),
-                        Source::inline(format!("{hooks}.runNextTask({task_horizon})")),
-                        &mut errors,
-                        &mut execution,
-                    );
-                    let had_task = value.get().is_boolean() && value.get().to_boolean();
+                    let Some(task) = event_loop::next(task_horizon) else {
+                        break;
+                    };
+                    run_task(runtime, global.handle(), task, &mut errors, &mut execution);
                     drain_dynamic(
-                        &mut runtime,
+                        runtime,
                         global.handle(),
                         &mut value.handle_mut(),
                         &mut next_source,
                         &mut errors,
                         &mut execution,
                     )?;
-                    if !ran || !had_task {
-                        break;
-                    }
                 }
             }
             if execution.expired()
@@ -683,7 +679,7 @@ impl ScriptEngine {
                     next_source(SourcePhase::TurnStart)?;
                     let mut turn = ScriptBudget::new(budget);
                     evaluate_turn(
-                        &mut runtime,
+                        runtime,
                         global.handle(),
                         &mut value.handle_mut(),
                         SessionTurn {
@@ -698,10 +694,7 @@ impl ScriptEngine {
                         errors.push("script execution budget exceeded".into());
                     }
                     errors.extend(host::take_reported_errors());
-                    // Stress tracing across host turns while this path is experimental.
-                    unsafe {
-                        JS_GC(runtime.cx(), mozjs::jsapi::GCReason::API);
-                    }
+                    gc_stress(runtime);
                 }
             }
             Ok(errors)
@@ -715,13 +708,27 @@ impl ScriptEngine {
         Ok(ScriptResult {
             document,
             errors,
+            console: console::take(),
             elapsed: start.elapsed(),
         })
     }
 }
 
+/// A full non-incremental GC after every source and host turn when
+/// `AERO_GC_STRESS=1`, so tests can check that wrappers and listeners survive
+/// collection. Otherwise SpiderMonkey schedules collections itself.
+fn gc_stress(runtime: &mut Runtime) {
+    static STRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *STRESS.get_or_init(|| std::env::var_os("AERO_GC_STRESS").is_some_and(|value| value == "1"))
+    {
+        unsafe {
+            JS_GC(runtime.cx(), mozjs::jsapi::GCReason::API);
+        }
+    }
+}
+
 fn wait_resource(scheduler: &mut scheduling::Scheduler<'_>, allow_async: bool) -> Result<()> {
-    if allow_async && let Some(timeout) = host::task_timing().2 {
+    if allow_async && let Some(timeout) = event_loop::delay() {
         // Millisecond IPC rounding must not turn a future deadline into a busy
         // poll loop. The next iteration rechecks both resource and timer queues.
         scheduler.wait_for(timeout.max(Duration::from_millis(1)))?;
@@ -748,7 +755,6 @@ fn evaluate_turn(
     errors: &mut Vec<String>,
     budget: &mut ScriptBudget,
 ) -> Result<()> {
-    let hooks = "globalThis[Symbol.for('aero.lifecycle')]";
     match turn.action {
         SessionAction::Evaluate(source) => {
             evaluate_source(
@@ -763,37 +769,80 @@ fn evaluate_turn(
                 drain_dynamic(runtime, global, value, next_source, errors, budget)?;
             }
         }
+        SessionAction::Query(expression) => {
+            anyhow::ensure!(
+                expression.len() <= host::limits().script_bytes,
+                "query exceeds input size limit"
+            );
+            let code = format!(
+                "(() => {{ try {{ return JSON.stringify({{value: ({expression}\n)}}); }} \
+                 catch (error) {{ return JSON.stringify({{error: String(error)}}); }} }})()"
+            );
+            let ok = evaluate_source(runtime, global, value, Source::inline(code), errors, budget);
+            let text = if ok && value.get().is_string() {
+                // The completion value is rooted by the caller's handle.
+                match String::from_jsval(runtime.cx(), value.handle(), ()) {
+                    Ok(ConversionResult::Success(text)) => Some(text),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let result = match text
+                .as_deref()
+                .map(serde_json::from_str::<serde_json::Value>)
+            {
+                Some(Ok(mut reply)) => match reply.get_mut("error").map(serde_json::Value::take) {
+                    Some(serde_json::Value::String(error)) => Err(error),
+                    _ => Ok(reply
+                        .get_mut("value")
+                        .map_or(serde_json::Value::Null, serde_json::Value::take)),
+                },
+                _ => Err(errors
+                    .last()
+                    .filter(|_| !ok)
+                    .cloned()
+                    .unwrap_or_else(|| "query did not complete".into())),
+            };
+            QUERY_RESULT.with(|slot| *slot.borrow_mut() = Some(result));
+            if !turn.loading {
+                drain_dynamic(runtime, global, value, next_source, errors, budget)?;
+            }
+        }
         SessionAction::Advance(now) => {
+            // The turn runs tasks until none is runnable at `now` (or the real
+            // clock, if later), the budget is spent or the task limit is hit.
+            // With the real clock it also ends after a rendering step, so the
+            // host can paint. A loading turn runs one task between resource polls.
             anyhow::ensure!(now.is_finite() && now >= 0., "invalid frame timestamp");
-            for _ in 0..if turn.loading { 1 } else { 1000 } {
+            let real = event_loop::mode() == ClockMode::Real;
+            for _ in 0..if turn.loading {
+                1
+            } else {
+                host::limits().max_tasks
+            } {
                 if budget.expired() {
                     break;
                 }
-                let ran = evaluate_source(
-                    runtime,
-                    global,
-                    value,
-                    Source::inline(format!("{hooks}.runNextTask({now})")),
-                    errors,
-                    budget,
-                );
-                let had_task = value.get().is_boolean() && value.get().to_boolean();
+                let Some(task) = event_loop::next(now) else {
+                    // Ready resources (dynamic scripts, stylesheets) are still
+                    // polled by an idle turn.
+                    if !turn.loading {
+                        drain_dynamic(runtime, global, value, next_source, errors, budget)?;
+                    }
+                    break;
+                };
+                let frame = matches!(task, event_loop::Task::Frame { .. });
+                run_task(runtime, global, task, errors, budget);
                 if !turn.loading {
                     drain_dynamic(runtime, global, value, next_source, errors, budget)?;
                 }
-                if !ran || !had_task {
+                if frame && real {
                     break;
                 }
             }
             if !budget.expired() {
-                evaluate_source(
-                    runtime,
-                    global,
-                    value,
-                    Source::inline(format!("{hooks}.advanceClock({now})")),
-                    errors,
-                    budget,
-                );
+                event_loop::advance_clock(now);
             }
         }
     }
@@ -802,6 +851,12 @@ fn evaluate_turn(
 
 enum SourceStep {
     Ready(Source),
+    /// Run the next event-loop task (timers while resources are pending).
+    Task,
+    /// Compile fetched modules and continue loading their graphs.
+    Modules,
+    /// Commit an iframe navigation's response (a new realm and document).
+    Navigate(scheduling::DocumentResponse),
     Pending,
     Done,
 }
@@ -852,37 +907,81 @@ fn evaluate_source(
     }
     // Only VM evaluation and its required checkpoints/callbacks are charged.
     // Resource loading and idle transport never leave an armed VM interrupt.
-    let watchdog = TurnBudget::new(runtime, budget.remaining);
+    let watchdog = TurnBudget::new(budget.remaining);
     let active_start = Instant::now();
+    // Iframes the parser connected get their browsing contexts before the
+    // next script runs.
+    browsing_context::update(runtime.cx());
+    // Element sources run in their document's realm; internal sources name
+    // theirs (the top-level realm by default).
+    let realm = source
+        .realm
+        .or_else(|| {
+            source
+                .node
+                .or(source.event.map(|(node, _)| node))
+                .and_then(host::node_realm)
+        })
+        .unwrap_or(0);
+    let target = if realm == 0 {
+        global.get()
+    } else {
+        host::with_agent(|agent| Ok(agent.global(realm))).unwrap_or(std::ptr::null_mut())
+    };
+    if target.is_null() {
+        // The document's browsing context was discarded meanwhile.
+        budget.consume(active_start.elapsed());
+        return false;
+    }
+    rooted!(&in(runtime.cx()) let target = target);
+    let global = target.handle();
     host::set_current_script(source.node);
+    let (name, line) = source.origin(|| host::realm_url(realm));
     if let Some(error) = source.error {
         errors.push(error);
     }
-    let options = CompileOptionsWrapper::new(runtime.cx_no_gc(), c"aero-document.js".to_owned(), 1);
-    let ok = evaluate_script(
-        runtime.cx(),
-        global,
-        &source.code,
-        value.reborrow(),
-        options,
-    )
-    .is_ok();
-    if !ok {
-        let mut realm = AutoRealm::new_from_handle(runtime.cx(), global);
-        let (_, cx) = realm.global_and_reborrow();
-        errors.push(host::take_exception(cx));
-    }
+    let ok = if let Some(graph) = source.module {
+        // A module script: link and evaluate its loaded graph (in the realm
+        // of its element's document). The checkpoint below runs its first
+        // jobs; under top-level await the rest follow in later checkpoints.
+        match modules::evaluate(runtime.cx(), graph) {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(error);
+                false
+            }
+        }
+    } else {
+        let name = std::ffi::CString::new(name.replace('\0', "%00")).expect("NUL bytes replaced");
+        let options = CompileOptionsWrapper::new(runtime.cx_no_gc(), name, line);
+        let ok = modules::evaluate_classic(
+            runtime.cx(),
+            global,
+            &source.code,
+            value.reborrow(),
+            options,
+            source.name.as_deref(),
+        )
+        .is_ok();
+        if !ok {
+            let mut realm = AutoRealm::new_from_handle(runtime.cx(), global);
+            let (_, cx) = realm.global_and_reborrow();
+            errors.extend(host::report_exception(cx));
+        }
+        ok
+    };
     // Classic-script cleanup checkpoints precede currentScript restoration.
     unsafe {
         RunJobs(runtime.cx());
     }
+    console::report_rejections(runtime.cx(), global);
     host::set_current_script(None);
     if let Some((node, event)) = source.event
         && !watchdog.expired()
     {
         // External script load/error handlers have no currentScript. They can
         // prepare further ordered resources for the subsequent task drain.
-        match host::input_handle(node) {
+        match host::script_handle(node) {
             Ok(handle) => {
                 let code = format!(
                     "globalThis[Symbol.for('aero.lifecycle')].scriptEvent({handle}, '{event}')"
@@ -901,6 +1000,7 @@ fn evaluate_source(
                 unsafe {
                     RunJobs(runtime.cx());
                 }
+                console::report_rejections(runtime.cx(), global);
             }
             Err(error) => errors.push(error.to_string()),
         }
@@ -914,6 +1014,60 @@ fn evaluate_source(
     ok
 }
 
+/// The scheduler source of a module script element whose graph finished:
+/// its graph to evaluate (then `load` for external scripts), or an `error`
+/// event when a fetch failed.
+fn module_source(ready: modules::Ready) -> Source {
+    let failed = ready.graph.is_none();
+    Source {
+        code: String::new(),
+        node: None,
+        event: if failed {
+            Some((ready.node, "error"))
+        } else if ready.external {
+            Some((ready.node, "load"))
+        } else {
+            None
+        },
+        error: failed.then(|| {
+            format!(
+                "module script graph failed to load: {}",
+                ready.url.as_deref().unwrap_or("inline module")
+            )
+        }),
+        name: None,
+        line: 1,
+        module: ready.graph,
+        realm: None,
+    }
+}
+
+/// Module loading work that needs the VM: compiles fetched modules and
+/// finishes the requests waiting on them (dynamic imports then link and
+/// evaluate in the checkpoint that follows).
+fn run_modules(
+    runtime: &mut Runtime,
+    global: mozjs::rust::HandleObject,
+    errors: &mut Vec<String>,
+    budget: &mut ScriptBudget,
+) {
+    if budget.expired() {
+        return;
+    }
+    let watchdog = TurnBudget::new(budget.remaining);
+    let active_start = Instant::now();
+    errors.extend(modules::process(runtime.cx()));
+    unsafe {
+        RunJobs(runtime.cx());
+    }
+    console::report_rejections(runtime.cx(), global);
+    if watchdog.expired() {
+        budget.remaining = Duration::ZERO;
+    } else {
+        budget.consume(active_start.elapsed());
+    }
+}
+
 fn drain_dynamic(
     runtime: &mut Runtime,
     global: mozjs::rust::HandleObject,
@@ -923,12 +1077,95 @@ fn drain_dynamic(
     budget: &mut ScriptBudget,
 ) -> Result<()> {
     while !budget.expired() {
-        let SourceStep::Ready(source) = next_source(SourcePhase::Dynamic)? else {
-            break;
-        };
-        evaluate_source(runtime, global, value, source, errors, budget);
+        match next_source(SourcePhase::Dynamic)? {
+            SourceStep::Ready(source) => {
+                evaluate_source(runtime, global, value, source, errors, budget);
+            }
+            SourceStep::Task => {
+                if let Some(task) = event_loop::next(event_loop::now()) {
+                    run_task(runtime, global, task, errors, budget);
+                }
+            }
+            SourceStep::Modules => run_modules(runtime, global, errors, budget),
+            SourceStep::Navigate(response) => {
+                browsing_context::commit(runtime.cx(), response);
+            }
+            SourceStep::Pending | SourceStep::Done => break,
+        }
     }
     Ok(())
+}
+
+/// Runs one event-loop task through the cached kernel, with a microtask
+/// checkpoint after each callback (each animation frame or idle callback of a
+/// rendering step or idle period is a separate callback).
+fn run_task(
+    runtime: &mut Runtime,
+    global: mozjs::rust::HandleObject,
+    task: event_loop::Task,
+    errors: &mut Vec<String>,
+    budget: &mut ScriptBudget,
+) {
+    let interval = match task {
+        event_loop::Task::Timer(id) => Some(id),
+        _ => None,
+    };
+    let frame = matches!(task, event_loop::Task::Frame { .. });
+    let mut calls = task.calls().into_iter();
+    while let Some((kind, id, argument)) = calls.next() {
+        if budget.expired() {
+            // The rest of a frame or idle period runs in a later turn.
+            let ids = std::iter::once(id).chain(calls.map(|(_, id, _)| id));
+            event_loop::requeue(kind, ids.collect(), argument);
+            break;
+        }
+        let watchdog = TurnBudget::new(budget.remaining);
+        let active_start = Instant::now();
+        {
+            let mut realm = AutoRealm::new_from_handle(runtime.cx(), global);
+            let (global, cx) = realm.global_and_reborrow();
+            let mut slot = UndefinedValue();
+            unsafe {
+                mozjs::glue::JS_GetReservedSlot(global.get(), event_loop::TASK_SLOT, &mut slot);
+            }
+            rooted!(&in(cx) let kernel = slot);
+            rooted!(&in(cx) let arguments = mozjs::gc::ValueArray::new([
+                Int32Value(kind),
+                Int32Value(id as i32),
+                DoubleValue(argument),
+            ]));
+            rooted!(&in(cx) let mut result = UndefinedValue());
+            let ok = kernel.get().is_object()
+                && unsafe {
+                    JS_CallFunctionValue(
+                        cx,
+                        global,
+                        kernel.handle(),
+                        &mozjs::jsapi::HandleValueArray::from(&arguments),
+                        result.handle_mut(),
+                    )
+                };
+            if !ok {
+                errors.push(host::take_exception(cx));
+            }
+        }
+        unsafe {
+            RunJobs(runtime.cx());
+        }
+        console::report_rejections(runtime.cx(), global);
+        if watchdog.expired() {
+            budget.remaining = Duration::ZERO;
+        } else {
+            budget.consume(active_start.elapsed());
+        }
+    }
+    if let Some(id) = interval {
+        event_loop::repeat_timer(id);
+    }
+    if frame && !budget.expired() && std::env::var_os("AERO_LAZY_RENDERING").is_none() {
+        host::update_rendering();
+    }
+    event_loop::end_task();
 }
 
 /// Returns the next host script, or None to close the session. Errors are from
@@ -938,6 +1175,32 @@ pub type SessionDriver<'a> = dyn FnMut(&Document, &[String]) -> Result<Option<Se
 pub enum SessionAction {
     Evaluate(String),
     Advance(f64),
+    /// Evaluate an expression and keep its JSON value (or thrown error) for
+    /// `take_query_result` in the next driver call.
+    Query(String),
+}
+
+thread_local! {
+    static QUERY_RESULT: RefCell<Option<Result<serde_json::Value, String>>> =
+        const { RefCell::new(None) };
+}
+
+/// The result of the latest `SessionAction::Query` on this thread, if not taken.
+pub fn take_query_result() -> Option<Result<serde_json::Value, String>> {
+    QUERY_RESULT.with(|slot| slot.borrow_mut().take())
+}
+
+/// Time until the active session has a runnable task (timer, animation frame,
+/// posted task or idle callback), from a session driver; zero when one is
+/// runnable now and `None` when nothing is scheduled.
+pub fn next_task_delay() -> Option<Duration> {
+    event_loop::delay()
+}
+
+/// Document time (`performance.now()`) at which the next task of the active
+/// session becomes runnable, from a session driver.
+pub fn next_task_deadline() -> Option<f64> {
+    event_loop::next_deadline()
 }
 impl From<String> for SessionAction {
     fn from(source: String) -> Self {
@@ -967,27 +1230,15 @@ impl ScriptBudget {
     }
 }
 
+/// Arms the session's persistent watchdog for one source or task callback.
 struct TurnBudget {
     deadline: Instant,
-    cancel: mpsc::Sender<()>,
-    watchdog: Option<std::thread::JoinHandle<()>>,
 }
 impl TurnBudget {
-    fn new(runtime: &Runtime, budget: Duration) -> Self {
+    fn new(budget: Duration) -> Self {
         let deadline = Instant::now() + budget;
-        queue::set_deadline(Some(deadline));
-        let handle = runtime.thread_safe_js_context();
-        let (cancel, wait) = mpsc::channel();
-        let watchdog = std::thread::spawn(move || {
-            if wait.recv_timeout(budget).is_err() {
-                handle.request_interrupt_callback();
-            }
-        });
-        Self {
-            deadline,
-            cancel,
-            watchdog: Some(watchdog),
-        }
+        queue::arm(Some(deadline));
+        Self { deadline }
     }
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline
@@ -995,10 +1246,6 @@ impl TurnBudget {
 }
 impl Drop for TurnBudget {
     fn drop(&mut self) {
-        let _ = self.cancel.send(());
-        if let Some(watchdog) = self.watchdog.take() {
-            let _ = watchdog.join();
-        }
-        queue::set_deadline(None);
+        queue::arm(None);
     }
 }

@@ -5,6 +5,9 @@ use aero::{
 };
 use std::path::Path;
 
+/// Forced full GC after every source and turn (off by default since PLAN step 3).
+const GC_STRESS: &[(&str, &str)] = &[("AERO_GC_STRESS", "1")];
+
 fn request() -> RenderRequest {
     RenderRequest {
         version: protocol::VERSION,
@@ -125,7 +128,8 @@ fn resource_waits_do_not_spend_or_reset_retained_execution_budgets() {
 #[test]
 fn ordered_external_requests_follow_retained_turns_and_recover_on_reopen() {
     use aero::script::process::ClickTarget;
-    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let mut client =
+        ScriptClient::spawn_with_env(Path::new(env!("CARGO_BIN_EXE_aero")), GC_STRESS).unwrap();
     let pid = client.process_id();
     let mut urls = Vec::new();
     let errors = client.open_with_resources(
@@ -227,7 +231,8 @@ fn ordered_external_requests_follow_retained_turns_and_recover_on_reopen() {
 
 #[test]
 fn shadow_wrappers_and_manual_assignment_survive_gc_turns_and_reset_on_navigation() {
-    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let mut client =
+        ScriptClient::spawn_with_env(Path::new(env!("CARGO_BIN_EXE_aero")), GC_STRESS).unwrap();
     let pid = client.process_id();
     let mut frame_request = request();
     let errors=client.open(br#"<!doctype html><div id=host><b id=light>light</b></div><p id=result>before</p><script>
@@ -325,7 +330,8 @@ fn shadow_wrappers_and_manual_assignment_survive_gc_turns_and_reset_on_navigatio
 
 #[test]
 fn shadow_events_and_slot_notifications_survive_gc_and_reentrant_turns() {
-    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let mut client =
+        ScriptClient::spawn_with_env(Path::new(env!("CARGO_BIN_EXE_aero")), GC_STRESS).unwrap();
     let pid = client.process_id();
     let frame = request();
     let errors=client.open(br#"<!doctype html><div id=host><b id=light></b></div><p id=result>before</p><script>
@@ -572,7 +578,10 @@ fn painted_targets_dispatch_to_elements_and_reject_stale_documents() {
     assert!(client.open(html.to_vec(), 1000).unwrap().is_empty());
     let mut request = request();
     let frame = client.render(&request).unwrap();
-    let hit = frame.display_list.node_at(30., 30., 0., 200.).unwrap();
+    let hit = frame
+        .display_list
+        .node_at(30., 30., 0., &Default::default(), 200.)
+        .unwrap();
     assert!(
         client
             .click(ClickTarget::Node(hit), 30., 30.)
@@ -600,7 +609,10 @@ fn painted_targets_dispatch_to_elements_and_reject_stale_documents() {
             .unwrap()
             .is_empty()
     );
-    let link = frame.display_list.node_at(130., 110., 0., 200.).unwrap();
+    let link = frame
+        .display_list
+        .node_at(130., 110., 0., &Default::default(), 200.)
+        .unwrap();
     assert_eq!(
         client
             .click(ClickTarget::Node(link), 130., 110.)
@@ -617,7 +629,7 @@ fn painted_targets_dispatch_to_elements_and_reject_stale_documents() {
     let scrolled = client.render(&request).unwrap();
     let fixed = scrolled
         .display_list
-        .node_at(130., 30., 200., 200.)
+        .node_at(130., 30., 200., &Default::default(), 200.)
         .unwrap();
     assert!(
         client
@@ -711,18 +723,16 @@ fn external_scripts_pause_parser_and_defer_until_interactive() {
             .contains("external listener survived")
     );
     client.close().unwrap();
-    for html in [
-        b"<script async src='a.js'></script>".as_slice(),
-        b"<script src='a.js' integrity='sha256-test'></script>",
-    ] {
-        assert!(
-            client
-                .open_with_resources(html.to_vec(), 1000, request.url.clone(), &mut |_| panic!(
-                    "unsupported mode fetched bytes"
-                ))
-                .is_err()
-        );
-    }
+    assert!(
+        client
+            .open_with_resources(
+                b"<script async src='a.js'></script>".to_vec(),
+                1000,
+                request.url.clone(),
+                &mut |_| panic!("unsupported mode fetched bytes")
+            )
+            .is_err()
+    );
     // Failed opens do not desynchronize or poison the process.
     assert!(
         client
@@ -736,6 +746,24 @@ fn external_scripts_pause_parser_and_defer_until_interactive() {
             .is_empty()
     );
     assert!(client.render(&request).unwrap().dom.contains("recovered"));
+    client.close().unwrap();
+    // Integrity metadata is verified: a mismatch is a network error (the
+    // element's error event), not a failed open.
+    let errors = client
+        .open_with_resources(
+            b"<script src='a.js' integrity='sha256-test'></script>".to_vec(),
+            1000,
+            request.url.clone(),
+            &mut |_| Some(b"document.documentElement.id='tampered'".to_vec()),
+        )
+        .unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("integrity check failed")),
+        "{errors:?}"
+    );
+    assert!(!client.render(&request).unwrap().dom.contains("tampered"));
 }
 
 #[test]
@@ -1141,7 +1169,8 @@ fn supplied_view_is_available_during_parsing_and_updates_atomically_after_frames
 #[test]
 fn geometry_and_computed_styles_stay_fresh_across_turns_gc_resources_and_navigation() {
     use aero::script::{ScriptView, ScriptViewport};
-    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let mut client =
+        ScriptClient::spawn_with_env(Path::new(env!("CARGO_BIN_EXE_aero")), GC_STRESS).unwrap();
     let pid = client.process_id();
     let mut frame_request = request();
     let errors = client.open_with_resources_in_view(br#"<!doctype html>
@@ -1207,7 +1236,8 @@ fn geometry_and_computed_styles_stay_fresh_across_turns_gc_resources_and_navigat
 
 #[test]
 fn abort_dependencies_listener_cleanup_and_timeout_tasks_survive_gc_and_navigation() {
-    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let mut client =
+        ScriptClient::spawn_with_env(Path::new(env!("CARGO_BIN_EXE_aero")), GC_STRESS).unwrap();
     let pid = client.process_id();
     let errors = client.open(br#"<!doctype html><body><p id=result>before</p><script>
       globalThis.source = new AbortController(); globalThis.logs = [];
@@ -1299,7 +1329,8 @@ fn abort_dependencies_listener_cleanup_and_timeout_tasks_survive_gc_and_navigati
 
 #[test]
 fn dynamic_script_preparation_lexical_state_and_nested_failures_survive_gc_turns() {
-    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let mut client =
+        ScriptClient::spawn_with_env(Path::new(env!("CARGO_BIN_EXE_aero")), GC_STRESS).unwrap();
     let pid = client.process_id();
     let errors=client.open(br#"<!doctype html><body><p id=result>before</p>
       <script id=empty></script><template id=template><script>retainedDynamic += 10</script></template>

@@ -19,7 +19,7 @@ pub struct PageRenderer {
 enum PageClient {
     Static(crate::client::RendererClient),
     #[cfg(feature = "script")]
-    Script(crate::script::client::ScriptClient),
+    Script(Box<crate::script::client::ScriptClient>),
 }
 impl PageRenderer {
     pub fn new(
@@ -29,7 +29,9 @@ impl PageRenderer {
     ) -> Result<Self> {
         #[cfg(feature = "script")]
         let client = if scripts {
-            PageClient::Script(crate::script::client::ScriptClient::spawn(executable)?)
+            PageClient::Script(Box::new(crate::script::client::ScriptClient::spawn(
+                executable,
+            )?))
         } else {
             PageClient::Static(crate::client::RendererClient::spawn(executable)?)
         };

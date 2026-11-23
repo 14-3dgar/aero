@@ -1,0 +1,257 @@
+//! `fetch()` natives (fetch.js). A request is queued here with a fetch id the
+//! realm keeps; the scheduler (`scheduling.rs`) starts it on the agent's
+//! resource loader, and its completion runs as a networking task in the
+//! requesting realm, which takes the body with `fetchTake`.
+//! Reference: https://fetch.spec.whatwg.org/#fetch-method
+use super::{Strings, native};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+};
+
+/// Most loader requests a session keeps in flight; further ones wait in a
+/// queue until one completes.
+pub(in crate::script) const MAX_IN_FLIGHT: usize = 256;
+
+/// A request for the scheduler. `immediate` is the outcome of a request
+/// answered without the loader (a `data:` URL).
+pub(in crate::script) struct Request {
+    pub realm: usize,
+    pub id: u32,
+    pub url: String,
+    pub immediate: Option<Option<Vec<u8>>>,
+}
+
+#[derive(Default)]
+struct State {
+    next: u32,
+    /// Requests for the scheduler to start.
+    requests: Vec<Request>,
+    /// Loader requests waiting for a free slot, oldest first.
+    waiting: VecDeque<Request>,
+    /// Loader requests handed to the scheduler and not yet delivered.
+    started: HashSet<u32>,
+    cancels: Vec<u32>,
+    /// Ids queued or started and not yet delivered or cancelled.
+    live: HashMap<u32, usize>,
+    /// Delivered bodies (realm, URL, bytes or None for a network error)
+    /// until the completion task takes them.
+    bodies: HashMap<u32, (usize, String, Option<Vec<u8>>)>,
+}
+thread_local! { static STATE: RefCell<State> = RefCell::default(); }
+
+/// Forgets every request (a new session or the end of one).
+pub(in crate::script) fn reset() {
+    STATE.with(|state| *state.borrow_mut() = State::default());
+}
+/// The requests to start now: every immediate one, and waiting loader
+/// requests while fewer than [`MAX_IN_FLIGHT`] are in flight.
+pub(in crate::script) fn take_requests() -> Vec<Request> {
+    STATE.with(|state| {
+        let state = &mut *state.borrow_mut();
+        while state.started.len() < MAX_IN_FLIGHT
+            && let Some(request) = state.waiting.pop_front()
+        {
+            state.started.insert(request.id);
+            state.requests.push(request);
+        }
+        std::mem::take(&mut state.requests)
+    })
+}
+/// Whether requests wait to be started (they keep a loaded session alive).
+pub(in crate::script) fn outstanding() -> bool {
+    STATE.with(|state| {
+        let state = state.borrow();
+        !state.requests.is_empty() || !state.waiting.is_empty()
+    })
+}
+pub(in crate::script) fn take_cancels() -> Vec<u32> {
+    STATE.with(|state| std::mem::take(&mut state.borrow_mut().cancels))
+}
+/// The response of request `id` (None: a network error), for `fetchTake`.
+/// A request cancelled meanwhile is dropped.
+pub(in crate::script) fn deliver(id: u32, url: String, bytes: Option<Vec<u8>>) -> bool {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.started.remove(&id);
+        let Some(realm) = state.live.remove(&id) else {
+            return false;
+        };
+        state.bodies.insert(id, (realm, url, bytes));
+        true
+    })
+}
+/// Drops the requests of a discarded realm: their promises never settle.
+pub(in crate::script) fn discard(realm: usize) {
+    STATE.with(|state| {
+        let state = &mut *state.borrow_mut();
+        let live = &state.live;
+        state
+            .started
+            .retain(|id| live.get(id).is_some_and(|owner| *owner != realm));
+        state.live.retain(|_, owner| *owner != realm);
+        state.requests.retain(|request| request.realm != realm);
+        state.waiting.retain(|request| request.realm != realm);
+        state.bodies.retain(|_, (owner, ..)| *owner != realm);
+    });
+}
+
+/// Whether `a` and `b` have the same (tuple) origin. File URLs share one.
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// The MIME type a local response is labelled with, from its file extension;
+/// a directory URL serves its `index.html`.
+fn content_type(url: &str) -> &'static str {
+    let path = url::Url::parse(url)
+        .map(|url| url.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    if path.ends_with('/') {
+        return "text/html";
+    }
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    match extension {
+        "json" | "map" => "application/json",
+        "js" | "mjs" => "text/javascript",
+        "css" => "text/css",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "wasm" => "application/wasm",
+        "txt" => "text/plain",
+        _ => "",
+    }
+}
+
+// `fetchStart(url)`: queues a GET of the absolute URL `url` and returns its
+// fetch id. Throws a TypeError for a URL this agent may not fetch: another
+// origin or a scheme other than http(s), file or data.
+native!(fetch_start, false, realm, |ctx| {
+    let text = ctx.string(0)?;
+    let url =
+        url::Url::parse(&text).map_err(|_| anyhow::anyhow!("Failed to fetch: invalid URL"))?;
+    let realm = ctx.realm;
+    // The origin of the realm: its document's, or an about:blank or
+    // about:srcdoc document's creator's.
+    let mut owner = realm;
+    let origin = loop {
+        let entry = ctx.agent.entry(owner)?;
+        match (entry.url(), entry.parent) {
+            (Some(url), Some(parent)) if super::super::host::is_local_document_url(&url) => {
+                owner = parent
+            }
+            (url, _) => break url.and_then(|url| url::Url::parse(&url).ok()),
+        }
+    };
+    let immediate = match url.scheme() {
+        "data" => Some(crate::subresource::decode_data_url(url.as_str())),
+        "http" | "https" | "file" => {
+            anyhow::ensure!(
+                origin
+                    .as_ref()
+                    .is_some_and(|origin| same_origin(origin, &url)),
+                "Failed to fetch: cross-origin requests are not supported ({url})"
+            );
+            None
+        }
+        scheme => anyhow::bail!("Failed to fetch: unsupported URL scheme {scheme}:"),
+    };
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.next = state
+            .next
+            .checked_add(1)
+            .filter(|id| *id <= i32::MAX as u32)
+            .unwrap_or(1);
+        let id = state.next;
+        state.live.insert(id, realm);
+        let mut url = url;
+        url.set_fragment(None);
+        let request = Request {
+            realm,
+            id,
+            url: url.into(),
+            immediate,
+        };
+        if request.immediate.is_some() {
+            state.requests.push(request);
+        } else {
+            state.waiting.push_back(request);
+        }
+        Ok(id as i32)
+    })
+});
+// `fetchCancel(id)`: an aborted request; its response is never delivered.
+native!(fetch_cancel, false, realm, |ctx| {
+    let id = ctx.int(0)? as u32;
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.bodies.remove(&id);
+        state.started.remove(&id);
+        if state.live.remove(&id).is_some() {
+            state.requests.retain(|request| request.id != id);
+            state.waiting.retain(|request| request.id != id);
+            state.cancels.push(id);
+        }
+    });
+    Ok(())
+});
+// `fetchTake(id)`: the delivered response of request `id`: null for a network
+// error, else [url, content type, text] when the body is UTF-8 (the text is
+// then exactly its bytes), or [url, content type, text, bytes] with the bytes
+// as code units 0..=255 when it is not.
+native!(fetch_take, false, realm, |ctx| {
+    let id = ctx.int(0)? as u32;
+    let Some((_, url, bytes)) = STATE.with(|state| state.borrow_mut().bodies.remove(&id)) else {
+        return Ok(None);
+    };
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let kind = content_type(&url).to_owned();
+    Ok(Some(Strings(match String::from_utf8(bytes) {
+        Ok(text) => vec![url, kind, text],
+        Err(error) => {
+            let bytes = error.into_bytes();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            vec![url, kind, text, bytes.into_iter().map(char::from).collect()]
+        }
+    })))
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_types_and_origins() {
+        assert_eq!(
+            content_type("file:///a/data/manifest.json"),
+            "application/json"
+        );
+        assert_eq!(content_type("https://x.test/a.JS?x=1"), "text/javascript");
+        assert_eq!(content_type("https://x.test/dir/"), "text/html");
+        assert_eq!(content_type("https://x.test/dir"), "");
+        let parse = |url| url::Url::parse(url).unwrap();
+        assert!(same_origin(&parse("file:///a/b"), &parse("file:///c")));
+        assert!(same_origin(
+            &parse("https://x.test/a"),
+            &parse("https://x.test:443/b")
+        ));
+        assert!(!same_origin(
+            &parse("https://x.test/"),
+            &parse("http://x.test/")
+        ));
+        assert!(!same_origin(
+            &parse("https://x.test/"),
+            &parse("https://y.test/")
+        ));
+    }
+}

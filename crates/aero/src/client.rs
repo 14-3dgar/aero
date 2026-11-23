@@ -4,17 +4,56 @@ use anyhow::{Context, Result};
 use std::{
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 pub(crate) struct ProcessClient<Response> {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     input: Option<ChildStdin>,
     responses: Receiver<Result<Response>>,
     reader: Option<JoinHandle<()>>,
     failed: bool,
+}
+
+/// A renderer response read by `ProcessClient`'s reader thread. Some replies
+/// carry raw bytes right after the message (pixels), outside the JSON body.
+pub(crate) trait Message: serde::de::DeserializeOwned + Send + 'static {
+    /// The number of raw bytes that follow this message on the wire.
+    fn trailer(&self) -> usize {
+        0
+    }
+    fn attach(&mut self, _bytes: Vec<u8>) {}
+    /// Sent by the renderer on its own (not a reply to the current request);
+    /// delivered to the client's sink.
+    fn unsolicited(&self) -> bool {
+        false
+    }
+}
+
+/// Receives a renderer's unsolicited messages on the reader thread.
+pub(crate) type Sink<Response> = Box<dyn FnMut(Response) + Send>;
+impl Message for RenderResponse {}
+
+/// Largest raw trailer a renderer may send after one message.
+const MAX_TRAILER: usize = 4096 * 4096 * 4;
+
+fn read_response<Response: Message>(output: &mut impl std::io::Read) -> Result<Response> {
+    let mut response: Response = protocol::read_message(output)?;
+    let size = response.trailer();
+    if size > 0 {
+        anyhow::ensure!(size <= MAX_TRAILER, "IPC trailer exceeds limit");
+        let mut bytes = vec![0; size];
+        output
+            .read_exact(&mut bytes)
+            .context("truncated IPC trailer")?;
+        response.attach(bytes);
+    }
+    Ok(response)
 }
 
 pub(crate) enum ProcessEvent<Request> {
@@ -22,10 +61,28 @@ pub(crate) enum ProcessEvent<Request> {
     Continue(Option<Request>),
 }
 
-impl<Response: serde::de::DeserializeOwned + Send + 'static> ProcessClient<Response> {
+impl<Response: Message> ProcessClient<Response> {
     pub(crate) fn spawn(executable: &Path, mode: &str) -> Result<Self> {
+        Self::spawn_with_env(executable, mode, &[])
+    }
+
+    pub(crate) fn spawn_with_env(
+        executable: &Path,
+        mode: &str,
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
+        Self::spawn_with_sink(executable, mode, env, None)
+    }
+
+    pub(crate) fn spawn_with_sink(
+        executable: &Path,
+        mode: &str,
+        env: &[(&str, &str)],
+        mut sink: Option<Sink<Response>>,
+    ) -> Result<Self> {
         let mut child = Command::new(executable)
             .arg(mode)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -36,7 +93,15 @@ impl<Response: serde::de::DeserializeOwned + Send + 'static> ProcessClient<Respo
         let (sender, responses) = mpsc::channel();
         let reader = thread::spawn(move || {
             loop {
-                let response = protocol::read_message(&mut output);
+                let response = read_response::<Response>(&mut output);
+                if let Ok(message) = &response
+                    && message.unsolicited()
+                {
+                    if let (Some(sink), Ok(message)) = (&mut sink, response) {
+                        sink(message);
+                    }
+                    continue;
+                }
                 let terminal = response.is_err();
                 if sender.send(response).is_err() || terminal {
                     break;
@@ -44,7 +109,7 @@ impl<Response: serde::de::DeserializeOwned + Send + 'static> ProcessClient<Respo
             }
         });
         Ok(Self {
-            child,
+            child: Arc::new(Mutex::new(child)),
             input,
             responses,
             reader: Some(reader),
@@ -105,19 +170,41 @@ impl<Response: serde::de::DeserializeOwned + Send + 'static> ProcessClient<Respo
         })();
         if result.is_err() {
             self.failed = true;
-            let _ = self.child.kill();
+            self.killer().kill();
         }
         result
     }
 
     pub fn process_id(&self) -> u32 {
-        self.child.id()
+        self.child.lock().map_or(0, |child| child.id())
     }
 
     /// Explicit lifecycle operation used by crash recovery and its integration test.
     pub fn terminate(&mut self) -> Result<()> {
         self.failed = true;
-        self.child.kill().context("terminate owned renderer")
+        let mut child = self
+            .child
+            .lock()
+            .map_err(|_| anyhow::anyhow!("renderer lock poisoned"))?;
+        child.kill().context("terminate owned renderer")
+    }
+
+    /// A handle that ends this renderer from another thread.
+    pub fn killer(&self) -> RendererKiller {
+        RendererKiller(Arc::clone(&self.child))
+    }
+}
+
+/// Ends a renderer from another thread, such as the window's when the user
+/// leaves a page that does not respond. The request waiting on it then fails.
+/// A renderer that has already ended (and been reaped) is left alone.
+#[derive(Clone)]
+pub struct RendererKiller(Arc<Mutex<Child>>);
+impl RendererKiller {
+    pub fn kill(&self) {
+        if let Ok(mut child) = self.0.lock() {
+            let _ = child.kill();
+        }
     }
 }
 
@@ -125,8 +212,10 @@ impl<Response> Drop for ProcessClient<Response> {
     fn drop(&mut self) {
         self.input.take();
         // Never leave a renderer or blocking output reader behind on window close.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }

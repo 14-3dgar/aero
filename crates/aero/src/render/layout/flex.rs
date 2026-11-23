@@ -26,8 +26,9 @@ struct FlexItem<'a> {
     /// Content-box cross size.
     cross: f32,
     first_baseline: Option<f32>,
-    /// Display items laid out with the border box at the origin.
-    items: Vec<DisplayItem>,
+    /// Display items laid out with the border box at the origin (shared with
+    /// the flex item cache).
+    items: std::sync::Arc<[DisplayItem]>,
 }
 
 impl FlexItem<'_> {
@@ -125,7 +126,7 @@ impl<'a> Layout<'a> {
         width: f32,
         height: Option<f32>,
         depth: usize,
-    ) -> anyhow::Result<(Vec<DisplayItem>, f32, Option<f32>)> {
+    ) -> anyhow::Result<(std::sync::Arc<[DisplayItem]>, f32, Option<f32>)> {
         // Flex layout measures items before the final pass (content-based basis, then
         // stretch), so nested flex containers would lay out each subtree 2^depth times.
         // A box laid out again with the same constraints replays its earlier result.
@@ -143,10 +144,21 @@ impl<'a> Layout<'a> {
             }
             _ => None,
         };
-        if let Some(cached) = key.and_then(|k| self.flex_item_cache.get(&k)).cloned() {
+        let cached = key
+            .and_then(|k| self.flex_item_cache.get(&k))
+            .cloned()
+            .or_else(|| key.and_then(|k| self.recall_flex(k)));
+        if let Some(cached) = cached {
+            // Renumber anchors to what a fresh layout here would assign.
+            let shift = self.next_anchor.wrapping_sub(cached.anchor);
             self.order += cached.order_delta;
             self.next_anchor += cached.anchor_delta;
-            return Ok((cached.items.clone(), cached.height, cached.baseline));
+            let items = if shift == 0 || cached.items.is_empty() {
+                cached.items.clone()
+            } else {
+                std::sync::Arc::new([super::group(cached.items.clone(), 0., 0., shift)])
+            };
+            return Ok((items, cached.height, cached.baseline));
         }
         let (order, anchor) = (self.order, self.next_anchor);
         let deferred: usize = self.positioned.iter().map(Vec::len).sum();
@@ -155,7 +167,11 @@ impl<'a> Layout<'a> {
         let result = match &item.source {
             FlexSource::Element(c) => {
                 let ml = item.margin[LEFT].unwrap_or(0.);
+                // This cache holds the item's layout; the block cache would keep a
+                // second copy under the same constraints.
+                let skip_block_cache = key.is_some();
                 self.scoped(|l| {
+                    l.skip_block_cache = skip_block_cache;
                     l.block(
                         *c,
                         cb_width,
@@ -179,7 +195,7 @@ impl<'a> Layout<'a> {
         };
         self.bfcs.pop();
         let (height, baseline) = result?;
-        let items: Vec<DisplayItem> = self.items.drain(start..).collect();
+        let items: std::sync::Arc<[DisplayItem]> = self.items.drain(start..).collect();
         // Absolutely positioned descendants handed to an outer containing block are a
         // side effect a replay would lose; such items are not cached.
         let escaped = self.positioned.iter().map(Vec::len).sum::<usize>() != deferred;
@@ -195,6 +211,7 @@ impl<'a> Layout<'a> {
                     baseline,
                     order_delta: self.order - order,
                     anchor_delta: self.next_anchor - anchor,
+                    anchor,
                 }),
             );
         }
@@ -335,7 +352,7 @@ impl<'a> Layout<'a> {
                 frozen: false,
                 cross: 0.,
                 first_baseline: None,
-                items: Vec::new(),
+                items: std::sync::Arc::new([]),
             };
             let intrinsic = |layout: &Self, item: &FlexItem<'a>| match &item.source {
                 // Replaced items: a percentage height of a definite container sets the
@@ -748,9 +765,9 @@ impl<'a> Layout<'a> {
                     };
                     first_baseline = Some(item.first_baseline.unwrap_or(border_height) + dy);
                 }
-                for mut child in std::mem::take(&mut item.items) {
-                    translate(&mut child, dx, dy);
-                    self.items.push(child);
+                if !item.items.is_empty() {
+                    self.items
+                        .push(super::group(std::mem::take(&mut item.items), dx, dy, 0));
                 }
             }
             container_main = container_main.max(main);

@@ -4,18 +4,45 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
+#[cfg(feature = "script")]
+pub(crate) mod custom;
 #[cfg(any(feature = "script", test))]
 pub(crate) mod events;
+mod forms;
 pub(crate) mod mutation;
 pub mod shadow;
 mod slots;
+pub use forms::{ControlState, InputType};
 use mutation::{Mutation, MutationObservers};
+
+/// Slots are never reused yet; a nonzero generation gives `Option<NodeId>` a
+/// niche (16 bytes, not 24), which keeps nodes' tree links small.
+const FIRST_GENERATION: std::num::NonZeroU32 = std::num::NonZeroU32::MIN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeId {
     document: u64,
     index: u32,
-    generation: u32,
+    generation: std::num::NonZeroU32,
+}
+impl NodeId {
+    #[cfg(feature = "script")]
+    /// The id of the arena (`Document`) that owns this node.
+    pub(crate) fn arena(self) -> u64 {
+        self.document
+    }
+
+    /// The slot generation the id was made for.
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) fn generation(self) -> u32 {
+        self.generation.get()
+    }
+
+    /// The node's slot in its arena: dense, so per-node tables can be vectors
+    /// (compare the whole id to tell reused slots apart).
+    pub(crate) fn arena_index(self) -> usize {
+        self.index as usize
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -39,7 +66,7 @@ pub enum NodeKind {
 #[derive(Clone, Debug)]
 pub struct Element {
     #[cfg(feature = "script")]
-    pub(crate) inline_style: Option<crate::script::cssom::DeclarationBlock>,
+    pub(crate) inline_style: Option<Box<crate::script::cssom::DeclarationBlock>>,
     #[cfg(feature = "script")]
     pub(crate) script: crate::script::loading::ScriptFlags,
     #[cfg(feature = "script")]
@@ -51,6 +78,11 @@ pub struct Element {
     pub attrs: Vec<Attribute>,
     pub template: Option<NodeId>,
     pub mathml_integration: bool,
+    /// Live state of a form control (value and its dirty flag, checkedness,
+    /// selectedness, text selection), created on first change. Cloning an
+    /// element copies it, as the HTML cloning steps of input, textarea and
+    /// option do. Read it through the `Document` form methods (dom/forms.rs).
+    pub control: Option<Box<ControlState>>,
 }
 
 impl Element {
@@ -74,24 +106,117 @@ pub struct Node {
 
 #[derive(Debug)]
 struct Slot {
-    generation: u32,
+    generation: std::num::NonZeroU32,
     node: Option<Node>,
+    /// `Document::version` right after the node was last mutably accessed.
+    touched: u64,
+    /// The render generation (`Document::begin_render`) of the latest
+    /// mutable access to the node or a descendant (shadow trees count for
+    /// their host): a subtree whose stamp is no newer than a render's is
+    /// unchanged since it.
+    desc_gen: u32,
 }
+
+/// Slots per `Document::summary_blocks` entry.
+const SUMMARY_BLOCK: usize = 64;
 
 #[derive(Debug)]
 pub struct Document {
     id: u64,
     slots: Vec<Slot>,
+    /// Bumped on every mutable node access (tree links, attributes, data), so
+    /// an unchanged value proves cached tree reads are still current.
+    version: u64,
+    /// The version of the last change to the flat tree or style inputs that
+    /// does not go through a node (shadow attachment, manual slot assignment,
+    /// sheet edits): layout results kept across versions are all stale then.
+    flat_epoch: u64,
     pub root: NodeId,
     pub quirks: html5ever::interface::QuirksMode,
     pub parse_errors: Vec<String>,
     /// User interaction state matched by `:hover`, `:active`, `:focus` and `:target`.
     pub interaction: Interaction,
+    /// Scroll positions of scroll containers other than the viewport. They
+    /// move painted content only, so changing one needs no new layout.
+    pub scroll_offsets: ScrollOffsets,
     pub(crate) observers: MutationObservers,
     pub(crate) shadows: shadow::ShadowTrees,
     #[cfg(feature = "script")]
-    disabled_styles: std::collections::HashSet<NodeId>,
+    disabled_styles: aero_style::FxHashSet<NodeId>,
+    /// Custom element reactions, adopted and CSSOM-edited sheets (dom/custom.rs).
+    #[cfg(feature = "script")]
+    pub(crate) script_state: custom::ScriptState,
+    /// Node documents other than `root`. Scripts can create further Document
+    /// nodes in this arena (DOMParser, createHTMLDocument); their nodes, and
+    /// nodes created by or adopted into them, are listed here. Empty for
+    /// ordinary pages, so insertion only checks it when it has entries or the
+    /// new parent is itself a Document.
+    owners: aero_style::FxHashMap<NodeId, NodeId>,
+    /// Some HTML input or option element was created in this arena, so tree
+    /// changes run the form insertion steps (dom/forms.rs).
+    form_controls: bool,
+    /// Some HTML `base` element was created in this arena (see `base_href`).
+    base_elements: bool,
+    /// Some `canvas` element was created in this arena (drawing changes how
+    /// it paints without touching it).
+    canvas_elements: bool,
+    /// Every element of the arena (connected or not) by its `id` attribute.
+    ids: aero_style::FxHashMap<Box<str>, Vec<NodeId>>,
+    /// Per slot, a 128-bit Bloom summary of the element's attribute names,
+    /// attribute name/value pairs and class tokens (`attribute_summary`), so
+    /// queries can skip elements without scanning their attributes.
+    summaries: Vec<u128>,
+    /// Per block of `SUMMARY_BLOCK` slots, the union of their summaries, so a
+    /// scan skips blocks without a candidate. Kept exact by `set_summary`.
+    summary_blocks: Vec<u128>,
+    /// Roots of subtrees removed from a parent since the last
+    /// `reclaim_detached` (they may have been inserted again since).
+    detached: Vec<NodeId>,
+    /// Slots freed by `reclaim_detached`, reused by `create`.
+    free: Vec<u32>,
+    /// Streaming parsers building into this document (they hold open
+    /// elements by id, so nothing is reclaimed meanwhile).
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) parsers: u32,
+    /// The current render generation (see `Slot::desc_gen`); renders run with
+    /// a shared borrow, so it is atomic.
+    render_gen: std::sync::atomic::AtomicU32,
 }
+
+/// The summary bit of one attribute fact (`kind` 0: name, 1: name and value,
+/// 2: class token).
+pub(crate) fn summary_bit(kind: u8, name: &str, value: &str) -> u128 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = aero_style::FxBuildHasher.build_hasher();
+    kind.hash(&mut hasher);
+    for b in name.bytes() {
+        hasher.write_u8(b.to_ascii_lowercase());
+    }
+    value.hash(&mut hasher);
+    let h = hasher.finish();
+    1u128 << ((h ^ (h >> 29)) % 128)
+}
+
+fn attribute_summary(element: &Element) -> u128 {
+    let mut bits = 0;
+    for attr in &element.attrs {
+        if !attr.name.ns.is_empty() {
+            continue;
+        }
+        let name = &*attr.name.local;
+        bits |= summary_bit(0, name, "") | summary_bit(1, name, &attr.value);
+        if attr.name.local == html5ever::local_name!("class") {
+            for token in attr.value.split_ascii_whitespace() {
+                bits |= summary_bit(2, token, "");
+            }
+        }
+    }
+    bits
+}
+
+/// The scroll position (`scrollLeft`, `scrollTop`) of each scrolled scroll
+/// container, by element; elements at (0, 0) have no entry.
+pub type ScrollOffsets = aero_style::FxHashMap<NodeId, (f32, f32)>;
 
 /// Nodes in user interaction states. `hover` and `active` may be text nodes (as
 /// `DisplayList::node_at` reports them); their element ancestors match too.
@@ -123,9 +248,15 @@ impl Document {
             return Err("invalid element name");
         }
         let name = QualName::new(None, html5ever::ns!(html), tag.to_ascii_lowercase().into());
-        let template =
-            (tag.eq_ignore_ascii_case("template")).then(|| self.create(NodeKind::Fragment));
-        Ok(self.create(NodeKind::Element(Element {
+        Ok(self.create_element(name))
+    }
+
+    /// A new element with the qualified name `name` (createElementNS; the
+    /// caller validated it). An HTML `template` gets its contents fragment.
+    pub fn create_element(&mut self, name: QualName) -> NodeId {
+        let template = (name.ns == html5ever::ns!(html) && &*name.local == "template")
+            .then(|| self.create(NodeKind::Fragment));
+        self.create(NodeKind::Element(Element {
             #[cfg(feature = "script")]
             inline_style: None,
             #[cfg(feature = "script")]
@@ -138,7 +269,8 @@ impl Document {
             attrs: Vec::new(),
             template,
             mathml_integration: false,
-        })))
+            control: None,
+        }))
     }
 
     pub fn set_attribute(
@@ -157,10 +289,18 @@ impl Document {
         let active = self.observers.active();
         let name = self.attribute_name(id, name)?;
         let previous_slot = (name == "slot").then(|| self.assigned_slot(id)).flatten();
+        let form_before = self.form_attribute_changing(id, &name);
         let old_needed = active
             && self
                 .observers
                 .wants_old_value("attributes", &self.ancestors(id), Some(&name));
+        #[cfg(feature = "script")]
+        let reaction_old = (self.records_reactions() && self.reaction_candidate(id)).then(|| {
+            match &self.node(id).kind {
+                NodeKind::Element(element) => element.attr(&name).map(str::to_owned),
+                _ => None,
+            }
+        });
         let NodeKind::Element(element) = &mut self.get_mut(id).ok_or("invalid node")?.kind else {
             return Err("not an element");
         };
@@ -181,6 +321,7 @@ impl Document {
         } else {
             None
         };
+        let old_id = (name == "id").then(|| element.attr("id").map(Box::<str>::from));
         if let Some(attribute) = element
             .attrs
             .iter_mut()
@@ -197,17 +338,37 @@ impl Document {
         if name == "type" {
             self.disabled_styles.remove(&id);
         }
+        if let Some(old_id) = old_id {
+            self.index_id(id, old_id.as_deref(), Some(value));
+        }
+        self.refresh_summary(id);
         self.slot_attribute_changed(id, &name, previous_slot);
         if active {
-            self.queue_mutation(Mutation::value("attributes", id, Some(name), None, old));
+            self.queue_mutation(Mutation::value(
+                "attributes",
+                id,
+                Some(name.clone()),
+                None,
+                old,
+            ));
+        }
+        self.form_attribute_changed(id, &name, form_before);
+        #[cfg(feature = "script")]
+        self.frame_attribute_changed(id, &name);
+        #[cfg(feature = "script")]
+        if let Some(old) = reaction_old {
+            self.record_attribute_reaction(id, &name, None, old, Some(value));
         }
         Ok(())
     }
 
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> Result<(), &'static str> {
         let active = self.observers.active();
+        #[cfg(feature = "script")]
+        let recording = self.records_reactions();
         let name = self.attribute_name(id, name)?;
         let previous_slot = (name == "slot").then(|| self.assigned_slot(id)).flatten();
+        let form_before = self.form_attribute_changing(id, &name);
         let old_needed = active
             && self
                 .observers
@@ -220,6 +381,8 @@ impl Document {
             element.inline_style = None;
         }
         let existed = element.attr(&name).is_some();
+        #[cfg(feature = "script")]
+        let reaction_old = recording.then(|| element.attr(&name).map(str::to_owned));
         let old = if old_needed {
             element.attr(&name).map(str::to_owned)
         } else {
@@ -240,7 +403,134 @@ impl Document {
             self.slot_attribute_changed(id, &name, previous_slot);
         }
         if active && existed {
-            self.queue_mutation(Mutation::value("attributes", id, Some(name), None, old));
+            self.queue_mutation(Mutation::value(
+                "attributes",
+                id,
+                Some(name.clone()),
+                None,
+                old,
+            ));
+        }
+        if existed {
+            self.form_attribute_changed(id, &name, form_before);
+            #[cfg(feature = "script")]
+            self.frame_attribute_changed(id, &name);
+        }
+        #[cfg(feature = "script")]
+        if existed && let Some(old) = reaction_old {
+            self.record_attribute_reaction(id, &name, None, old, None);
+        }
+        Ok(())
+    }
+
+    /// setAttributeNS: sets the attribute with `namespace` (empty for none)
+    /// and local name `local`, keeping an existing attribute's prefix (a new
+    /// one gets `prefix`). The caller validated the qualified name. No-
+    /// namespace attributes with lowercase names take the `set_attribute`
+    /// path (slot, form and stylesheet hooks).
+    pub fn set_attribute_ns(
+        &mut self,
+        id: NodeId,
+        namespace: &str,
+        prefix: Option<&str>,
+        local: &str,
+        value: &str,
+    ) -> Result<(), &'static str> {
+        if namespace.is_empty() && !local.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.set_attribute(id, local, value);
+        }
+        let active = self.observers.active();
+        let old_needed = active
+            && self
+                .observers
+                .wants_old_value("attributes", &self.ancestors(id), Some(local));
+        let NodeKind::Element(element) = &mut self.get_mut(id).ok_or("invalid node")?.kind else {
+            return Err("not an element");
+        };
+        let existing = element
+            .attrs
+            .iter_mut()
+            .find(|a| &*a.name.ns == namespace && &*a.name.local == local);
+        let old = match existing {
+            Some(attribute) => {
+                let old = attribute.value.to_string();
+                attribute.value = value.into();
+                Some(old)
+            }
+            None => {
+                element.attrs.push(Attribute {
+                    name: QualName::new(
+                        prefix.map(Into::into),
+                        namespace.to_owned().into(),
+                        local.to_owned().into(),
+                    ),
+                    value: value.into(),
+                });
+                None
+            }
+        };
+        let namespace = (!namespace.is_empty()).then(|| namespace.to_owned());
+        if active {
+            self.queue_mutation(Mutation::value(
+                "attributes",
+                id,
+                Some(local.to_owned()),
+                namespace.clone(),
+                old.clone().filter(|_| old_needed),
+            ));
+        }
+        self.refresh_summary(id);
+        #[cfg(feature = "script")]
+        if self.records_reactions() {
+            self.record_attribute_reaction(id, local, namespace.as_deref(), old, Some(value));
+        }
+        Ok(())
+    }
+
+    /// removeAttributeNS: removes the attribute with `namespace` (empty for
+    /// none) and local name `local`.
+    pub fn remove_attribute_ns(
+        &mut self,
+        id: NodeId,
+        namespace: &str,
+        local: &str,
+    ) -> Result<(), &'static str> {
+        if namespace.is_empty() && !local.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.remove_attribute(id, local);
+        }
+        let active = self.observers.active();
+        let old_needed = active
+            && self
+                .observers
+                .wants_old_value("attributes", &self.ancestors(id), Some(local));
+        let NodeKind::Element(element) = &mut self.get_mut(id).ok_or("invalid node")?.kind else {
+            return Err("not an element");
+        };
+        let Some(index) = element
+            .attrs
+            .iter()
+            .position(|a| &*a.name.ns == namespace && &*a.name.local == local)
+        else {
+            return Ok(());
+        };
+        let old = element.attrs.remove(index).value.to_string();
+        if namespace.is_empty() && local == "id" {
+            self.index_id(id, Some(&old), None);
+        }
+        self.refresh_summary(id);
+        let namespace = (!namespace.is_empty()).then(|| namespace.to_owned());
+        if active {
+            self.queue_mutation(Mutation::value(
+                "attributes",
+                id,
+                Some(local.to_owned()),
+                namespace.clone(),
+                old_needed.then(|| old.clone()),
+            ));
+        }
+        #[cfg(feature = "script")]
+        if self.records_reactions() {
+            self.record_attribute_reaction(id, local, namespace.as_deref(), Some(old), None);
         }
         Ok(())
     }
@@ -327,7 +617,12 @@ impl Document {
             if name == "style" && namespace.is_none() {
                 element.inline_style = None;
             }
+            let added_id = (namespace.is_none() && name == "id").then(|| attr.value.to_string());
             element.attrs.push(attr);
+            if let Some(value) = added_id {
+                self.index_id(id, None, Some(&value));
+            }
+            self.refresh_summary(id);
             if namespace.is_none() {
                 self.slot_attribute_changed(id, &name, None);
             }
@@ -365,10 +660,244 @@ impl Document {
     /// Connected-tree order, including duplicate IDs; detached nodes and template
     /// contents do not participate in document.getElementById.
     pub fn get_element_by_id(&self, value: &str) -> Option<NodeId> {
+        self.element_by_id_in(self.root, value)
+    }
+    /// getElementById on `document`, which may be a Document node other than
+    /// `root` (see `owners`).
+    /// Frees the subtrees removed from their parents since the last call that
+    /// are still parentless and that nothing outside the arena can name:
+    /// `referenced` is true for nodes script holds (handles) or the host
+    /// tracks. Subtrees with nodes other machinery tracks by id (scripts,
+    /// style and link elements, frames, media, templates, slots, interaction
+    /// targets) are kept, and nothing is freed while
+    /// mutation observers, custom element definitions or shadow trees exist
+    /// (records, reactions and slot assignments name nodes). Freed slots get a new generation, so stale ids
+    /// stop resolving, and `create` reuses them.
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) fn reclaim_detached(&mut self, referenced: impl Fn(NodeId) -> bool) -> usize {
+        if self.detached.is_empty() {
+            return 0;
+        }
+        let roots = std::mem::take(&mut self.detached);
+        #[cfg(feature = "script")]
+        if self.records_reactions() {
+            return 0;
+        }
+        // Shadow trees track hosts, slots and manually assigned nodes by id.
+        if self.observers.active() || self.has_shadow_trees() || self.parsers > 0 {
+            return 0;
+        }
+        let ui = self.interaction;
+        let targets = [ui.hover, ui.active, ui.focus, ui.target];
+        let mut freed = 0;
+        let mut nodes = Vec::new();
+        'roots: for root in roots {
+            let Some(node) = self.get(root) else {
+                continue;
+            };
+            if node.parent.is_some() || root == self.root {
+                continue;
+            }
+            nodes.clear();
+            let mut pending = vec![root];
+            while let Some(id) = pending.pop() {
+                let Some(node) = self.get(id) else {
+                    continue 'roots;
+                };
+                if referenced(id) || targets.contains(&Some(id)) {
+                    continue 'roots;
+                }
+                match &node.kind {
+                    NodeKind::Element(element) => {
+                        let tracked = element.template.is_some()
+                            || matches!(
+                                &*element.name.local,
+                                "script"
+                                    | "style"
+                                    | "link"
+                                    | "iframe"
+                                    | "frame"
+                                    | "object"
+                                    | "embed"
+                                    | "img"
+                                    | "video"
+                                    | "audio"
+                                    | "source"
+                                    | "slot"
+                                    | "template"
+                                    | "base"
+                                    | "meta"
+                                    | "svg"
+                                    | "canvas"
+                                    | "form"
+                            );
+                        if tracked {
+                            continue 'roots;
+                        }
+                    }
+                    NodeKind::Text(_) | NodeKind::Comment(_) => {}
+                    _ => continue 'roots,
+                }
+                nodes.push(id);
+                let mut child = node.first_child;
+                while let Some(c) = child {
+                    pending.push(c);
+                    child = self.get(c).and_then(|n| n.next_sibling);
+                }
+            }
+            for &id in &nodes {
+                self.free_node(id);
+                freed += 1;
+            }
+        }
+        freed
+    }
+
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    fn free_node(&mut self, id: NodeId) {
+        let index = id.index as usize;
+        let id_value = match self.get(id).map(|n| &n.kind) {
+            Some(NodeKind::Element(element)) => element.attr("id").map(str::to_owned),
+            _ => None,
+        };
+        if let Some(value) = id_value {
+            self.index_id(id, Some(&value), None);
+        }
+        self.owners.remove(&id);
+        self.scroll_offsets.remove(&id);
+        #[cfg(feature = "script")]
+        self.disabled_styles.remove(&id);
+        if index < self.summaries.len() {
+            self.set_summary(index, 0);
+        }
+        let slot = &mut self.slots[index];
+        slot.node = None;
+        // A slot whose generations ran out stays empty.
+        if let Some(next) = slot.generation.checked_add(1) {
+            slot.generation = next;
+            self.free.push(id.index);
+        }
+    }
+
+    /// Recomputes `node`'s attribute summary after an attribute change.
+    fn refresh_summary(&mut self, node: NodeId) {
+        let bits = match self.get(node).map(|n| &n.kind) {
+            Some(NodeKind::Element(element)) => attribute_summary(element),
+            _ => return,
+        };
+        if (node.index as usize) < self.summaries.len() {
+            self.set_summary(node.index as usize, bits);
+        }
+    }
+
+    /// Stores slot `index`'s summary and keeps its block union exact.
+    fn set_summary(&mut self, index: usize, bits: u128) {
+        let old = std::mem::replace(&mut self.summaries[index], bits);
+        let block = index / SUMMARY_BLOCK;
+        if self.summary_blocks.len() <= block {
+            self.summary_blocks.resize(block + 1, 0);
+        }
+        if old & !bits == 0 {
+            self.summary_blocks[block] |= bits;
+        } else {
+            let start = block * SUMMARY_BLOCK;
+            let end = (start + SUMMARY_BLOCK).min(self.summaries.len());
+            self.summary_blocks[block] = self.summaries[start..end].iter().fold(0, |a, &b| a | b);
+        }
+    }
+
+    /// Elements of the arena whose summary has all of `bits` (a superset of
+    /// those with the facts the bits stand for), in arena order, or `None`
+    /// past `limit` of them.
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) fn elements_with_summary(&self, bits: u128, limit: usize) -> Option<Vec<NodeId>> {
+        let mut out = Vec::new();
+        for (block, &union) in self.summary_blocks.iter().enumerate() {
+            if union & bits != bits {
+                continue;
+            }
+            let start = block * SUMMARY_BLOCK;
+            let end = (start + SUMMARY_BLOCK).min(self.summaries.len());
+            for (index, &summary) in self.summaries[start..end].iter().enumerate() {
+                if summary & bits == bits {
+                    if out.len() == limit {
+                        return None;
+                    }
+                    let index = start + index;
+                    out.push(NodeId {
+                        document: self.id,
+                        index: index as u32,
+                        generation: self.slots[index].generation,
+                    });
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether `node` is a tree descendant of `root` (not `root` itself).
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) fn is_descendant_of(&self, node: NodeId, root: NodeId) -> bool {
+        let mut up = self.get(node).and_then(|n| n.parent);
+        while let Some(at) = up {
+            if at == root {
+                return true;
+            }
+            up = self.get(at).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    /// Moves `node` from the `old` id's list to the `new` one's.
+    fn index_id(&mut self, node: NodeId, old: Option<&str>, new: Option<&str>) {
+        if let Some(old) = old
+            && let Some(list) = self.ids.get_mut(old)
+        {
+            list.retain(|&n| n != node);
+            if list.is_empty() {
+                self.ids.remove(old);
+            }
+        }
+        if let Some(new) = new {
+            self.ids.entry(new.into()).or_default().push(node);
+        }
+    }
+
+    /// The elements with id `value` under `root` (tree descendants only) if
+    /// the index answers alone: `None` when several elements of the arena
+    /// share the value and more than one is under `root` (tree order decides).
+    pub(crate) fn indexed_ids_under(&self, root: NodeId, value: &str) -> Option<Option<NodeId>> {
+        let Some(list) = self.ids.get(value) else {
+            return Some(None);
+        };
+        if list.len() > 16 {
+            return None;
+        }
+        let mut found = None;
+        for &node in list {
+            let mut up = self.get(node).and_then(|n| n.parent);
+            while let Some(at) = up {
+                if at == root {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(node);
+                    break;
+                }
+                up = self.get(at).and_then(|n| n.parent);
+            }
+        }
+        Some(found)
+    }
+
+    pub(crate) fn element_by_id_in(&self, document: NodeId, value: &str) -> Option<NodeId> {
         if value.is_empty() {
             return None;
         }
-        let mut pending = vec![self.root];
+        if let Some(found) = self.indexed_ids_under(document, value) {
+            return found;
+        }
+        let mut pending = vec![document];
         while let Some(id) = pending.pop() {
             if let NodeKind::Element(e) = &self.node(id).kind
                 && e.attr("id") == Some(value)
@@ -388,48 +917,195 @@ impl Document {
         let mut doc = Self {
             id,
             slots: Vec::new(),
+            version: 0,
+            flat_epoch: 0,
             root: NodeId {
                 document: id,
                 index: 0,
-                generation: 0,
+                generation: FIRST_GENERATION,
             },
             quirks: html5ever::interface::QuirksMode::NoQuirks,
             parse_errors: Vec::new(),
             interaction: Interaction::default(),
+            scroll_offsets: ScrollOffsets::default(),
             observers: MutationObservers::default(),
             shadows: shadow::ShadowTrees::default(),
             #[cfg(feature = "script")]
             disabled_styles: Default::default(),
+            #[cfg(feature = "script")]
+            script_state: Default::default(),
+            owners: Default::default(),
+            form_controls: false,
+            base_elements: false,
+            canvas_elements: false,
+            ids: Default::default(),
+            summaries: Vec::new(),
+            summary_blocks: Vec::new(),
+            detached: Vec::new(),
+            free: Vec::new(),
+            parsers: 0,
+            render_gen: std::sync::atomic::AtomicU32::new(1),
         };
         doc.root = doc.create(NodeKind::Document);
         doc
     }
 
+    #[cfg(feature = "script")]
+    /// The id shared by every `NodeId` of this arena.
+    pub(crate) fn arena_id(&self) -> u64 {
+        self.id
+    }
+    /// The node document: None for Document nodes, `root` unless the node was
+    /// created by or adopted into another Document node of this arena.
+    pub(crate) fn owner_document(&self, node: NodeId) -> Option<NodeId> {
+        if matches!(self.get(node)?.kind, NodeKind::Document) {
+            return None;
+        }
+        Some(self.owners.get(&node).copied().unwrap_or(self.root))
+    }
+    /// The document that children inserted into `parent` belong to.
+    fn inserted_owner(&self, parent: NodeId) -> NodeId {
+        if matches!(self.node(parent).kind, NodeKind::Document) {
+            parent
+        } else {
+            self.owners.get(&parent).copied().unwrap_or(self.root)
+        }
+    }
+    /// Sets the node document of `node`'s subtree (with shadow roots and
+    /// template contents) to `document`, a Document node of this arena.
+    pub(crate) fn adopt_into(&mut self, node: NodeId, document: NodeId) {
+        let mut pending = vec![node];
+        while let Some(id) = pending.pop() {
+            if id == self.root || matches!(self.node(id).kind, NodeKind::Document) {
+                continue;
+            }
+            if document == self.root {
+                self.owners.remove(&id);
+            } else {
+                self.owners.insert(id, document);
+            }
+            pending.extend(self.children(id));
+            if let NodeKind::Element(element) = &self.node(id).kind
+                && let Some(content) = element.template
+            {
+                pending.push(content);
+            }
+            if let Some(root) = self.shadow_root(id) {
+                pending.push(root);
+            }
+        }
+    }
+    /// Keeps a node inserted under `parent` in the parent's node document.
+    fn adopt_inserted(&mut self, parent: NodeId, child: NodeId) {
+        if self.owners.is_empty() && !matches!(self.node(parent).kind, NodeKind::Document) {
+            return;
+        }
+        let owner = self.inserted_owner(parent);
+        if self.owners.get(&child).copied().unwrap_or(self.root) != owner {
+            self.adopt_into(child, owner);
+        }
+    }
+    #[cfg(feature = "script")]
+    /// Whether the node's shadow-including root is any Document node of this
+    /// arena (`isConnected`). Only `root` has a browsing context: script
+    /// execution and stylesheet loading use `is_connected`.
+    pub(crate) fn in_document(&self, node: NodeId) -> bool {
+        self.shadow_including_root(node)
+            .is_some_and(|root| matches!(self.node(root).kind, NodeKind::Document))
+    }
+
     pub fn len(&self) -> usize {
         self.slots.len()
+    }
+    /// Changes whenever any node may have changed (see `version`).
+    pub fn version(&self) -> u64 {
+        self.version
     }
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
 
     pub fn create(&mut self, kind: NodeKind) -> NodeId {
-        let index = u32::try_from(self.slots.len()).expect("DOM arena exhausted");
-        self.slots.push(Slot {
-            generation: 0,
-            node: Some(Node {
-                kind,
-                parent: None,
-                first_child: None,
-                last_child: None,
-                previous_sibling: None,
-                next_sibling: None,
-            }),
-        });
-        NodeId {
+        if let NodeKind::Element(element) = &kind
+            && matches!(&*element.name.local, "input" | "option")
+            && element.name.ns == html5ever::ns!(html)
+        {
+            self.form_controls = true;
+        }
+        if let NodeKind::Element(element) = &kind
+            && &*element.name.local == "base"
+            && element.name.ns == html5ever::ns!(html)
+        {
+            self.base_elements = true;
+        }
+        if let NodeKind::Element(element) = &kind
+            && &*element.name.local == "canvas"
+        {
+            self.canvas_elements = true;
+        }
+        #[cfg(feature = "script")]
+        let frame = matches!(&kind, NodeKind::Element(element)
+            if &*element.name.local == "iframe" && element.name.ns == html5ever::ns!(html));
+        let reused = self.free.pop();
+        let index =
+            reused.unwrap_or_else(|| u32::try_from(self.slots.len()).expect("DOM arena exhausted"));
+        let (id_value, summary) = match &kind {
+            NodeKind::Element(element) => (
+                element.attr("id").map(Box::<str>::from),
+                attribute_summary(element),
+            ),
+            _ => (None, 0),
+        };
+        if self.summaries.len() < self.slots.len() {
+            self.summaries.resize(self.slots.len(), 0);
+        }
+        let node = Node {
+            kind,
+            parent: None,
+            first_child: None,
+            last_child: None,
+            previous_sibling: None,
+            next_sibling: None,
+        };
+        let generation = match reused {
+            Some(index) => {
+                // A fresh stamp: nothing kept for the slot's old node holds.
+                self.version = self.version.wrapping_add(1);
+                let render_gen = *self.render_gen.get_mut();
+                let slot = &mut self.slots[index as usize];
+                slot.touched = self.version;
+                slot.desc_gen = render_gen;
+                slot.node = Some(node);
+                let generation = slot.generation;
+                self.set_summary(index as usize, summary);
+                generation
+            }
+            None => {
+                self.slots.push(Slot {
+                    generation: FIRST_GENERATION,
+                    touched: self.version,
+                    desc_gen: *self.render_gen.get_mut(),
+                    node: Some(node),
+                });
+                self.summaries.push(0);
+                self.set_summary(self.summaries.len() - 1, summary);
+                FIRST_GENERATION
+            }
+        };
+        let id = NodeId {
             document: self.id,
             index,
-            generation: 0,
+            generation,
+        };
+        if let Some(value) = id_value {
+            self.ids.entry(value).or_default().push(id);
         }
+        #[cfg(feature = "script")]
+        if frame {
+            self.script_state.frames.elements.push(id);
+            self.script_state.frames.dirty = true;
+        }
+        id
     }
 
     pub fn get(&self, id: NodeId) -> Option<&Node> {
@@ -447,11 +1123,104 @@ impl Document {
         if id.document != self.id {
             return None;
         }
+        self.version = self.version.wrapping_add(1);
+        let version = self.version;
+        let index = id.index as usize;
+        let slot = self
+            .slots
+            .get_mut(index)
+            .filter(|s| s.generation == id.generation)?;
+        slot.touched = version;
+        // Character data belongs to its parent's state (`:empty`, text runs):
+        // stamp the parent too, so readers need not fold over children.
+        let parent = match &slot.node {
+            Some(node) if !matches!(node.kind, NodeKind::Element(_)) => node.parent,
+            _ => None,
+        };
+        if let Some(parent) = parent
+            && let Some(slot) = self.slots.get_mut(parent.index as usize)
+            && slot.generation == parent.generation
+        {
+            slot.touched = version;
+        }
+        self.mark_descendant_change(id);
+        self.slots[index].node.as_mut()
+    }
+
+    /// Stamps `id` and its shadow-including ancestors with the current render
+    /// generation, up to the first one already stamped: a stamped node's
+    /// ancestors are stamped too, because linking a node under a new parent
+    /// ends with a mutable access of that parent (`insert_with_observers`,
+    /// `append_built`, `detach_with_observers`).
+    fn mark_descendant_change(&mut self, mut id: NodeId) {
+        let generation = *self.render_gen.get_mut();
+        loop {
+            let Some(slot) = self
+                .slots
+                .get_mut(id.index as usize)
+                .filter(|s| s.generation == id.generation)
+            else {
+                return;
+            };
+            if slot.desc_gen == generation {
+                return;
+            }
+            slot.desc_gen = generation;
+            match slot.node.as_ref().and_then(|n| n.parent) {
+                Some(parent) => id = parent,
+                None => match self.shadow_data(id) {
+                    Some(data) => id = data.host,
+                    None => return,
+                },
+            }
+        }
+    }
+
+    /// Whether a `canvas` element was ever created in this arena.
+    pub fn has_canvas_elements(&self) -> bool {
+        self.canvas_elements
+    }
+
+    /// Starts a render (a cascade and layout that keeps results for the next
+    /// one): returns its generation; later changes get a newer one.
+    pub fn begin_render(&self) -> u32 {
+        self.render_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The render generation of the latest change to `id` or its
+    /// descendants (`u32::MAX` for a node not in this document).
+    pub fn subtree_generation(&self, id: NodeId) -> u32 {
+        if id.document != self.id {
+            return u32::MAX;
+        }
         self.slots
-            .get_mut(id.index as usize)
-            .filter(|s| s.generation == id.generation)?
-            .node
-            .as_mut()
+            .get(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .map_or(u32::MAX, |s| s.desc_gen)
+    }
+
+    /// The document version right after `id` was last mutably accessed
+    /// (`u64::MAX`, always newer, for a node not in this document).
+    pub fn touched(&self, id: NodeId) -> u64 {
+        if id.document != self.id {
+            return u64::MAX;
+        }
+        self.slots
+            .get(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .map_or(u64::MAX, |s| s.touched)
+    }
+
+    /// See `flat_epoch`.
+    pub fn flat_epoch(&self) -> u64 {
+        self.flat_epoch
+    }
+
+    /// Records a flat-tree or style change that no node access shows.
+    pub(crate) fn touch_flat_tree(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.flat_epoch = self.version;
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -479,6 +1248,7 @@ impl Document {
 
     #[cfg(feature = "script")]
     fn reset_style_owner(&mut self, mut node: NodeId) {
+        self.reset_sheet_text(node);
         if self.disabled_styles.is_empty() {
             return;
         }
@@ -536,6 +1306,8 @@ impl Document {
     fn detach_with_observers(&mut self, id: NodeId, notify: bool) -> Result<(), &'static str> {
         let node = self.get(id).ok_or("invalid node")?;
         let (parent, prev, next) = (node.parent, node.previous_sibling, node.next_sibling);
+        #[cfg(feature = "script")]
+        let disconnecting = parent.is_some() && self.records_reactions() && self.is_connected(id);
         if let Some(parent) = parent
             && self.observers.active()
         {
@@ -564,8 +1336,21 @@ impl Document {
         node.parent = None;
         node.previous_sibling = None;
         node.next_sibling = None;
+        if parent.is_some() {
+            self.detached.push(id);
+        }
         if let Some(parent) = parent {
+            // Every child list change stamps the parent (`touched`), wherever
+            // in the list it happened.
+            self.node_mut(parent);
             self.slot_children_changed(parent, id);
+            self.form_tree_changed(parent, id, false);
+            #[cfg(feature = "script")]
+            self.frames_tree_changed();
+        }
+        #[cfg(feature = "script")]
+        if disconnecting {
+            self.record_tree_reactions(id, false);
         }
         Ok(())
     }
@@ -623,9 +1408,18 @@ impl Document {
         } else {
             self.node_mut(parent).last_child = Some(child);
         }
+        self.node_mut(parent);
         self.slot_children_changed(parent, child);
+        self.adopt_inserted(parent, child);
+        self.form_tree_changed(parent, child, true);
         #[cfg(feature = "script")]
         self.reset_style_owner(parent);
+        #[cfg(feature = "script")]
+        self.frames_tree_changed();
+        #[cfg(feature = "script")]
+        if self.records_reactions() && self.is_connected(child) {
+            self.record_tree_reactions(child, true);
+        }
         if notify && self.observers.active() {
             self.queue_mutation(Mutation::tree(
                 parent,
@@ -640,6 +1434,35 @@ impl Document {
 
     pub fn append(&mut self, parent: NodeId, child: NodeId) -> Result<(), &'static str> {
         self.insert_before(parent, child, None)
+    }
+
+    /// `append` for a parser build where `parent` and `child` were both just
+    /// created by the same build and `parent` sits under a node the build
+    /// appended with `append`: neither is connected, in a shadow tree, a sheet
+    /// owner, observed or a custom element candidate yet, so only the tree
+    /// links, the node document and the form insertion steps apply.
+    #[cfg(feature = "script")]
+    pub(crate) fn append_built(&mut self, parent: NodeId, child: NodeId) {
+        debug_assert!(self.node(child).parent.is_none());
+        let prev = self.node(parent).last_child;
+        let node = self.node_mut(child);
+        node.parent = Some(parent);
+        node.previous_sibling = prev;
+        node.next_sibling = None;
+        if let Some(prev) = prev {
+            self.node_mut(prev).next_sibling = Some(child);
+        } else {
+            self.node_mut(parent).first_child = Some(child);
+        }
+        self.node_mut(parent).last_child = Some(child);
+        if !self.owners.is_empty()
+            && let Some(owner) = self.owners.get(&parent).copied()
+        {
+            self.owners.insert(child, owner);
+        }
+        self.form_tree_changed(parent, child, true);
+        #[cfg(feature = "script")]
+        self.frames_tree_changed();
     }
 
     #[cfg(feature = "script")]
@@ -772,6 +1595,29 @@ impl Document {
         output
     }
 
+    /// The `href` of the first `base` element with one in tree order under `root`
+    /// (HTML's frozen base URL source). Arenas that never created a `base` element
+    /// answer without walking.
+    pub fn base_href(&self, root: NodeId) -> Option<&str> {
+        if !self.base_elements {
+            return None;
+        }
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            if let NodeKind::Element(element) = &self.node(node).kind
+                && &*element.name.local == "base"
+                && element.name.ns == html5ever::ns!(html)
+                && let Some(href) = element.attr("href")
+            {
+                return Some(href);
+            }
+            let start = nodes.len();
+            nodes.extend(self.children(node));
+            nodes[start..].reverse();
+        }
+        None
+    }
+
     pub fn find_element(&self, tag: &str) -> Option<NodeId> {
         self.slots
             .iter()
@@ -788,8 +1634,13 @@ impl Document {
 
     /// Stable tree output deliberately omits process-local arena identities.
     pub fn dump(&self) -> String {
+        self.dump_from(self.root)
+    }
+
+    /// `dump` of the subtree at `root`.
+    pub fn dump_from(&self, root: NodeId) -> String {
         let mut out = String::new();
-        let mut pending = vec![(self.root, 0)];
+        let mut pending = vec![(root, 0)];
         while let Some((id, depth)) = pending.pop() {
             out.push_str(&"  ".repeat(depth.min(128)));
             match &self.node(id).kind {
@@ -850,6 +1701,88 @@ impl Iterator for Children<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detached_subtrees_without_references_are_reclaimed() {
+        let mut d = crate::parser::parse(
+            b"<div id=list><p id=a class=x>one<b>two</b></p><p id=b>three</p><script></script></div>",
+        )
+        .unwrap();
+        let list = d.get_element_by_id("list").unwrap();
+        let (a, b) = (
+            d.get_element_by_id("a").unwrap(),
+            d.get_element_by_id("b").unwrap(),
+        );
+        let script = d.children(list).last().unwrap();
+        let len = d.len();
+        d.detach(a).unwrap();
+        d.detach(b).unwrap();
+        d.detach(script).unwrap();
+        // `b` is held (a script handle): kept, as is the script element.
+        assert_eq!(d.reclaim_detached(|n| n == b), 4);
+        assert!(d.get(a).is_none(), "stale ids stop resolving");
+        assert!(d.get(b).is_some() && d.get(script).is_some());
+        assert_eq!(d.get_element_by_id("a"), None);
+        assert_eq!(d.element_by_id_in(d.root, "a"), None);
+        // Freed slots are reused with a new generation.
+        let fresh = d.create(NodeKind::Text("new".into()));
+        assert_eq!(d.len(), len);
+        assert_ne!(fresh, a);
+        assert!(d.get(a).is_none());
+        // Re-inserted subtrees and observed documents are left alone.
+        d.append(list, b).unwrap();
+        assert_eq!(d.reclaim_detached(|_| false), 0);
+        assert!(d.get(b).is_some());
+    }
+
+    #[test]
+    fn summary_blocks_track_attribute_changes_and_freed_slots() {
+        use html5ever::{QualName, ns};
+        let mut d = crate::parser::parse(b"<div id=list></div>").unwrap();
+        let list = d.get_element_by_id("list").unwrap();
+        let name = || QualName::new(None, ns!(html), "p".into());
+        let nodes: Vec<_> = (0..300)
+            .map(|i| {
+                let n = d.create_element(name());
+                d.set_attribute(n, "class", if i % 7 == 0 { "hit" } else { "miss" })
+                    .unwrap();
+                d.append(list, n).unwrap();
+                n
+            })
+            .collect();
+        let bits = summary_bit(2, "hit", "");
+        let brute = |d: &Document| {
+            (0..d.summaries.len())
+                .filter(|&i| d.summaries[i] & bits == bits)
+                .count()
+        };
+        let found = |d: &Document| d.elements_with_summary(bits, usize::MAX).unwrap().len();
+        assert_eq!(found(&d), 43);
+        // Removing bits recomputes the block union; nothing is lost.
+        d.set_attribute(nodes[0], "class", "miss").unwrap();
+        d.set_attribute(nodes[1], "class", "hit").unwrap();
+        assert_eq!((found(&d), brute(&d)), (43, 43));
+        for &n in &nodes[..150] {
+            d.detach(n).unwrap();
+        }
+        d.reclaim_detached(|_| false);
+        assert_eq!(found(&d), brute(&d));
+        let fresh = d.create_element(name());
+        d.set_attribute(fresh, "class", "hit").unwrap();
+        assert_eq!(found(&d), brute(&d));
+        for (block, &union) in d.summary_blocks.iter().enumerate() {
+            let start = block * SUMMARY_BLOCK;
+            let end = (start + SUMMARY_BLOCK).min(d.summaries.len());
+            assert_eq!(union, d.summaries[start..end].iter().fold(0, |a, &b| a | b));
+        }
+    }
+
+    #[test]
+    fn nodes_stay_small() {
+        // Traversals (styling, layout, queries) touch every slot: keep them
+        // compact (tree links are 16-byte `Option<NodeId>`s).
+        assert_eq!(std::mem::size_of::<Option<NodeId>>(), 16);
+        assert!(std::mem::size_of::<super::Slot>() <= 192);
+    }
     #[test]
     fn reparent_preserves_identity_and_links() {
         let mut d = Document::new();

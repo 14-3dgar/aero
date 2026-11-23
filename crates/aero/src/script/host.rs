@@ -1,15 +1,19 @@
-use crate::{
-    dom::{
-        Document, NodeId, NodeKind,
-        mutation::{Mutation, ObserverOptions},
-    },
-    style::DomElement,
+//! The agent: every document and realm of one renderer session. A slab of
+//! document entries (one per realm: its document arena, view, observation
+//! cache, loader state and rooted global) shares one handle table, so a
+//! handle names a node in any realm (its `NodeId` carries the arena id).
+//! Natives find the calling realm through a reserved slot on its global.
+use crate::dom::{
+    Document, NodeId, NodeKind,
+    mutation::{Mutation, ObserverOptions},
 };
+use mozjs::gc::RootedTraceableBox;
+use mozjs::realm::AutoRealm;
 use mozjs::rust::wrappers2::*;
 use mozjs::{
     context::{JSContext, RawJSContext},
     conversions::{ConversionResult, FromJSValConvertible},
-    jsapi::{CallArgs, Value},
+    jsapi::{CallArgs, Heap, JSObject, Value},
     jsval::{StringValue, UndefinedValue},
     rooted,
     rust::{Handle, ToString},
@@ -23,32 +27,169 @@ use std::{
     rc::Rc,
 };
 
-struct Host {
-    document: Rc<RefCell<Document>>,
-    view: Rc<RefCell<super::view::ViewState>>,
-    nodes: Vec<NodeId>,
-    ids: HashMap<NodeId, u32>,
-    mutation_bytes: usize,
+/// Realms per agent. Node kind codes keep the realm in their low bits.
+pub(super) const MAX_REALMS: usize = 1 << REALM_BITS;
+pub(super) const REALM_BITS: u32 = 10;
+
+/// One realm's document (browsing context) and its per-document state.
+pub(super) struct DocEntry {
+    pub(super) document: Rc<RefCell<Document>>,
+    pub(super) view: Rc<RefCell<super::view::ViewState>>,
+    observations: super::observation::ObservationCache,
+    /// Invalidations of this document's observations that its version does
+    /// not record (shadow root attachment, manual slot assignment), see
+    /// `ObservationCache`.
+    pub(super) epoch: u64,
     current_script: Option<NodeId>,
+    external_count: usize,
+    loading: bool,
+    external_scripts: VecDeque<super::loading::ExternalRequest>,
+    /// The realm's global, rooted while the entry lives. Set once the realm
+    /// exists; Rust otherwise holds only handles.
+    global: Option<RootedTraceableBox<Heap<*mut JSObject>>>,
+    /// The realm that created this one (a child browsing context).
+    pub(super) parent: Option<usize>,
+    /// The iframe element (in the parent realm's document) whose browsing
+    /// context shows this document.
+    pub(super) frame: Option<NodeId>,
+    /// The document's URL once a same-document navigation (history.pushState,
+    /// a fragment navigation) changed it; the view's URL otherwise. Resource
+    /// loads keep resolving against the view's URL.
+    url: Option<String>,
+    /// Iframe load events queued in this realm and not yet run; they delay
+    /// the document's own load event.
+    pub(super) frame_loads: usize,
+}
+impl DocEntry {
+    /// The document's current URL (None for a legacy open without one).
+    pub(super) fn url(&self) -> Option<String> {
+        self.url
+            .clone()
+            .or_else(|| self.view.borrow().inputs.url.clone())
+    }
+    fn new(
+        document: Rc<RefCell<Document>>,
+        view: Rc<RefCell<super::view::ViewState>>,
+        parent: Option<usize>,
+    ) -> Self {
+        Self {
+            document,
+            view,
+            observations: Default::default(),
+            epoch: 0,
+            current_script: None,
+            external_count: 0,
+            loading: true,
+            external_scripts: VecDeque::new(),
+            global: None,
+            parent,
+            frame: None,
+            url: None,
+            frame_loads: 0,
+        }
+    }
+}
+
+/// Node → script handle, per arena by slot index (each entry keeps the
+/// generation it was made for). Adoption across arenas leaves the old node
+/// naming the handle too.
+#[derive(Default)]
+struct HandleIndex {
+    arenas: Vec<(u64, Vec<(u32, u32)>)>,
+}
+
+impl HandleIndex {
+    fn slots(&self, arena: u64) -> Option<&Vec<(u32, u32)>> {
+        self.arenas
+            .iter()
+            .find(|(id, _)| *id == arena)
+            .map(|(_, slots)| slots)
+    }
+    fn get(&self, node: NodeId) -> Option<u32> {
+        let &(generation, handle) = self.slots(node.arena())?.get(node.arena_index())?;
+        (handle != 0 && generation == node.generation()).then_some(handle)
+    }
+    fn contains_key(&self, node: &NodeId) -> bool {
+        self.get(*node).is_some()
+    }
+    fn insert(&mut self, node: NodeId, handle: u32) {
+        let arena = node.arena();
+        let slots = match self.arenas.iter().position(|(id, _)| *id == arena) {
+            Some(i) => &mut self.arenas[i].1,
+            None => {
+                self.arenas.push((arena, Vec::new()));
+                &mut self.arenas.last_mut().expect("just pushed").1
+            }
+        };
+        let index = node.arena_index();
+        if slots.len() <= index {
+            slots.resize(index + 1, (0, 0));
+        }
+        slots[index] = (node.generation(), handle);
+    }
+    /// Drops an arena's entries, returning its (node index, handle) pairs.
+    fn remove_arena(&mut self, arena: u64) -> Vec<(u32, u32)> {
+        match self.arenas.iter().position(|(id, _)| *id == arena) {
+            Some(i) => self.arenas.swap_remove(i).1,
+            None => Vec::new(),
+        }
+    }
+}
+
+pub(super) struct Agent {
+    /// Realm index → document entry. Index 0 is the top-level document.
+    docs: Vec<Option<DocEntry>>,
+    /// Arena id → realm index; the top-level arena is checked first.
+    arenas: HashMap<u64, usize>,
+    top_arena: u64,
+    nodes: Vec<NodeId>,
+    ids: HandleIndex,
+    mutation_bytes: usize,
     reported_errors: Vec<String>,
     input_result: Option<bool>,
+    /// A navigation of the top-level document the page requested
+    /// (`requestNavigation`), until the host takes it with a reply.
+    navigation: Option<String>,
+    /// Text the user copied from the page (`setClipboard`), for the host.
+    clipboard: Option<String>,
+    /// Render revision of the whole agent: any document's change dirties
+    /// every observation cache (conservative, never stale).
     revision: u64,
-    observations: super::observation::ObservationCache,
-    pending_scripts: Vec<NodeId>,
-    pending_insertion: Option<Request>,
+    pub(super) pending_scripts: Vec<NodeId>,
+    /// An insertion detached its child from a not-yet-started script parent;
+    /// the same operation runs again after that script executed.
+    pub(super) rerun_insertion: bool,
     dynamic_depth: usize,
     dynamic_bytes: usize,
-    external_count: usize,
     allow_async: bool,
-    loading: bool,
-    task_clock: super::task_clock::TaskClock,
-    external_scripts: VecDeque<super::loading::ExternalRequest>,
+    pub(super) limits: super::ScriptLimits,
+    pub(super) selectors: HashMap<String, Rc<[aero_style::selector::Selector]>>,
+    pub(super) kinds: super::bindings::Kinds,
+    /// Handles of nodes moved to another realm's arena since the kernel last
+    /// asked; their wrappers take the new realm's prototypes.
+    adopted: Vec<u32>,
+    /// Browsing contexts of iframe elements (browsing_context.rs).
+    pub(super) frames: aero_style::FxHashMap<NodeId, Frame>,
+    /// Indices of removed realms whose scheduler requests may still be
+    /// pending; they are reused only once `release_realms` ran for them.
+    retired: Vec<usize>,
+    /// Handles of nodes of discarded documents, for the kernel to forget
+    /// their wrappers (`takeDiscarded`).
+    discarded_handles: Vec<u32>,
+}
+
+/// The child browsing context of an iframe element: the realm of its current
+/// document and the number of navigations started (a superseded navigation's
+/// response is ignored).
+pub(super) struct Frame {
+    pub realm: usize,
+    pub navigation: u64,
 }
 
 #[derive(Debug)]
-struct DomError {
-    name: &'static str,
-    message: &'static str,
+pub(super) struct DomError {
+    pub(super) name: &'static str,
+    pub(super) message: &'static str,
 }
 impl std::fmt::Display for DomError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,89 +209,191 @@ enum MarkupChange {
         before: Option<NodeId>,
     },
 }
-thread_local! { static HOST: RefCell<Option<Host>> = const { RefCell::new(None) }; }
+thread_local! { static AGENT: RefCell<Option<Agent>> = const { RefCell::new(None) }; }
 
-pub(super) struct HostGuard;
-impl HostGuard {
+/// Installs the session's agent with its top-level document as realm 0.
+/// Further documents join it with `Agent::add_document`.
+pub(super) struct AgentGuard;
+impl AgentGuard {
     pub fn install(
         document: Rc<RefCell<Document>>,
         view: Rc<RefCell<super::view::ViewState>>,
         allow_async: bool,
+        limits: super::ScriptLimits,
     ) -> anyhow::Result<Self> {
-        HOST.with(|host| {
-            let mut host = host.borrow_mut();
-            anyhow::ensure!(host.is_none(), "nested script documents are not supported");
-            *host = Some(Host {
-                document,
-                view,
-                nodes: Vec::new(),
-                ids: HashMap::new(),
-                mutation_bytes: 0,
-                current_script: None,
-                reported_errors: Vec::new(),
-                input_result: None,
-                revision: 0,
-                observations: Default::default(),
-                pending_scripts: Vec::new(),
-                pending_insertion: None,
-                dynamic_depth: 0,
-                dynamic_bytes: 0,
-                external_count: 0,
-                allow_async,
-                loading: true,
-                task_clock: super::task_clock::TaskClock::new(allow_async),
-                external_scripts: VecDeque::new(),
-            });
+        AGENT.with(|agent| {
+            let mut agent = agent.borrow_mut();
+            // The runtime is shared by the session and borrowed by the driver
+            // for the whole run, so a second agent cannot start on this thread.
+            debug_assert!(agent.is_none(), "one agent per session thread");
+            *agent = Some(Agent::new(document, view, allow_async, limits));
             Ok(Self)
         })
     }
 }
-impl Drop for HostGuard {
+impl Drop for AgentGuard {
     fn drop(&mut self) {
-        HOST.with(|h| {
-            if let Some(host) = h.borrow_mut().take() {
-                // Registrations/records belong to this realm, not to the DOM
-                // snapshot returned after its callbacks and wrappers are gone.
-                host.document.borrow_mut().observers = Default::default();
-                host.document.borrow_mut().take_signal_slots();
+        AGENT.with(|slot| {
+            if let Some(agent) = slot.borrow_mut().take() {
+                // Registrations/records belong to the realms, not to the DOM
+                // snapshot returned after their callbacks and wrappers are gone.
+                for entry in agent.docs.iter().flatten() {
+                    let mut document = entry.document.borrow_mut();
+                    document.observers = Default::default();
+                    document.take_signal_slots();
+                }
             }
         });
     }
 }
-pub(super) fn reserve_external() -> anyhow::Result<()> {
-    HOST.with(|slot| {
+/// Counts one more external script of a realm's document against the limit.
+pub(super) fn reserve_external(realm: usize) -> anyhow::Result<()> {
+    AGENT.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let host = slot.as_mut().expect("active script host");
+        let agent = slot.as_mut().expect("active script agent");
+        let limit = agent.limits.script_resources;
+        let entry = agent.entry_mut(realm)?;
         anyhow::ensure!(
-            host.external_count < super::loading::MAX_SCRIPT_RESOURCES,
+            entry.external_count < limit,
             "external script count exceeds limit"
         );
-        host.external_count += 1;
+        entry.external_count += 1;
         Ok(())
     })
 }
+/// The active agent's limits; the defaults when no agent is installed.
+pub(super) fn limits() -> super::ScriptLimits {
+    AGENT
+        .with(|slot| slot.borrow().as_ref().map(|agent| agent.limits))
+        .unwrap_or_default()
+}
+/// The top-level document URL, used to name inline script sources.
+pub(super) fn document_url() -> String {
+    realm_url(0)
+}
+/// The URL of a realm's document; about:blank when it has none.
+pub(super) fn realm_url(realm: usize) -> String {
+    AGENT
+        .with(|slot| {
+            let slot = slot.borrow();
+            let entry = slot.as_ref()?.docs.get(realm)?.as_ref()?;
+            entry.url()
+        })
+        .unwrap_or_else(|| "about:blank".into())
+}
+/// Whether `url` is about:blank or about:srcdoc (any query or fragment):
+/// such documents take their origin and base URL from their creator.
+pub(super) fn is_local_document_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .is_ok_and(|url| url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc"))
+}
+/// The URL whose origin a realm has: its document's, or for about:blank
+/// documents the creator's (an initial about:blank inherits its origin).
+pub(super) fn origin_url(mut realm: usize) -> String {
+    AGENT
+        .with(|slot| {
+            let slot = slot.borrow();
+            let agent = slot.as_ref()?;
+            loop {
+                let entry = agent.docs.get(realm)?.as_ref()?;
+                let url = entry.url();
+                match (url, entry.parent) {
+                    (Some(url), Some(parent)) if is_local_document_url(&url) => realm = parent,
+                    (url, _) => return url,
+                }
+            }
+        })
+        .unwrap_or_else(|| "about:blank".into())
+}
+/// The document base URL of a realm (`<base href>` or its document URL);
+/// an about:blank document uses its creator's.
+pub(super) fn base_url(realm: usize) -> Option<String> {
+    AGENT.with(|slot| slot.try_borrow().ok()?.as_ref()?.base_url(realm, None))
+}
+/// Whether realm `realm`'s load event waits for queued iframe load events.
+pub(super) fn delays_load(realm: usize) -> bool {
+    AGENT.with(|slot| {
+        slot.try_borrow().ok().is_some_and(|slot| {
+            slot.as_ref()
+                .and_then(|agent| agent.entry(realm).ok())
+                .is_some_and(|entry| entry.frame_loads > 0)
+        })
+    })
+}
+/// Makes the indices of discarded realms reusable (their scheduler requests
+/// are gone).
+pub(super) fn release_realms(realms: &[usize]) {
+    let _ = with_agent(|agent| {
+        agent.release_realms(realms);
+        Ok(())
+    });
+}
+/// Reports an error outside any running source (an async module failure).
+pub(super) fn report_error(message: &str) {
+    AGENT.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(agent) = slot.as_mut()
+        {
+            agent.report_error(message);
+        }
+    });
+}
+/// The handle of a script element of any realm (for its load/error event).
+pub(super) fn script_handle(node: NodeId) -> anyhow::Result<u32> {
+    with_agent(|agent| {
+        let realm = agent.doc_index(node)?;
+        anyhow::ensure!(
+            agent.entry(realm)?.document.borrow().get(node).is_some(),
+            "stale script element"
+        );
+        Ok(agent.id(node))
+    })
+}
+/// The next dynamically inserted external script of any document (the
+/// top-level document's first).
 pub(super) fn take_external() -> Option<super::loading::ExternalRequest> {
-    HOST.with(|slot| slot.borrow_mut().as_mut()?.external_scripts.pop_front())
+    AGENT.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()?
+            .docs
+            .iter_mut()
+            .flatten()
+            .find_map(|entry| entry.external_scripts.pop_front())
+    })
+}
+/// The realm whose document owns `node`, if it still exists.
+pub(super) fn node_realm(node: NodeId) -> Option<usize> {
+    AGENT.with(|slot| slot.try_borrow().ok()?.as_ref()?.doc_index(node).ok())
 }
 
+/// Sets the currently running script of the node's document, or clears the
+/// top-level document's.
 pub(super) fn set_current_script(node: Option<NodeId>) {
-    HOST.with(|host| {
-        if let Some(host) = host.borrow_mut().as_mut() {
-            host.current_script = node.filter(|node| {
-                let document = host.document.borrow();
-                document
-                    .tree_root(*node)
-                    .is_some_and(|root| document.shadow_data(root).is_none())
-            });
-        }
+    AGENT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(agent) = slot.as_mut() else {
+            return;
+        };
+        let index = node
+            .and_then(|node| agent.doc_index(node).ok())
+            .unwrap_or(0);
+        let Some(entry) = agent.docs.get_mut(index).and_then(Option::as_mut) else {
+            return;
+        };
+        entry.current_script = node.filter(|node| {
+            let document = entry.document.borrow();
+            document
+                .tree_root(*node)
+                .is_some_and(|root| document.shadow_data(root).is_none())
+        });
     });
 }
 
 pub(super) fn take_reported_errors() -> Vec<String> {
-    HOST.with(|host| {
-        host.borrow_mut()
+    AGENT.with(|slot| {
+        slot.borrow_mut()
             .as_mut()
-            .map(|h| std::mem::take(&mut h.reported_errors))
+            .map(|agent| std::mem::take(&mut agent.reported_errors))
             .unwrap_or_default()
     })
 }
@@ -160,63 +403,196 @@ pub(super) fn update_render_view(
 ) -> anyhow::Result<Vec<crate::protocol::Resource>> {
     // Reject malformed frame metadata before changing any retained script state.
     crate::protocol::validate_request(request)?;
-    HOST.with(|host| {
-        let host = host.borrow();
-        let host = host
+    AGENT.with(|slot| {
+        let slot = slot.borrow();
+        let agent = slot
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
-        let mut view = host.view.borrow_mut();
+        let mut view = agent.top().view.borrow_mut();
         view.render_inputs(request)?;
         Ok(view.inputs.resources.clone())
     })
 }
 
+/// Paints the documents of the top-level document's browsing contexts (and
+/// theirs, nested) into its frame display list, which kept its box metrics.
+pub(super) fn compose_frames(list: &mut crate::render::DisplayList) {
+    AGENT.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(agent) = slot.as_mut() else {
+            return;
+        };
+        for (frame, child) in agent.child_frames(0) {
+            if let Some(content) = list.content_box(frame)
+                && let Some(painted) = agent.frame_paint(child, 1)
+            {
+                list.embed(frame, &painted, content);
+            }
+        }
+    });
+}
+
+/// The top-level document's paint items at its current viewport, with every
+/// browsing context composited in, and the subresources its layout lacked.
+/// Uses (and refreshes) the observation snapshots, so a paint after script
+/// layout reads replays their layout and the next read reuses the paint's.
+pub(super) fn paint() -> anyhow::Result<(
+    crate::render::DisplayList,
+    crate::render::ScrollOffsets,
+    Vec<String>,
+)> {
+    with_agent(|agent| {
+        let mut list = agent
+            .frame_paint(0, 0)
+            .ok_or_else(|| anyhow::anyhow!("the document cannot be laid out now"))?;
+        let viewport = {
+            let view = agent.top().view.borrow();
+            (view.inputs.width as f32, view.inputs.height as f32)
+        };
+        let (offsets, missing) = agent.observe(0, |document, snapshot| {
+            let offsets = &document.scroll_offsets;
+            list.add_scrollbars(|node| {
+                let offset = offsets.get(&node).copied().unwrap_or_default();
+                snapshot.scrollbar_thumbs(document, node, viewport, offset)
+            });
+            (offsets.clone(), snapshot.missing().to_vec())
+        })?;
+        Ok((list, offsets, missing))
+    })
+}
+
+/// The computed `cursor` keyword of an element of the top-level document.
+pub(super) fn computed_cursor(node: NodeId) -> Option<String> {
+    with_agent(|agent| agent.observe(0, |_, snapshot| snapshot.resolved(node, "", "cursor"))).ok()
+}
+
+/// The node of the top-level document under viewport point (`x`, `y`).
+pub(super) fn hit_test(x: f32, y: f32) -> anyhow::Result<Option<NodeId>> {
+    with_agent(|agent| {
+        let (scroll, height) = {
+            let view = agent.top().view.borrow();
+            (view.inputs.scroll_y, view.inputs.height as f32)
+        };
+        agent.observe(0, |document, snapshot| {
+            snapshot.node_at(document, x, y, scroll, height)
+        })
+    })
+}
+
 pub(super) fn update_viewport(viewport: super::ScriptViewport) -> anyhow::Result<()> {
-    HOST.with(|host| {
-        let host = host.borrow();
-        let host = host
+    AGENT.with(|slot| {
+        let slot = slot.borrow();
+        let agent = slot
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
-        host.view.borrow_mut().viewport(viewport)
+        agent.top().view.borrow_mut().viewport(viewport)
     })
 }
 
 pub(super) fn mark_parser_progress() {
-    HOST.with(|host| {
-        if let Some(host) = host.borrow_mut().as_mut() {
-            host.revision = host.revision.saturating_add(1);
+    AGENT.with(|slot| {
+        if let Some(agent) = slot.borrow_mut().as_mut() {
+            agent.revision = agent.revision.saturating_add(1);
+            // The parser attaches declarative shadow roots without a version
+            // change (`attach_shadow_fragment`), and the caller does not name
+            // the parsed document: parser progress invalidates the
+            // observations of every document that may have gained one (has
+            // shadow trees, or cannot be checked right now). A parsing child
+            // frame leaves a shadow-free top document's layout cached.
+            for entry in agent.docs.iter_mut().flatten() {
+                if entry
+                    .document
+                    .try_borrow()
+                    .map_or(true, |document| document.has_shadow_trees())
+                {
+                    entry.epoch = entry.epoch.wrapping_add(1);
+                }
+            }
         }
     });
 }
 
 pub(super) fn revision() -> u64 {
-    HOST.with(|host| {
-        host.borrow().as_ref().map_or(0, |h| {
+    AGENT.with(|slot| {
+        slot.borrow().as_ref().map_or(0, |agent| {
             // Approved CSS/viewport inputs can change pixels without a DOM mutation.
-            h.revision.saturating_add(h.view.borrow().generation)
+            let views: u64 = agent
+                .docs
+                .iter()
+                .flatten()
+                .map(|entry| entry.view.borrow().generation)
+                .fold(0, u64::saturating_add);
+            agent.revision.saturating_add(views)
         })
     })
 }
 
 pub(super) fn input_handle(node: NodeId) -> anyhow::Result<u32> {
-    HOST.with(|host| {
-        let mut host = host.borrow_mut();
-        let host = host
+    AGENT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let agent = slot
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
         anyhow::ensure!(
-            host.document.borrow().get(node).is_some(),
+            agent.top().document.borrow().get(node).is_some(),
             "stale input target"
         );
-        host.input_result = None;
-        Ok(host.id(node))
+        agent.input_result = None;
+        Ok(agent.id(node))
+    })
+}
+pub(super) fn take_navigation() -> Option<String> {
+    AGENT.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .and_then(|agent| agent.navigation.take())
+    })
+}
+pub(super) fn take_clipboard() -> Option<String> {
+    AGENT.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .and_then(|agent| agent.clipboard.take())
+    })
+}
+/// The top-level document's scroll offset (0 without a document).
+pub(super) fn scroll_y() -> f32 {
+    AGENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or(0., |agent| agent.top().view.borrow().inputs.scroll_y)
+    })
+}
+/// The top-level document's title: its first `<title>` element's text with
+/// whitespace collapsed.
+pub(super) fn title() -> String {
+    AGENT.with(|slot| {
+        let slot = slot.borrow();
+        let Some(document) = slot
+            .as_ref()
+            .and_then(|agent| agent.top().document.try_borrow().ok())
+        else {
+            return String::new();
+        };
+        document
+            .find_element("title")
+            .map(|title| {
+                document
+                    .text_content(title)
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
     })
 }
 pub(super) fn take_input_result() -> Option<bool> {
-    HOST.with(|host| {
-        host.borrow_mut()
+    AGENT.with(|slot| {
+        slot.borrow_mut()
             .as_mut()
-            .and_then(|h| h.input_result.take())
+            .and_then(|agent| agent.input_result.take())
     })
 }
 
@@ -244,10 +620,713 @@ impl Request {
     }
 }
 
-impl Host {
-    fn id(&mut self, node: NodeId) -> u32 {
-        if let Some(id) = self.ids.get(&node) {
-            return *id;
+/// Post-operation bookkeeping read while the agent is borrowed.
+pub(super) struct Settled {
+    pub(super) error: Option<&'static str>,
+    pub(super) pending: bool,
+    pub(super) scripts: Vec<NodeId>,
+    pub(super) rerun: bool,
+    /// Some document's iframes need their browsing contexts updated.
+    pub(super) frames: bool,
+}
+impl Settled {
+    /// An observer error replaces the operation's own result.
+    pub(super) fn check<T>(&self, result: anyhow::Result<T>) -> anyhow::Result<T> {
+        match self.error {
+            Some(error) => Err(anyhow::anyhow!(error)),
+            None => result,
+        }
+    }
+}
+
+/// The first rendering of a document: after an animation frame, each realm
+/// document that finished parsing and was never laid out is styled and laid
+/// out, as a browser renders a loaded document at its first rendering
+/// opportunity. Later frames stay lazy: layout runs when script reads it
+/// (nothing is displayed in between).
+pub(super) fn update_rendering() {
+    let _ = with_agent(|agent| {
+        for realm in 0..agent.docs.len() {
+            let ready = agent.docs[realm].as_ref().is_some_and(|entry| {
+                !entry.observations.laid_out()
+                    && entry.document.try_borrow().is_ok_and(|document| {
+                        document.parsers == 0
+                            && document.children(document.root).any(|c| {
+                                matches!(document.node(c).kind, crate::dom::NodeKind::Element(_))
+                            })
+                    })
+            });
+            if ready {
+                let _ = agent.observe(realm, |_, _| ());
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Runs `f` with the active agent borrowed mutably.
+pub(super) fn with_agent<T>(f: impl FnOnce(&mut Agent) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    AGENT.with(|slot| {
+        let mut binding = slot
+            .try_borrow_mut()
+            .map_err(|_| anyhow::anyhow!("reentrant DOM borrow"))?;
+        let agent = binding
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no active document"))?;
+        f(agent)
+    })
+}
+
+/// The realm of the running code (or native): the index in its global's
+/// reserved slot. Natives run in the realm that created their function.
+pub(super) fn current_realm(raw: *mut RawJSContext) -> usize {
+    // SAFETY: Reads one reserved slot of the current global on the VM thread.
+    unsafe {
+        let global = mozjs::jsapi::CurrentGlobalOrNull(raw);
+        if global.is_null() {
+            return 0;
+        }
+        let mut slot = UndefinedValue();
+        mozjs::glue::JS_GetReservedSlot(global, super::realm::REALM_SLOT, &mut slot);
+        if slot.is_int32() {
+            usize::try_from(slot.to_int32()).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+}
+
+impl Agent {
+    fn new(
+        document: Rc<RefCell<Document>>,
+        view: Rc<RefCell<super::view::ViewState>>,
+        allow_async: bool,
+        limits: super::ScriptLimits,
+    ) -> Self {
+        let arena = document.borrow().arena_id();
+        Agent {
+            docs: vec![Some(DocEntry::new(document, view, None))],
+            arenas: HashMap::from([(arena, 0)]),
+            top_arena: arena,
+            nodes: Vec::new(),
+            ids: Default::default(),
+            mutation_bytes: 0,
+            reported_errors: Vec::new(),
+            input_result: None,
+            navigation: None,
+            clipboard: None,
+            revision: 0,
+            pending_scripts: Vec::new(),
+            rerun_insertion: false,
+            dynamic_depth: 0,
+            dynamic_bytes: 0,
+            allow_async,
+            limits,
+            selectors: HashMap::new(),
+            kinds: Default::default(),
+            adopted: Vec::new(),
+            frames: Default::default(),
+            retired: Vec::new(),
+            discarded_handles: Vec::new(),
+        }
+    }
+    fn top(&self) -> &DocEntry {
+        self.docs[0].as_ref().expect("top-level document")
+    }
+    fn top_mut(&mut self) -> &mut DocEntry {
+        self.docs[0].as_mut().expect("top-level document")
+    }
+    /// Every live realm with its document entry, in realm order.
+    pub(super) fn realms(&self) -> impl Iterator<Item = (usize, &DocEntry)> {
+        self.docs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| Some((index, entry.as_ref()?)))
+    }
+    pub(super) fn entry(&self, realm: usize) -> anyhow::Result<&DocEntry> {
+        self.docs
+            .get(realm)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| anyhow::anyhow!("no such realm"))
+    }
+    /// The document base URL of a realm (`<base href>` or its document URL);
+    /// an about:blank document uses its creator's. `borrowed` is the realm's
+    /// document when the caller already borrows it.
+    pub(super) fn base_url(&self, mut realm: usize, borrowed: Option<&Document>) -> Option<String> {
+        let first = realm;
+        loop {
+            let entry = self.docs.get(realm)?.as_ref()?;
+            let mut url = entry.url();
+            if url.as_deref().is_none_or(is_local_document_url)
+                && let Some(fallback) = &entry.view.borrow().fallback_base
+            {
+                url = Some(fallback.clone());
+            }
+            match (url.as_deref(), entry.parent) {
+                (url, Some(parent)) if url.is_none_or(is_local_document_url) => realm = parent,
+                (url, _) => {
+                    let base = |document: &Document| {
+                        super::loading::document_base(document, url)
+                            .base()
+                            .map(|base| base.to_string())
+                    };
+                    return match borrowed {
+                        Some(document) if realm == first => base(document),
+                        _ => base(&*entry.document.try_borrow().ok()?),
+                    };
+                }
+            }
+        }
+    }
+    /// Records a same-document navigation of a realm's document.
+    pub(super) fn set_document_url(&mut self, realm: usize, url: String) -> anyhow::Result<()> {
+        self.entry_mut(realm)?.url = Some(url);
+        Ok(())
+    }
+    pub(super) fn entry_mut(&mut self, realm: usize) -> anyhow::Result<&mut DocEntry> {
+        self.docs
+            .get_mut(realm)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| anyhow::anyhow!("no such realm"))
+    }
+    /// The realm whose arena owns `node`.
+    pub(super) fn doc_index(&self, node: NodeId) -> anyhow::Result<usize> {
+        if node.arena() == self.top_arena {
+            return Ok(0);
+        }
+        self.arenas
+            .get(&node.arena())
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("node belongs to a discarded document"))
+    }
+    /// Adds a realm document (a child browsing context of `parent`); returns
+    /// its realm index. The realm's global is attached with `set_global`.
+    pub(super) fn add_document(
+        &mut self,
+        document: Document,
+        view: super::view::ViewState,
+        parent: usize,
+    ) -> anyhow::Result<usize> {
+        self.entry(parent)?;
+        anyhow::ensure!(
+            self.arenas.len() < self.limits.max_realms,
+            "realm limit exceeded"
+        );
+        // A child document's subresources resolve against its creator's
+        // base URL while its own URL is about:blank or about:srcdoc.
+        let mut view = view;
+        if view.fallback_base.is_none()
+            && view.inputs.url.as_deref().is_none_or(is_local_document_url)
+        {
+            view.fallback_base = self.base_url(parent, None);
+        }
+        let retired = &self.retired;
+        let free = self
+            .docs
+            .iter()
+            .enumerate()
+            .position(|(index, entry)| entry.is_none() && !retired.contains(&index));
+        let index = match free {
+            Some(index) => index,
+            None => {
+                anyhow::ensure!(self.docs.len() < MAX_REALMS, "realm limit exceeded");
+                self.docs.push(None);
+                self.docs.len() - 1
+            }
+        };
+        self.arenas.insert(document.arena_id(), index);
+        let mut entry = DocEntry::new(
+            Rc::new(RefCell::new(document)),
+            Rc::new(RefCell::new(view)),
+            Some(parent),
+        );
+        entry.loading = false;
+        self.docs[index] = Some(entry);
+        Ok(index)
+    }
+    /// Drops a realm document: one that never became a working realm (its
+    /// creation failed) or a discarded browsing context's; its index can be
+    /// reused.
+    pub(super) fn remove_document(&mut self, realm: usize) {
+        if realm == 0 {
+            return;
+        }
+        let Some(entry) = self.docs.get_mut(realm).and_then(Option::take) else {
+            return;
+        };
+        let arena = entry.document.borrow().arena_id();
+        self.arenas.remove(&arena);
+        self.retired.push(realm);
+        // Code of the old global (a kept contentWindow) no longer reaches
+        // this index, which a later browsing context may reuse.
+        if let Some(global) = &entry.global {
+            let invalid = mozjs::jsval::Int32Value(MAX_REALMS as i32);
+            // SAFETY: The global is rooted by the entry; setting a reserved
+            // slot to an int needs no context or barrier.
+            unsafe {
+                mozjs::jsapi::JS_SetReservedSlot(global.get(), super::realm::REALM_SLOT, &invalid);
+            }
+        }
+        // Handles of the document's nodes keep failing (their arena is gone)
+        // but no longer pin wrappers: the kernel drops them.
+        for (_, handle) in self.ids.remove_arena(arena) {
+            if handle != 0 && self.nodes[handle as usize - 1].arena() == arena {
+                self.discarded_handles.push(handle);
+            }
+        }
+    }
+    /// Makes the indices of discarded realms reusable once the scheduler
+    /// dropped their requests.
+    pub(super) fn release_realms(&mut self, realms: &[usize]) {
+        self.retired.retain(|realm| !realms.contains(realm));
+    }
+    /// Takes the handles of nodes whose documents were discarded.
+    pub(super) fn take_discarded(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.discarded_handles)
+    }
+    pub(super) fn set_global(&mut self, realm: usize, global: *mut JSObject) -> anyhow::Result<()> {
+        let root = RootedTraceableBox::new(Heap::default());
+        root.set(global);
+        self.entry_mut(realm)?.global = Some(root);
+        Ok(())
+    }
+    /// The layout snapshot of a realm's document (see `ObservationCache`).
+    pub(super) fn observe<T>(
+        &mut self,
+        realm: usize,
+        f: impl FnOnce(&Document, &super::observation::Snapshot) -> T,
+    ) -> anyhow::Result<T> {
+        let entry = self.entry_mut(realm)?;
+        let document = Rc::clone(&entry.document);
+        let document = document
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let snapshot = entry.observations.get(&document, &view, entry.epoch)?;
+        Ok(f(&document, snapshot))
+    }
+    /// The browsing contexts of realm `realm`'s document: (iframe, realm).
+    fn child_frames(&self, realm: usize) -> Vec<(NodeId, usize)> {
+        // Each document is painted right after its iframe's own paint, so
+        // the order of this list does not matter.
+        self.frames
+            .iter()
+            .filter(|(node, _)| self.doc_index(**node).ok() == Some(realm))
+            .map(|(node, frame)| (*node, frame.realm))
+            .collect()
+    }
+    /// The paint items of realm `realm`'s document with its own browsing
+    /// contexts composited in (nesting is bounded).
+    fn frame_paint(&mut self, realm: usize, depth: usize) -> Option<crate::render::DisplayList> {
+        // `AERO_PAINT_TIMINGS=1`: per-realm layout and display-list copy times.
+        static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let timing = *TIMING.get_or_init(|| std::env::var_os("AERO_PAINT_TIMINGS").is_some());
+        let start = std::time::Instant::now();
+        self.observe(realm, |_, _| ()).ok()?;
+        let layout = start.elapsed();
+        let mut list = self
+            .observe(realm, |document, snapshot| {
+                snapshot.display_list(document).paint_copy()
+            })
+            .ok()?;
+        if timing {
+            eprintln!(
+                "paint realm={realm} layout_us={} copy_us={} items={}",
+                layout.as_micros(),
+                (start.elapsed() - layout).as_micros(),
+                list.items.len()
+            );
+        }
+        if depth < 8 {
+            for (frame, child) in self.child_frames(realm) {
+                let content = self
+                    .observe(realm, |_, snapshot| snapshot.content_box(frame))
+                    .ok()
+                    .flatten();
+                if let Some(content) = content
+                    && let Some(painted) = self.frame_paint(child, depth + 1)
+                {
+                    list.embed(frame, &painted, content);
+                }
+            }
+        }
+        Some(list)
+    }
+    /// The realm's global (null before it was attached).
+    pub(super) fn global(&self, realm: usize) -> *mut JSObject {
+        self.docs
+            .get(realm)
+            .and_then(Option::as_ref)
+            .and_then(|entry| entry.global.as_ref())
+            .map_or(std::ptr::null_mut(), |global| global.get())
+    }
+    /// Takes the handles of nodes moved between realms since the last call.
+    pub(super) fn take_adopted(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.adopted)
+    }
+    /// The node budget left to `document`'s arena: the budget covers every
+    /// arena of the agent, so the other arenas' nodes count against it.
+    pub(super) fn node_budget(&self, document: &Document) -> usize {
+        if self.arenas.len() == 1 {
+            return self.limits.max_nodes;
+        }
+        let others: usize = self
+            .docs
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.document.try_borrow().ok())
+            .filter(|other| other.arena_id() != document.arena_id())
+            .map(|other| other.len())
+            .sum();
+        self.limits.max_nodes.saturating_sub(others)
+    }
+    /// Fails when one more node would exceed the node budget.
+    pub(super) fn reserve_node(&self, document: &Document) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            document.len() < self.node_budget(document),
+            "DOM node budget exceeded"
+        );
+        Ok(())
+    }
+    /// Charges mutation bytes against the cumulative budget.
+    pub(super) fn charge(&mut self, bytes: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            bytes
+                <= self
+                    .limits
+                    .mutation_bytes
+                    .saturating_sub(self.mutation_bytes),
+            "DOM mutation byte budget exceeded"
+        );
+        // Conservative cumulative budget: detached nodes are retained by this
+        // arena, and repeated replacements must not grow it without bound.
+        self.mutation_bytes += bytes;
+        Ok(())
+    }
+    pub(super) fn remaining_bytes(&self) -> usize {
+        self.limits
+            .mutation_bytes
+            .saturating_sub(self.mutation_bytes)
+    }
+    /// `[clientTop, clientLeft, clientWidth, clientHeight, scrollWidth,
+    /// scrollHeight]` of an element of realm `index`'s document (zeros when
+    /// it is not rendered).
+    pub(super) fn scroll_metrics_of(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+    ) -> anyhow::Result<[f32; 6]> {
+        anyhow::ensure!(
+            matches!(document.node(node).kind, NodeKind::Element(_)),
+            "not an element"
+        );
+        if document.owner_document(node) != Some(document.root) || !document.in_document(node) {
+            return Ok([0.; 6]);
+        }
+        let entry = self.entry_mut(index)?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let size = (view.inputs.width as f32, view.inputs.height as f32);
+        let snapshot = entry.observations.get(document, &view, entry.epoch)?;
+        let m = snapshot.scroll_metrics(document, node, size);
+        Ok([
+            m.client_top,
+            m.client_left,
+            m.client_width,
+            m.client_height,
+            m.scroll_width,
+            m.scroll_height,
+        ])
+    }
+    /// The axes along which an element of realm `index`'s document scrolls:
+    /// both for scroll containers (`overflow` hidden, scroll or auto on an
+    /// element other than the root, as `render` paints them), and for the
+    /// `user` only those whose `overflow` is scroll or auto.
+    fn scroll_axes(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+        user: bool,
+    ) -> anyhow::Result<(bool, bool)> {
+        if document.node(node).parent == Some(document.root) || !document.in_document(node) {
+            return Ok((false, false));
+        }
+        let entry = self.entry_mut(index)?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let snapshot = entry.observations.get(document, &view, entry.epoch)?;
+        let [x, y] =
+            ["overflow-x", "overflow-y"].map(|property| snapshot.resolved(node, "", property));
+        let container = [&x, &y]
+            .iter()
+            .any(|value| matches!(value.as_str(), "hidden" | "scroll" | "auto"));
+        let scrollable = |value: &str| container && (!user || matches!(value, "scroll" | "auto"));
+        Ok((scrollable(&x), scrollable(&y)))
+    }
+    /// The scroll position `(scrollLeft, scrollTop)` of an element of realm
+    /// `index`'s document, within its current scroll range.
+    pub(super) fn scroll_offset_of(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+    ) -> anyhow::Result<(f32, f32)> {
+        let Some(&(x, y)) = document.scroll_offsets.get(&node) else {
+            return Ok((0., 0.));
+        };
+        let (max_x, max_y) = self.scroll_range(document, index, node)?;
+        Ok((x.min(max_x), y.min(max_y)))
+    }
+    /// The largest scroll position of an element's scroll area.
+    fn scroll_range(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+    ) -> anyhow::Result<(f32, f32)> {
+        let [.., client_width, client_height, scroll_width, scroll_height] =
+            self.scroll_metrics_of(document, index, node)?;
+        let range = |scroll: f32, client: f32| (scroll.round() - client.round()).max(0.);
+        Ok((
+            range(scroll_width, client_width),
+            range(scroll_height, client_height),
+        ))
+    }
+    /// Scrolls a scroll container of realm `index`'s document to `left`,
+    /// `top` (`None` keeps an axis), clamped to its scroll range and rounded
+    /// to pixels; whether it moved. Other elements do not scroll, and the
+    /// `user` scrolls only along `overflow: scroll` or `auto` axes.
+    pub(super) fn scroll_element(
+        &mut self,
+        document: &mut Document,
+        index: usize,
+        node: NodeId,
+        left: Option<f32>,
+        top: Option<f32>,
+        user: bool,
+    ) -> anyhow::Result<bool> {
+        let (along_x, along_y) = self.scroll_axes(document, index, node, user)?;
+        let (left, top) = (left.filter(|_| along_x), top.filter(|_| along_y));
+        if left.is_none() && top.is_none() {
+            return Ok(false);
+        }
+        let (max_x, max_y) = self.scroll_range(document, index, node)?;
+        let (x0, y0) = self.scroll_offset_of(document, index, node)?;
+        let clamp = |value: f32, max: f32| {
+            if value.is_finite() {
+                value.clamp(0., max).round()
+            } else {
+                0.
+            }
+        };
+        let x = left.map_or(x0, |left| clamp(left, max_x));
+        let y = top.map_or(y0, |top| clamp(top, max_y));
+        if (x, y) == (x0, y0) {
+            return Ok(false);
+        }
+        if (x, y) == (0., 0.) {
+            document.scroll_offsets.remove(&node);
+        } else {
+            document.scroll_offsets.insert(node, (x, y));
+        }
+        self.touch();
+        Ok(true)
+    }
+    /// Scrolls realm `index`'s viewport to `y`, clamped to its scroll range
+    /// (layout is brought up to date first); returns the new offset. Only
+    /// the top-level viewport scrolls: frames do not paint a scroll offset
+    /// of their own yet, so theirs stays 0.
+    fn scroll_viewport(&mut self, index: usize, y: f32) -> anyhow::Result<f32> {
+        if index != 0 {
+            return Ok(0.);
+        }
+        let entry = self.entry(index)?;
+        let (document, view) = (Rc::clone(&entry.document), Rc::clone(&entry.view));
+        let document = document
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+        let Some(root) = document
+            .children(document.root)
+            .find(|&child| matches!(document.node(child).kind, NodeKind::Element(_)))
+        else {
+            return Ok(0.);
+        };
+        let [.., client_height, _, scroll_height] =
+            self.scroll_metrics_of(&document, index, root)?;
+        let y = if y.is_nan() { 0. } else { y };
+        let y = y.clamp(0., (scroll_height - client_height).max(0.)).round();
+        let mut view = view.borrow_mut();
+        if view.inputs.scroll_y != y {
+            view.inputs.scroll_y = y;
+            self.touch();
+        }
+        Ok(y)
+    }
+    /// The element at viewport point (`x`, `y`) of `node`, which must be
+    /// realm `index`'s document (else None); text hits report their element.
+    pub(super) fn element_from_point(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+        x: f32,
+        y: f32,
+    ) -> anyhow::Result<Option<NodeId>> {
+        if node != document.root {
+            return Ok(None);
+        }
+        let entry = self.entry_mut(index)?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let (width, height, scroll) = (
+            view.inputs.width as f32,
+            view.inputs.height as f32,
+            view.inputs.scroll_y,
+        );
+        if !(x >= 0. && y >= 0. && x < width && y < height) {
+            return Ok(None);
+        }
+        let snapshot = entry.observations.get(document, &view, entry.epoch)?;
+        let mut hit = snapshot.node_at(document, x, y, scroll, height);
+        while let Some(id) = hit
+            && !matches!(document.node(id).kind, NodeKind::Element(_))
+        {
+            hit = document.node(id).parent;
+        }
+        Ok(hit)
+    }
+    /// The client rects (border boxes in viewport coordinates) of an element.
+    pub(super) fn client_rects_of(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+    ) -> anyhow::Result<Vec<crate::render::Rect>> {
+        anyhow::ensure!(
+            matches!(document.node(node).kind, NodeKind::Element(_)),
+            "not an element"
+        );
+        let entry = self.entry_mut(index)?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let snapshot = entry.observations.get(document, &view, entry.epoch)?;
+        Ok(snapshot.rects(
+            node,
+            view.inputs.scroll_y,
+            &document.scroll_offsets,
+            view.inputs.height as f32,
+        ))
+    }
+    /// The resolved value of `property` for an element (or its `pseudo`);
+    /// layout-independent properties skip layout.
+    pub(super) fn computed_resolved(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+        pseudo: &str,
+        property: &str,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            matches!(document.node(node).kind, NodeKind::Element(_)),
+            "not an element"
+        );
+        let entry = self.entry_mut(index)?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let (observations, epoch) = (&mut entry.observations, entry.epoch);
+        Ok(if super::observation::layout_independent(property) {
+            observations
+                .styles(document, &view, epoch)?
+                .resolved(node, pseudo, property)
+        } else {
+            observations
+                .get(document, &view, epoch)?
+                .resolved(node, pseudo, property)
+        })
+    }
+    /// The offset parent and border box of `node`, an element of realm
+    /// `index`'s document; None when it has no layout box (only a realm's own
+    /// document has layout; elements of documents made by script are never
+    /// rendered).
+    pub(super) fn offset_of(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+    ) -> anyhow::Result<Option<(Option<NodeId>, crate::render::Rect)>> {
+        anyhow::ensure!(
+            matches!(document.node(node).kind, NodeKind::Element(_)),
+            "not an element"
+        );
+        if document.owner_document(node) != Some(document.root) || !document.in_document(node) {
+            return Ok(None);
+        }
+        let entry = self.entry_mut(index)?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let snapshot = entry.observations.get(document, &view, entry.epoch)?;
+        Ok(snapshot.offset(document, node))
+    }
+    /// Conservative invalidation: failed/no-op mutations may dirty a frame,
+    /// but a successful visible mutation must never be missed.
+    pub(super) fn touch(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+    /// Takes observer errors, pending delivery state, inserted script
+    /// candidates and a deferred insertion after an operation, over every
+    /// document of the agent (mutation observers are per agent).
+    pub(super) fn settle(&mut self) -> Settled {
+        let mut error = None;
+        let mut pending = false;
+        let mut reactions = false;
+        let mut frames = false;
+        for entry in self.docs.iter().flatten() {
+            let Ok(mut document) = entry.document.try_borrow_mut() else {
+                continue;
+            };
+            // Removed subtrees script cannot name (no handle) go back to the
+            // arena.
+            document.reclaim_detached(|node| self.ids.contains_key(&node));
+            if error.is_none() {
+                error = document.observers.take_error();
+            }
+            pending |= document.observers.pending() || document.slots_pending();
+            reactions |= document.reactions_pending();
+            frames |= document.frames_dirty();
+        }
+        super::bindings::set_reactions_pending(reactions);
+        let scripts = if self.pending_scripts.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.pending_scripts)
+                .into_iter()
+                .filter(|node| {
+                    self.doc_index(*node).is_ok_and(|index| {
+                        self.docs[index].as_ref().is_some_and(|entry| {
+                            entry
+                                .document
+                                .try_borrow()
+                                .is_ok_and(|document| super::loading::is_script(&document, *node))
+                        })
+                    })
+                })
+                .collect()
+        };
+        Settled {
+            error,
+            pending,
+            scripts,
+            rerun: std::mem::take(&mut self.rerun_insertion),
+            frames,
+        }
+    }
+    pub(super) fn id(&mut self, node: NodeId) -> u32 {
+        if let Some(id) = self.ids.get(node) {
+            return id;
         }
         let id = self.nodes.len() as u32 + 1;
         self.nodes.push(node);
@@ -257,11 +1336,73 @@ impl Host {
     fn optional(&mut self, node: Option<NodeId>) -> Json {
         node.map_or(Json::Null, |n| json!(self.id(n)))
     }
-    fn node(&self, id: u32) -> anyhow::Result<NodeId> {
+    pub(super) fn node(&self, id: u32) -> anyhow::Result<NodeId> {
         id.checked_sub(1)
             .and_then(|i| self.nodes.get(i as usize))
             .copied()
             .ok_or_else(|| anyhow::anyhow!("invalid node handle"))
+    }
+    /// The kind code of a node: its kind id above the realm index of its arena.
+    pub(super) fn kind_code(&self, kind: i32, node: NodeId) -> anyhow::Result<i32> {
+        anyhow::ensure!(kind < 1 << (31 - REALM_BITS), "node kind limit exceeded");
+        Ok(kind << REALM_BITS | self.doc_index(node)? as i32)
+    }
+    /// Moves `node`'s subtree from its own arena into `target` (another
+    /// realm's arena): the subtree is copied with all node state, the old one
+    /// detached, and every handle retargeted to the copy, so wrappers and
+    /// their listeners keep their identity. Observer registrations on the
+    /// moved nodes stay with the old nodes. Returns the moved node.
+    pub(super) fn move_across(
+        &mut self,
+        target: &mut Document,
+        node: NodeId,
+    ) -> anyhow::Result<NodeId> {
+        let source = Rc::clone(&self.entry(self.doc_index(node)?)?.document);
+        let mut source = source
+            .try_borrow_mut()
+            .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+        let kind = &source
+            .get(node)
+            .ok_or_else(|| anyhow::anyhow!("invalid node handle"))?
+            .kind;
+        if matches!(kind, NodeKind::Document) {
+            anyhow::bail!(DomError {
+                name: "NotSupportedError",
+                message: "documents cannot be adopted"
+            });
+        }
+        if source.shadow_data(node).is_some() {
+            anyhow::bail!(DomError {
+                name: "HierarchyRequestError",
+                message: "shadow roots cannot be adopted"
+            });
+        }
+        let (moved, pairs, bytes) = super::tree::transplant(
+            target,
+            &source,
+            node,
+            self.remaining_bytes(),
+            self.node_budget(target),
+        )?;
+        self.mutation_bytes += bytes;
+        if let Some(parent) = source.node(node).parent {
+            source.detach(node).map_err(anyhow::Error::msg)?;
+            self.pending_scripts.push(parent);
+        }
+        // The old ids keep resolving to the same handles: mutation records
+        // queued in the source document (the removal above among them) name
+        // the old nodes, and must deliver the moved wrappers.
+        for (old, new) in pairs {
+            if let Some(handle) = self.ids.get(old) {
+                self.nodes[handle as usize - 1] = new;
+                self.ids.insert(new, handle);
+                self.adopted.push(handle);
+            }
+        }
+        if !self.adopted.is_empty() {
+            super::bindings::set_adopted_pending(true);
+        }
+        Ok(moved)
     }
     fn mutation_record(&mut self, record: Mutation) -> Json {
         json!({"type": record.kind, "target": self.id(record.target),
@@ -277,60 +1418,142 @@ impl Host {
                 .push(message.chars().take(4096).collect());
         }
     }
-    fn call(&mut self, request: Request) -> anyhow::Result<Json> {
-        let shared = Rc::clone(&self.document);
-        let mut document = shared
-            .try_borrow_mut()
-            .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
-        anyhow::ensure!(
-            document.len() <= crate::parser::MAX_NODES,
-            "DOM node budget exceeded"
-        );
-        if matches!(
-            request.op.as_str(),
-            "createElement" | "createText" | "createComment" | "createFragment"
-        ) {
-            anyhow::ensure!(
-                document.len() < crate::parser::MAX_NODES,
-                "DOM node budget exceeded"
-            );
+    /// Parses `text` as a fragment in `context` and applies `change` with it
+    /// (innerHTML, outerHTML, insertAdjacentHTML), within the mutation byte
+    /// and node budgets.
+    fn apply_markup(
+        &mut self,
+        document: &mut Document,
+        change: MarkupChange,
+        context: NodeId,
+        text: &str,
+        body_context: bool,
+    ) -> anyhow::Result<()> {
+        let remaining = self
+            .limits
+            .mutation_bytes
+            .saturating_sub(self.mutation_bytes);
+        anyhow::ensure!(text.len() <= remaining, "DOM mutation byte budget exceeded");
+        let budget = self.node_budget(document);
+        let (fragment, bytes) = super::tree::parse_fragment_into(
+            document,
+            context,
+            text,
+            body_context,
+            remaining - text.len(),
+            budget,
+        )?;
+        self.mutation_bytes += bytes + text.len();
+        if matches!(change, MarkupChange::Insert { .. }) && fragment.is_none() {
+            return Ok(());
         }
-        if matches!(
-            request.op.as_str(),
-            "createElement" | "createText" | "createComment" | "setText" | "setAttribute"
-        ) {
-            let bytes: usize = request
-                .args
-                .iter()
-                .filter_map(Json::as_str)
-                .map(str::len)
-                .sum();
-            anyhow::ensure!(
-                bytes <= (16 * 1024 * 1024usize).saturating_sub(self.mutation_bytes),
-                "DOM mutation byte budget exceeded"
-            );
-            // Conservative cumulative budget: detached nodes are retained by this
-            // arena, and repeated replacements must not grow it without bound.
-            self.mutation_bytes += bytes;
+        self.revision = self.revision.saturating_add(1);
+        let changed_parent = match &change {
+            MarkupChange::Children(parent)
+            | MarkupChange::Element { parent, .. }
+            | MarkupChange::Insert { parent, .. } => *parent,
+        };
+        if let Some(fragment) = fragment {
+            document.record_created_reactions(fragment, changed_parent);
         }
-        if matches!(
-            request.op.as_str(),
-            "setText"
-                | "setAttribute"
-                | "removeAttribute"
-                | "insert"
-                | "replace"
-                | "remove"
-                | "attachShadow"
-                | "assignSlot"
-        ) {
-            // Conservative invalidation: failed/no-op mutations may dirty a frame,
-            // but a successful visible mutation must never be missed.
-            self.revision = self.revision.saturating_add(1);
+        match change {
+            MarkupChange::Children(target) => {
+                document.replace_children_with_fragment(target, fragment)
+            }
+            MarkupChange::Element { parent, element } => match fragment {
+                Some(fragment) => document.replace_node(parent, fragment, element),
+                None => document.detach(element),
+            },
+            MarkupChange::Insert { parent, before } => document
+                .insert_node(parent, fragment.expect("nonempty insertion"), before)
+                .map(|_| ()),
         }
+        .map_err(anyhow::Error::msg)?;
+        self.pending_scripts.push(changed_parent);
+        Ok(())
+    }
+
+    /// `innerHTML` setter of an element or shadow root (the typed native).
+    pub(super) fn set_inner_html(
+        &mut self,
+        document: &mut Document,
+        node: NodeId,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        let children = match &document.node(node).kind {
+            NodeKind::Element(element) => element.template.unwrap_or(node),
+            _ if document.shadow_data(node).is_some() => node,
+            _ => anyhow::bail!("not an element or shadow root"),
+        };
+        self.apply_markup(
+            document,
+            MarkupChange::Children(children),
+            node,
+            text,
+            false,
+        )
+    }
+
+    /// The custom element reactions of every realm document, flat (see the
+    /// `takeReactions` native).
+    pub(super) fn take_reaction_items(&mut self) -> anyhow::Result<Vec<super::bindings::Item>> {
+        use super::bindings::Item;
+        use crate::dom::custom::Reaction;
+        let reactions = self.each_document(|document| document.take_reactions())?;
+        super::bindings::set_reactions_pending(false);
+        let mut items = Vec::with_capacity(reactions.len() * 2);
+        let text = |value: Option<String>| value.map_or(Item::Null, Item::Str);
+        for reaction in reactions {
+            match reaction {
+                Reaction::Created(node) => {
+                    items.extend([Item::Int(0), Item::Int(self.id(node) as i32)])
+                }
+                Reaction::Connected(node) => {
+                    items.extend([Item::Int(1), Item::Int(self.id(node) as i32)])
+                }
+                Reaction::Disconnected(node) => {
+                    items.extend([Item::Int(2), Item::Int(self.id(node) as i32)])
+                }
+                Reaction::Attribute {
+                    node,
+                    local,
+                    namespace,
+                    old,
+                    value,
+                } => items.extend([
+                    Item::Int(3),
+                    Item::Int(self.id(node) as i32),
+                    Item::Str(local),
+                    text(namespace),
+                    text(old),
+                    text(value),
+                ]),
+            }
+        }
+        Ok(items)
+    }
+    /// Runs `f` on every realm document in realm order (observer delivery
+    /// spans the agent).
+    fn each_document<T>(
+        &self,
+        mut f: impl FnMut(&mut Document) -> Vec<T>,
+    ) -> anyhow::Result<Vec<T>> {
+        let mut items = Vec::new();
+        for entry in self.docs.iter().flatten() {
+            let mut document = entry
+                .document
+                .try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+            items.extend(f(&mut document));
+        }
+        Ok(items)
+    }
+    fn call(&mut self, request: &Request, realm: usize) -> anyhow::Result<Json> {
+        let limits = self.limits;
+        // Agent-wide and realm operations: no node argument.
         match request.op.as_str() {
             "viewport" => {
-                let view = self.view.borrow();
+                let view = self.entry(realm)?.view.borrow();
                 return Ok(
                     json!({"width":view.inputs.width, "height":view.inputs.height, "scrollY":view.inputs.scroll_y}),
                 );
@@ -338,17 +1561,28 @@ impl Host {
             "observerCheckpoint" => return Ok(Json::Null),
             "cssProperties" => return Ok(json!(super::cssom::properties())),
             "observerBatch" => {
+                let mut observers =
+                    self.each_document(|document| document.observers.take_batch())?;
+                observers.sort_unstable();
+                observers.dedup();
+                let slots = self.each_document(|document| document.take_signal_slots())?;
                 return Ok(
-                    json!({"observers":document.observers.take_batch(),"slots":document.take_signal_slots().into_iter().map(|slot|self.id(slot)).collect::<Vec<_>>()}),
+                    json!({"observers":observers,"slots":slots.into_iter().map(|slot|self.id(slot)).collect::<Vec<_>>()}),
                 );
             }
             "observerRecords" | "observerNotify" => {
                 let observer = request.number(0)?;
-                let records = if request.op == "observerNotify" {
-                    document.observers.notify(observer)
-                } else {
-                    document.observers.take_records(observer)
-                };
+                let notify = request.op == "observerNotify";
+                let mut records = self.each_document(|document| {
+                    if notify {
+                        document.observers.notify(observer)
+                    } else {
+                        document.observers.take_records(observer)
+                    }
+                })?;
+                // Each document's records are in order; merge them by the
+                // order they were queued in.
+                records.sort_by_key(|record| record.order);
                 return Ok(json!(
                     records
                         .into_iter()
@@ -357,7 +1591,38 @@ impl Host {
                 ));
             }
             "observerDisconnect" => {
-                document.observers.disconnect(request.number(0)?);
+                let observer = request.number(0)?;
+                self.each_document(|document| {
+                    document.observers.disconnect(observer);
+                    Vec::<()>::new()
+                })?;
+                return Ok(Json::Null);
+            }
+            "scrollViewport" => {
+                let y = request
+                    .args
+                    .first()
+                    .and_then(Json::as_f64)
+                    .ok_or_else(|| anyhow::anyhow!("expected scroll offset"))?;
+                return Ok(json!(self.scroll_viewport(realm, y as f32)?));
+            }
+            "requestNavigation" => {
+                // Only the top-level document navigates the window; child
+                // browsing contexts navigate through their iframe (iframe.js).
+                if realm == 0 {
+                    self.navigation = Some(request.text(0)?.to_owned());
+                }
+                return Ok(Json::Null);
+            }
+            "cssSupports" => {
+                let first = request.text(0)?;
+                return Ok(json!(match request.args.get(1).and_then(Json::as_str) {
+                    Some(value) => aero_style::supports_declaration(first, value),
+                    None => aero_style::supports_condition(first),
+                }));
+            }
+            "setClipboard" => {
+                self.clipboard = Some(request.text(0)?.to_owned());
                 return Ok(Json::Null);
             }
             "inputResult" => {
@@ -375,54 +1640,84 @@ impl Host {
                 self.report_error(request.text(0)?);
                 return Ok(Json::Null);
             }
-            "taskClock" => return Ok(json!(self.task_clock.now())),
-            "taskState" => {
-                let clock = request
-                    .args
-                    .first()
-                    .and_then(Json::as_f64)
-                    .ok_or_else(|| anyhow::anyhow!("expected task clock"))?;
-                let next = match request.args.get(1) {
-                    Some(Json::Null) => None,
-                    Some(value) => Some(
-                        value
-                            .as_f64()
-                            .ok_or_else(|| anyhow::anyhow!("expected timer deadline"))?,
-                    ),
-                    None => anyhow::bail!("expected timer deadline"),
-                };
-                self.task_clock.update(clock, next)?;
-                return Ok(Json::Null);
+            "document" => {
+                let root = self.entry(realm)?.document.borrow().root;
+                return Ok(json!(self.id(root)));
             }
-            "document" => return Ok(json!(self.id(document.root))),
             "currentScript" => {
-                return Ok(self.optional(self.current_script));
+                let script = self.entry(realm)?.current_script;
+                return Ok(self.optional(script));
             }
-            "createElement" => {
-                let node = document
-                    .create_html_element(request.text(0)?)
-                    .map_err(anyhow::Error::msg)?;
-                return Ok(json!(self.id(node)));
+            // CSSOM rule lists keep each rule's source text.
+            "cssRules" => return Ok(json!(super::cssom::split_rules(request.text(0)?))),
+            // A declaration block given as text (CSSStyleRule.style): applies
+            // one operation and returns the serialized block and the result.
+            "declaration" => {
+                use super::cssom::DeclarationBlock;
+                let mut block = DeclarationBlock::parse(request.text(0)?)?;
+                let value = match request.text(1)? {
+                    "get" => json!(block.value(request.text(2)?)),
+                    "priority" => json!(block.priority(request.text(2)?)),
+                    "names" => json!(block.names),
+                    "remove" => json!(block.remove(request.text(2)?)),
+                    "set" => {
+                        block.set(request.text(2)?, request.text(3)?, request.text(4)?)?;
+                        Json::Null
+                    }
+                    "text" => {
+                        block = DeclarationBlock::parse(request.text(2)?)?;
+                        Json::Null
+                    }
+                    _ => anyhow::bail!("unknown declaration operation"),
+                };
+                return Ok(json!({"text": block.serialize(), "value": value}));
             }
-            "createText" => {
-                let node = document.create(NodeKind::Text(request.text(0)?.to_owned()));
-                return Ok(json!(self.id(node)));
-            }
-            "createComment" => {
-                let node = document.create(NodeKind::Comment(request.text(0)?.to_owned()));
-                return Ok(json!(self.id(node)));
-            }
-            "createFragment" => {
-                let node = document.create(NodeKind::Fragment);
-                return Ok(json!(self.id(node)));
-            }
-            "getElementById" => {
-                let node = document.get_element_by_id(request.text(0)?);
-                return Ok(self.optional(node));
+            // Custom element reactions of every document, in order per
+            // document: [kind, element, local name, namespace, old, value].
+            "defineCustom" => {
+                let name = request.text(0)?.to_owned();
+                self.entry(realm)?
+                    .document
+                    .try_borrow_mut()
+                    .map_err(|_| anyhow::anyhow!("document is in use by parser"))?
+                    .define_custom_name(&name);
+                return Ok(Json::Null);
             }
             _ => {}
         }
         let node = self.node(request.id)?;
+        let index = self.doc_index(node)?;
+        let entry = self.entry(index)?;
+        let (shared, view_state) = (Rc::clone(&entry.document), Rc::clone(&entry.view));
+        let mut document = shared
+            .try_borrow_mut()
+            .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+        anyhow::ensure!(
+            document.len() <= limits.max_nodes,
+            "DOM node budget exceeded"
+        );
+        if matches!(request.op.as_str(), "setText" | "setAttribute") {
+            self.charge(
+                request
+                    .args
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::len)
+                    .sum(),
+            )?;
+        }
+        if matches!(
+            request.op.as_str(),
+            "setText" | "setAttribute" | "removeAttribute" | "attachShadow" | "assignSlot"
+        ) {
+            self.touch();
+        }
+        if request.op == "attachShadow" {
+            // The only one of these that leaves the document version alone
+            // (the others mutate through `get_mut`; `assign_slot` bumps it).
+            let entry = self.entry_mut(index)?;
+            entry.epoch = entry.epoch.wrapping_add(1);
+        }
         match request.op.as_str() {
             "linkHref" => {
                 let NodeKind::Element(element) = &document.node(node).kind else {
@@ -436,12 +1731,9 @@ impl Host {
                     return Ok(json!(""));
                 };
                 return Ok(json!(
-                    super::loading::document_base(
-                        &document,
-                        self.view.borrow().inputs.url.as_deref()
-                    )
-                    .resolve(href, None)
-                    .map_or_else(|| href.to_owned(), |url| url.to_string())
+                    super::loading::document_base(&document, view_state.borrow().resource_url())
+                        .resolve(href, None)
+                        .map_or_else(|| href.to_owned(), |url| url.to_string())
                 ));
             }
             "styleDisabled" => {
@@ -485,9 +1777,9 @@ impl Host {
                     let Some(src) = element.attr("src") else {
                         return Ok(json!(""));
                     };
-                    let view = self.view.borrow();
+                    let view = view_state.borrow();
                     return Ok(json!(
-                        super::loading::document_base(&document, view.inputs.url.as_deref())
+                        super::loading::document_base(&document, view.resource_url())
                             .resolve(src, None)
                             .map_or_else(|| src.to_owned(), |url| url.to_string())
                     ));
@@ -537,7 +1829,7 @@ impl Host {
                 )?;
                 anyhow::ensure!(
                     document.shadow_root(node).is_some()
-                        || document.len() < crate::parser::MAX_NODES,
+                        || document.len() < self.node_budget(&document),
                     "DOM node budget exceeded"
                 );
                 let root = document
@@ -578,7 +1870,6 @@ impl Host {
                     document.tree_root(node)
                 }))
             }
-            "isConnected" => Ok(json!(document.is_connected(node))),
             "assignedSlot" => {
                 use crate::dom::shadow::ShadowMode;
                 anyhow::ensure!(
@@ -605,12 +1896,17 @@ impl Host {
                         .ok_or_else(|| anyhow::anyhow!("expected slottables"))?
                         .iter()
                         .map(|value| {
-                            self.node(
+                            let slottable = self.node(
                                 value
                                     .as_u64()
                                     .and_then(|n| u32::try_from(n).ok())
                                     .ok_or_else(|| anyhow::anyhow!("invalid slottable handle"))?,
-                            )
+                            )?;
+                            anyhow::ensure!(
+                                document.get(slottable).is_some(),
+                                "slottable belongs to another document"
+                            );
+                            Ok(slottable)
                         })
                         .collect::<anyhow::Result<_>>()?;
                     document
@@ -658,30 +1954,163 @@ impl Host {
                 }
                 Ok(self.optional(found))
             }
-            "clientRects" | "computedNames" | "computedResolved" => {
+            // Upgrade candidates in shadow-including tree order: elements of
+            // `node`'s subtree named `name` (any defined name for null).
+            "customCandidates" => {
+                let name = request.args.first().and_then(Json::as_str);
+                let nodes = document.custom_candidates(node, name);
+                Ok(json!(
+                    nodes
+                        .into_iter()
+                        .map(|node| self.id(node))
+                        .collect::<Vec<_>>()
+                ))
+            }
+            "setAdoptedSheets" => {
+                anyhow::ensure!(
+                    matches!(document.node(node).kind, NodeKind::Document)
+                        || document.shadow_data(node).is_some(),
+                    "not a document or shadow root"
+                );
+                let sheets: Vec<std::sync::Arc<str>> = request
+                    .args
+                    .first()
+                    .and_then(Json::as_array)
+                    .ok_or_else(|| anyhow::anyhow!("expected style sheet texts"))?
+                    .iter()
+                    .map(|text| text.as_str().map(Into::into))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| anyhow::anyhow!("expected style sheet texts"))?;
+                self.charge(sheets.iter().map(|text| text.len()).sum())?;
+                document.set_adopted_sheets(node, sheets);
+                self.touch();
+                Ok(Json::Null)
+            }
+            // The source of an element's sheet: a `<style>` element's text
+            // (or its CSSOM-edited rules), a `<link>`'s loaded resource.
+            "sheetText" => {
+                let NodeKind::Element(element) = &document.node(node).kind else {
+                    anyhow::bail!("not a style sheet owner");
+                };
+                let local = &*element.name.local;
+                if local == "style" {
+                    return Ok(match document.sheet_text(node) {
+                        Some(text) => json!({"text": text, "edited": true}),
+                        None => json!({"text": document.text_content(node), "edited": false}),
+                    });
+                }
+                let edited = document.sheet_text(node).map(str::to_owned);
+                if let Some(text) = edited {
+                    return Ok(json!({"text": text, "edited": true}));
+                }
+                let Some(href) = element.attr("href") else {
+                    return Ok(json!({"text": null, "edited": false}));
+                };
+                let view = view_state.borrow();
+                let url = super::loading::document_base(&document, view.resource_url())
+                    .resolve(href, None);
+                let text = url.and_then(|url| {
+                    view.inputs
+                        .resources
+                        .iter()
+                        .find(|resource| resource.url == url.as_str())
+                        .and_then(|resource| resource.bytes.as_ref())
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                });
+                Ok(json!({"text": text, "edited": false}))
+            }
+            "setSheetText" => {
+                let text = request
+                    .args
+                    .first()
+                    .and_then(Json::as_str)
+                    .map(str::to_owned);
+                self.charge(text.as_ref().map_or(0, String::len))?;
+                document.set_sheet_text(node, text);
+                self.touch();
+                Ok(Json::Null)
+            }
+            "sheetOwners" => {
+                anyhow::ensure!(
+                    node == document.root,
+                    "only a realm's document has style sheets"
+                );
+                let owners = crate::style::stylesheet_owner_nodes(&document);
+                Ok(json!(
+                    owners
+                        .into_iter()
+                        .map(|node| self.id(node))
+                        .collect::<Vec<_>>()
+                ))
+            }
+            "scrollMetrics" => Ok(json!(self.scroll_metrics_of(&document, index, node)?)),
+            "elementFromPoint" => {
+                let number = |i: usize| {
+                    request
+                        .args
+                        .get(i)
+                        .and_then(Json::as_f64)
+                        .ok_or_else(|| anyhow::anyhow!("expected coordinates"))
+                };
+                let (x, y) = (number(0)? as f32, number(1)? as f32);
+                let hit = self.element_from_point(&document, index, node, x, y)?;
+                Ok(self.optional(hit))
+            }
+            "offset" => {
+                let Some((parent, rect)) = self.offset_of(&document, index, node)? else {
+                    return Ok(
+                        json!({"parent": null, "top": 0, "left": 0, "width": 0, "height": 0}),
+                    );
+                };
+                Ok(
+                    json!({"parent": self.optional(parent), "top": rect.y, "left": rect.x,
+                    "width": rect.width, "height": rect.height}),
+                )
+            }
+            "innerText" => {
                 anyhow::ensure!(
                     matches!(document.node(node).kind, NodeKind::Element(_)),
                     "not an element"
                 );
-                let view = self.view.borrow();
-                let snapshot = self.observations.get(&document, &view, self.revision)?;
-                if request.op == "computedNames" {
-                    Ok(json!(snapshot.names(node, request.text(0)?)))
-                } else if request.op == "computedResolved" {
-                    Ok(json!(snapshot.resolved(
-                        node,
-                        request.text(0)?,
-                        request.text(1)?
-                    )))
+                // Only a realm's own document has layout; elements of documents
+                // made by script are never rendered.
+                let rendered = document.owner_document(node) == Some(document.root)
+                    && document.in_document(node);
+                let view = view_state.borrow();
+                let snapshot = if rendered {
+                    let entry = self.entry_mut(index)?;
+                    Some(entry.observations.get(&document, &view, entry.epoch)?)
                 } else {
-                    Ok(json!(
-                        snapshot
-                            .rects(node, view.inputs.scroll_y, view.inputs.height as f32)
-                            .into_iter()
-                            .map(super::observation::rect_json)
-                            .collect::<Vec<_>>()
-                    ))
-                }
+                    None
+                };
+                Ok(json!(
+                    snapshot
+                        .and_then(|snapshot| snapshot.inner_text(&document, node))
+                        .unwrap_or_else(|| document.text_content(node))
+                ))
+            }
+            "computedResolved" => Ok(json!(self.computed_resolved(
+                &document,
+                index,
+                node,
+                request.text(0)?,
+                request.text(1)?
+            )?)),
+            "clientRects" => Ok(json!(
+                self.client_rects_of(&document, index, node)?
+                    .into_iter()
+                    .map(super::observation::rect_json)
+                    .collect::<Vec<_>>()
+            )),
+            "computedNames" => {
+                anyhow::ensure!(
+                    matches!(document.node(node).kind, NodeKind::Element(_)),
+                    "not an element"
+                );
+                let view = view_state.borrow();
+                let entry = self.entry_mut(index)?;
+                let styles = entry.observations.styles(&document, &view, entry.epoch)?;
+                Ok(json!(styles.names(node, request.text(0)?)))
             }
             "innerHTML" | "outerHTML" | "adjacentHTML" => {
                 if request.args.is_empty() && request.op != "adjacentHTML" {
@@ -754,116 +2183,21 @@ impl Host {
                         )
                     }
                 };
-                let remaining = (16 * 1024 * 1024usize).saturating_sub(self.mutation_bytes);
-                anyhow::ensure!(text.len() <= remaining, "DOM mutation byte budget exceeded");
-                let (parsed, fragment) = if body_context {
-                    crate::parser::parse_fragment_context(&document, context, text, true)?
-                } else {
-                    crate::parser::parse_fragment(&document, context, text)?
-                };
-                let (fragment, bytes) = if parsed.node(fragment).first_child.is_none() {
-                    (None, 0)
-                } else {
-                    let (fragment, bytes) = super::tree::import_fragment(
-                        &mut document,
-                        &parsed,
-                        fragment,
-                        remaining - text.len(),
-                    )?;
-                    (Some(fragment), bytes)
-                };
-                self.mutation_bytes += bytes + text.len();
-                if matches!(change, MarkupChange::Insert { .. }) && fragment.is_none() {
-                    return Ok(Json::Null);
-                }
-                self.revision = self.revision.saturating_add(1);
-                let changed_parent = match &change {
-                    MarkupChange::Children(parent)
-                    | MarkupChange::Element { parent, .. }
-                    | MarkupChange::Insert { parent, .. } => *parent,
-                };
-                match change {
-                    MarkupChange::Children(target) => {
-                        document.replace_children_with_fragment(target, fragment)
-                    }
-                    MarkupChange::Element { parent, element } => match fragment {
-                        Some(fragment) => document.replace_node(parent, fragment, element),
-                        None => document.detach(element),
-                    },
-                    MarkupChange::Insert { parent, before } => document
-                        .insert_node(parent, fragment.expect("nonempty insertion"), before)
-                        .map(|_| ()),
-                }
-                .map_err(anyhow::Error::msg)?;
-                self.pending_scripts.push(changed_parent);
+                self.apply_markup(&mut document, change, context, text, body_context)?;
                 Ok(Json::Null)
             }
             "cssGet" | "cssSet" | "cssRemove" | "cssText" | "cssNames" | "cssPriority" => {
-                let NodeKind::Element(element) = &document.node(node).kind else {
-                    anyhow::bail!("not an element");
+                use super::bindings::CssOp;
+                let op = match request.op.as_str() {
+                    "cssGet" => CssOp::Get(request.text(0)?),
+                    "cssPriority" => CssOp::Priority(request.text(0)?),
+                    "cssNames" => CssOp::Names,
+                    "cssRemove" => CssOp::Remove(request.text(0)?),
+                    "cssSet" => CssOp::Set(request.text(0)?, request.text(1)?, request.text(2)?),
+                    _ if request.args.is_empty() => CssOp::Text(None),
+                    _ => CssOp::Text(Some(request.text(0)?)),
                 };
-                let block = element.inline_style.clone().map_or_else(
-                    || super::cssom::DeclarationBlock::parse(element.attr("style").unwrap_or("")),
-                    Ok,
-                )?;
-                let mut next = block.clone();
-                let mut force_update = false;
-                let result = match request.op.as_str() {
-                    "cssGet" => json!(block.value(request.text(0)?)),
-                    "cssPriority" => json!(block.priority(request.text(0)?)),
-                    "cssNames" => json!(block.names),
-                    "cssRemove" => json!(next.remove(request.text(0)?)),
-                    "cssSet" => {
-                        next.set(request.text(0)?, request.text(1)?, request.text(2)?)?;
-                        Json::Null
-                    }
-                    "cssText" if request.args.is_empty() => json!(block.serialize()),
-                    "cssText" => {
-                        next = super::cssom::DeclarationBlock::parse(request.text(0)?)?;
-                        force_update = true;
-                        Json::Null
-                    }
-                    _ => unreachable!(),
-                };
-                if force_update || next != block {
-                    let css = next.serialize();
-                    // Pending shorthand values can be retained in the native
-                    // block while disappearing from attribute serialization.
-                    let bytes = css.len()
-                        + request
-                            .args
-                            .iter()
-                            .filter_map(Json::as_str)
-                            .map(str::len)
-                            .sum::<usize>();
-                    anyhow::ensure!(
-                        bytes <= (16 * 1024 * 1024usize).saturating_sub(self.mutation_bytes),
-                        "DOM mutation byte budget exceeded"
-                    );
-                    self.mutation_bytes += bytes;
-                    document
-                        .set_attribute(node, "style", &css)
-                        .map_err(anyhow::Error::msg)?;
-                    self.revision = self.revision.saturating_add(1);
-                    let NodeKind::Element(element) =
-                        &mut document.get_mut(node).expect("owned element").kind
-                    else {
-                        unreachable!();
-                    };
-                    element.inline_style = Some(next);
-                } else {
-                    // Cache parser output on first access. It must remain native
-                    // after attribute serialization loses pending substitutions.
-                    let NodeKind::Element(element) =
-                        &mut document.get_mut(node).expect("owned element").kind
-                    else {
-                        unreachable!();
-                    };
-                    if element.inline_style.is_none() {
-                        element.inline_style = Some(block);
-                    }
-                }
-                Ok(result)
+                self.css(&mut document, node, op)
             }
             "observe" => {
                 let options: ObserverOptions = serde_json::from_value(
@@ -879,11 +2213,6 @@ impl Host {
                     .map_err(anyhow::Error::msg)?;
                 Ok(Json::Null)
             }
-            "ownerDocument" => Ok(if node == document.root {
-                Json::Null
-            } else {
-                json!(self.id(document.root))
-            }),
             "templateContent" => {
                 let NodeKind::Element(e) = &document.node(node).kind else {
                     anyhow::bail!("not a template");
@@ -902,140 +2231,47 @@ impl Host {
                     .first()
                     .and_then(Json::as_bool)
                     .ok_or_else(|| anyhow::anyhow!("expected clone depth"))?;
+                let budget = self.node_budget(&document);
                 let (cloned, bytes) = super::tree::clone_node(
                     &mut document,
                     node,
                     deep,
-                    (16 * 1024 * 1024usize).saturating_sub(self.mutation_bytes),
+                    limits.mutation_bytes.saturating_sub(self.mutation_bytes),
+                    budget,
                 )?;
                 self.mutation_bytes += bytes;
+                if let Some(owner) = document.owner_document(node)
+                    && owner != document.root
+                {
+                    document.adopt_into(cloned, owner);
+                }
                 Ok(json!(self.id(cloned)))
             }
-            "describe" => {
-                let n = document.node(node);
-                let (kind, name) = match &n.kind {
-                    NodeKind::Document => (9, "#document".to_owned()),
-                    NodeKind::Fragment => (11, "#document-fragment".to_owned()),
-                    NodeKind::Element(e) => (
-                        1,
-                        if e.name.ns == html5ever::ns!(html) {
-                            e.name.local.to_ascii_uppercase().to_string()
-                        } else {
-                            e.name.prefix.as_ref().map_or_else(
-                                || e.name.local.to_string(),
-                                |prefix| format!("{prefix}:{}", e.name.local),
-                            )
-                        },
-                    ),
-                    NodeKind::Text(_) => (3, "#text".to_owned()),
-                    NodeKind::Comment(_) => (8, "#comment".to_owned()),
-                    NodeKind::Doctype { name, .. } => (10, name.clone()),
-                    NodeKind::ProcessingInstruction { target, .. } => (7, target.clone()),
-                };
-                let (namespace, local, prefix, template) = match &n.kind {
-                    NodeKind::Element(e) => (
-                        Some(e.name.ns.to_string()),
-                        Some(e.name.local.to_string()),
-                        e.name.prefix.as_ref().map(ToString::to_string),
-                        e.template.is_some(),
-                    ),
-                    _ => (None, None, None, false),
-                };
-                Ok(
-                    json!({"type": kind, "name": name, "namespace": namespace, "local": local, "prefix": prefix, "template": template, "shadow":document.shadow_data(node).is_some(),"slot":document.is_slot(node),"script":super::loading::is_script(&document,node)}),
-                )
-            }
-            "parent" => Ok(self.optional(document.node(node).parent)),
-            "navigation" => {
-                let n = document.node(node);
-                let candidate = match request.text(0)? {
-                    "first" => n.first_child,
-                    "last" => n.last_child,
-                    "next" => n.next_sibling,
-                    "previous" => n.previous_sibling,
-                    _ => anyhow::bail!("unknown navigation direction"),
-                };
-                Ok(self.optional(candidate))
-            }
-            "collection" | "collectionNames" => {
+            "collectionNames" => {
                 let members = super::collections::members(
                     &document,
                     node,
                     request.text(0)?,
                     request.text(1)?,
                 )?;
-                if request.op == "collectionNames" {
-                    Ok(json!(
-                        super::collections::names(&document, &members)
-                            .into_iter()
-                            .map(|(name, node)| (name, self.id(node)))
-                            .collect::<Vec<_>>()
-                    ))
-                } else {
-                    Ok(json!(
-                        members
-                            .into_iter()
-                            .map(|node| self.id(node))
-                            .collect::<Vec<_>>()
-                    ))
-                }
-            }
-            "children" => {
-                let children: Vec<_> = document.children(node).collect();
                 Ok(json!(
-                    children.into_iter().map(|c| self.id(c)).collect::<Vec<_>>()
+                    super::collections::names(&document, &members)
+                        .into_iter()
+                        .map(|(name, node)| (name, self.id(node)))
+                        .collect::<Vec<_>>()
                 ))
             }
-            "text" => match &document.node(node).kind {
-                NodeKind::Document | NodeKind::Doctype { .. } => Ok(Json::Null),
-                NodeKind::Comment(t) | NodeKind::Text(t) => Ok(json!(t)),
-                NodeKind::ProcessingInstruction { data, .. } => Ok(json!(data)),
-                _ => Ok(json!(document.text_content(node))),
-            },
             "setText" => {
-                if !request.text(0)?.is_empty()
-                    && matches!(
-                        document.node(node).kind,
-                        NodeKind::Element(_) | NodeKind::Fragment
-                    )
-                {
-                    anyhow::ensure!(
-                        document.len() < crate::parser::MAX_NODES,
-                        "DOM node budget exceeded"
-                    );
-                }
-                document
-                    .set_text_content(node, request.text(0)?)
-                    .map_err(anyhow::Error::msg)?;
-                self.pending_scripts.push(node);
-                if matches!(
-                    document.node(node).kind,
-                    NodeKind::Text(_) | NodeKind::Comment(_)
-                ) && let Some(parent) = document.node(node).parent
-                {
-                    self.pending_scripts.push(parent);
-                }
+                self.set_text(&mut document, node, request.text(0)?)?;
                 Ok(Json::Null)
             }
-            "getAttribute" => {
-                let NodeKind::Element(e) = &document.node(node).kind else {
-                    anyhow::bail!("not an element")
-                };
-                let name = request.text(0)?;
-                let normalized = if e.name.ns == html5ever::ns!(html) {
-                    name.to_ascii_lowercase()
-                } else {
-                    name.to_owned()
-                };
-                Ok(json!(e.attr(&normalized)))
-            }
+            "getAttribute" => Ok(json!(super::bindings::attribute(
+                &document,
+                node,
+                request.text(0)?
+            )?)),
             "setAttribute" => {
-                document
-                    .set_attribute(node, request.text(0)?, request.text(1)?)
-                    .map_err(anyhow::Error::msg)?;
-                if request.text(0)?.eq_ignore_ascii_case("src") {
-                    self.pending_scripts.push(node);
-                }
+                self.set_attribute(&mut document, node, request.text(0)?, request.text(1)?)?;
                 Ok(Json::Null)
             }
             "removeAttribute" => {
@@ -1043,158 +2279,6 @@ impl Host {
                     .remove_attribute(node, request.text(0)?)
                     .map_err(anyhow::Error::msg)?;
                 Ok(Json::Null)
-            }
-            "insert" | "replace" => {
-                anyhow::ensure!(
-                    matches!(
-                        document.node(node).kind,
-                        NodeKind::Element(_) | NodeKind::Fragment
-                    ),
-                    "experimental insertion requires an element or fragment parent"
-                );
-                let child = self.node(request.number(0)?)?;
-                anyhow::ensure!(
-                    !matches!(
-                        document.node(child).kind,
-                        NodeKind::Document | NodeKind::Doctype { .. }
-                    ),
-                    "invalid child type"
-                );
-                let before = if request.args.get(1).is_none_or(Json::is_null) {
-                    None
-                } else {
-                    Some(self.node(request.number(1)?)?)
-                };
-                // Validate the reference and the entire ancestry before any fragment
-                // children are moved, so a rejected operation stays atomic.
-                if let Some(before) = before {
-                    anyhow::ensure!(
-                        document.node(before).parent == Some(node),
-                        "reference is not a child"
-                    );
-                }
-                let replaced = if request.op == "replace" {
-                    Some(before.ok_or_else(|| anyhow::anyhow!("replacement requires a child"))?)
-                } else {
-                    None
-                };
-                let mut ancestor = Some(node);
-                while let Some(id) = ancestor {
-                    if id == child {
-                        anyhow::bail!(DomError {
-                            name: "HierarchyRequestError",
-                            message: "insertion would create a cycle"
-                        });
-                    }
-                    ancestor = document.shadow_including_parent(id);
-                }
-                // Removing a child can synchronously prepare its old parent script.
-                // Resume insertion only after that script ran, with no native borrow.
-                if !matches!(document.node(child).kind, NodeKind::Fragment)
-                    && before != Some(child)
-                    && let Some(parent) = document.node(child).parent
-                    && super::loading::is_script(&document, parent)
-                    && document.is_connected(parent)
-                    && matches!(&document.node(parent).kind,NodeKind::Element(element) if !element.script.started && !element.script.parser_inserted)
-                {
-                    document.detach(child).map_err(anyhow::Error::msg)?;
-                    self.pending_scripts.push(parent);
-                    self.pending_insertion = Some(request);
-                    return Ok(Json::Null);
-                }
-                let roots = if matches!(document.node(child).kind, NodeKind::Fragment) {
-                    document.children(child).collect::<Vec<_>>()
-                } else {
-                    vec![child]
-                };
-                let inserted = super::loading::inserted_scripts(&document, &roots);
-                let old_parents = roots
-                    .iter()
-                    .filter_map(|child| document.node(*child).parent)
-                    .collect::<Vec<_>>();
-                if let Some(old) = replaced {
-                    document
-                        .replace_node(node, child, old)
-                        .map_err(anyhow::Error::msg)?;
-                    self.pending_scripts.extend(old_parents);
-                    self.pending_scripts.push(node);
-                    self.pending_scripts.extend(inserted);
-                    Ok(json!(self.id(old)))
-                } else {
-                    document
-                        .insert_node(node, child, before)
-                        .map_err(anyhow::Error::msg)?;
-                    self.pending_scripts.extend(old_parents);
-                    self.pending_scripts.push(node);
-                    self.pending_scripts.extend(inserted);
-                    Ok(json!(self.id(child)))
-                }
-            }
-            "remove" => {
-                let child = self.node(request.number(0)?)?;
-                anyhow::ensure!(
-                    document.node(child).parent == Some(node),
-                    "node is not a child"
-                );
-                document.detach(child).map_err(anyhow::Error::msg)?;
-                self.pending_scripts.push(node);
-                Ok(json!(self.id(child)))
-            }
-            "query" => {
-                use aero_style::selector::{MatchContext, parse_selector_list_str};
-                let selectors = parse_selector_list_str(request.text(0)?)
-                    .ok_or_else(|| anyhow::anyhow!("unsupported or invalid selector"))?;
-                let context = MatchContext {
-                    quirks: matches!(document.quirks, html5ever::interface::QuirksMode::Quirks),
-                };
-                let mut pending: Vec<_> = document.children(node).collect();
-                pending.reverse();
-                let mut matches = Vec::new();
-                while let Some(id) = pending.pop() {
-                    if let Some(element) = DomElement::new(&document, id)
-                        && selectors.iter().any(|s| s.matches(element, &context))
-                    {
-                        matches.push(id);
-                    }
-                    let mut child = document.node(id).last_child;
-                    while let Some(id) = child {
-                        pending.push(id);
-                        child = document.node(id).previous_sibling;
-                    }
-                }
-                Ok(json!(
-                    matches.into_iter().map(|n| self.id(n)).collect::<Vec<_>>()
-                ))
-            }
-            "matches" | "closest" => {
-                use aero_style::selector::{MatchContext, parse_selector_list_str};
-                let selectors = parse_selector_list_str(request.text(0)?)
-                    .ok_or_else(|| anyhow::anyhow!("unsupported or invalid selector"))?;
-                let context = MatchContext {
-                    quirks: matches!(document.quirks, html5ever::interface::QuirksMode::Quirks),
-                };
-                let mut candidate = Some(node);
-                while let Some(current) = candidate {
-                    let Some(element) = DomElement::new(&document, current) else {
-                        break;
-                    };
-                    if selectors.iter().any(|s| s.matches(element, &context)) {
-                        return Ok(if request.op == "matches" {
-                            json!(true)
-                        } else {
-                            json!(self.id(current))
-                        });
-                    }
-                    if request.op == "matches" {
-                        break;
-                    }
-                    candidate = document.node(current).parent;
-                }
-                Ok(if request.op == "matches" {
-                    json!(false)
-                } else {
-                    Json::Null
-                })
             }
             _ => anyhow::bail!("unknown DOM operation"),
         }
@@ -1213,6 +2297,7 @@ pub(super) unsafe extern "C" fn dispatch(
         };
         let mut cx = JSContext::from_ptr(raw);
         let args = CallArgs::from_vp(vp, argc);
+        let realm = current_realm(raw.as_ptr());
         if argc != 1 {
             mozjs::error::throw_type_error(&mut cx, c"host call needs one request");
             return false;
@@ -1223,176 +2308,335 @@ pub(super) unsafe extern "C" fn dispatch(
         };
         // Conversion may invoke JS; take the DOM borrow only after it completes,
         // and release it before allocating the return string or reporting errors.
-        let initial = (|| -> anyhow::Result<Request> {
-            anyhow::ensure!(text.len() <= crate::parser::MAX_HTML_BYTES, "DOM operation exceeds size limit");
+        let request = (|| -> anyhow::Result<Request> {
+            anyhow::ensure!(
+                text.len() <= limits().script_bytes,
+                "DOM operation exceeds size limit"
+            );
             Ok(serde_json::from_str(&text)?)
         })();
-        let mut next = initial;
+        if std::env::var_os("AERO_TRACE_CALLS").is_some()
+            && let Ok(request) = &request
+        {
+            eprintln!("aero-call {}", request.op);
+        }
         loop {
-            let result = next.and_then(|request| HOST.with(|h| {
-                let mut binding = h.try_borrow_mut().map_err(|_|anyhow::anyhow!("reentrant DOM borrow"))?;
-                let host = binding.as_mut().ok_or_else(||anyhow::anyhow!("no active document"))?;
-                let result = host.call(request);
-                let mut document = host.document.borrow_mut();
-                let observer_error = document.observers.take_error();
-                let pending = document.observers.pending() || document.slots_pending();
-                let scripts = std::mem::take(&mut host.pending_scripts).into_iter()
-                    .filter(|node|super::loading::is_script(&document,*node)).collect::<Vec<_>>();
-                let continuation = host.pending_insertion.take();
-                if let Some(error) = observer_error {anyhow::bail!(error);}
-                Ok((result?, pending, scripts, continuation))
-            }));
-            let mut scripts = Vec::new();
-            let mut continuation = None;
-            let mut schedule_before_scripts = false;
+            let result = request
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error}"))
+                .and_then(|request| {
+                    with_agent(|agent| {
+                        let result = agent.call(request, realm);
+                        let settled = agent.settle();
+                        Ok((settled.check(result), settled))
+                    })
+                });
+            let mut settled = None;
             let response = match result {
-                Ok((result, pending, candidates, insertion)) => {
-                    schedule_before_scripts = pending && !candidates.is_empty();
-                    scripts = candidates; continuation = insertion;
-                    json!({"value":result,"mutationPending":pending})
-                },
-                Err(error) => json!({"error":error.to_string(),"exception":error.downcast_ref::<DomError>().map(|error|error.name),
-                    "mutationPending":HOST.with(|h|h.borrow().as_ref().is_some_and(|host|{
-                        let document=host.document.borrow();document.observers.pending() || document.slots_pending()
-                    }))}),
-            }.to_string();
-            let chars:Vec<u16> = response.encode_utf16().collect();
-            rooted!(&in(cx) let string = JS_NewUCStringCopyN(&mut cx,chars.as_ptr(),chars.len()));
-            if string.get().is_null() {return false;}
-            args.rval().set(StringValue(&*string.get()));
-            // Return storage is rooted and every TLS/DOM borrow ended before JS.
-            if schedule_before_scripts {
-                rooted!(&in(cx) let global = mozjs::jsapi::CurrentGlobalOrNull(cx.raw_cx()));
-                rooted!(&in(cx) let mut value = UndefinedValue());
-                let options = mozjs::rust::CompileOptionsWrapper::new(&cx,c"aero-script-checkpoint.js".to_owned(),1);
-                if mozjs::rust::evaluate_script(&mut cx,global.handle(),
-                    "globalThis[Symbol.for('aero.observers')].flush()",value.handle_mut(),options).is_err() {return false;}
+                Ok((Ok(result), outcome)) => {
+                    let response = json!({"value":result,"mutationPending":outcome.pending});
+                    settled = Some(outcome);
+                    response
+                }
+                Ok((Err(error), outcome)) => error_response(&error, outcome.pending),
+                Err(error) => error_response(&error, delivery_pending()),
             }
-            execute_inserted_scripts(&mut cx,scripts);
-            let Some(request) = continuation else {break;};
-            next = Ok(request);
+            .to_string();
+            let chars = super::bindings::encode_utf16(&response);
+            rooted!(&in(cx) let string = JS_NewUCStringCopyN(&mut cx,chars.as_ptr(),chars.len()));
+            if string.get().is_null() {
+                return false;
+            }
+            args.rval().set(StringValue(&*string.get()));
+            let Some(Settled {
+                pending,
+                scripts,
+                rerun,
+                frames,
+                ..
+            }) = settled
+            else {
+                break;
+            };
+            // Return storage is rooted and every TLS/DOM borrow ended before JS.
+            if !after_mutation(&mut cx, pending, scripts, frames) {
+                return false;
+            }
+            if !rerun {
+                break;
+            }
         }
         true
     }))
     .unwrap_or(false)
 }
 
+/// Whether any document has observer or slotchange delivery pending.
+pub(super) fn delivery_pending() -> bool {
+    AGENT.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|agent| {
+            agent.docs.iter().flatten().any(|entry| {
+                entry
+                    .document
+                    .try_borrow()
+                    .is_ok_and(|document| document.observers.pending() || document.slots_pending())
+            })
+        })
+    })
+}
+
+fn error_response(error: &anyhow::Error, pending: bool) -> Json {
+    json!({"error":error.to_string(),"exception":error.downcast_ref::<DomError>().map(|error|error.name),"mutationPending":pending})
+}
+
+/// Shared post-mutation path for the JSON and native bridges, run after the
+/// return value is stored and every borrow ended: browsing contexts of
+/// connected and disconnected iframes (with their synchronous about:blank
+/// loads), then deliver observer records before inserted scripts run (when
+/// both are pending), then run the scripts. False when the VM failed and an
+/// exception or interruption is pending.
+pub(super) fn after_mutation(
+    cx: &mut JSContext,
+    pending: bool,
+    scripts: Vec<NodeId>,
+    frames: bool,
+) -> bool {
+    if frames && !super::browsing_context::update(cx) {
+        return false;
+    }
+    if pending && !scripts.is_empty() {
+        // SAFETY: Called by the owning VM thread inside an active realm with no
+        // native borrow held; the result value is rooted.
+        unsafe {
+            rooted!(&in(cx) let global = mozjs::jsapi::CurrentGlobalOrNull(cx.raw_cx()));
+            rooted!(&in(cx) let mut value = UndefinedValue());
+            let options = mozjs::rust::CompileOptionsWrapper::new(
+                cx,
+                c"aero-script-checkpoint.js".to_owned(),
+                1,
+            );
+            if mozjs::rust::evaluate_script(
+                cx,
+                global.handle(),
+                "globalThis[Symbol.for('aero.observers')].flush()",
+                value.handle_mut(),
+                options,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+    }
+    execute_inserted_scripts(cx, scripts);
+    true
+}
+
 struct DynamicScriptGuard {
+    realm: usize,
     previous: Option<NodeId>,
 }
 impl Drop for DynamicScriptGuard {
     fn drop(&mut self) {
-        HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                host.current_script = self.previous;
-                host.dynamic_depth -= 1;
+        AGENT.with(|slot| {
+            if let Some(agent) = slot.borrow_mut().as_mut() {
+                if let Ok(entry) = agent.entry_mut(self.realm) {
+                    entry.current_script = self.previous;
+                }
+                agent.dynamic_depth -= 1;
             }
         });
     }
 }
 
+/// Prepares and runs inserted script elements, each in the realm of its own
+/// document (a parent can insert scripts into a child realm's document).
 fn execute_inserted_scripts(cx: &mut JSContext, candidates: Vec<NodeId>) {
-    use super::loading::{MAX_SCRIPT_BYTES, Prepared};
-    use mozjs::rust::{CompileOptionsWrapper, evaluate_script};
+    use super::loading::Prepared;
+    use mozjs::rust::CompileOptionsWrapper;
     for node in candidates {
-        let source = HOST.with(|slot| {
+        let source = AGENT.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let host = slot.as_mut()?;
-            let prepared = super::loading::prepare(&mut host.document.borrow_mut(), node, false)?;
+            let agent = slot.as_mut()?;
+            let realm = agent.doc_index(node).ok()?;
+            let limits = agent.limits;
+            let allow_async = agent.allow_async;
+            let entry = agent.entry_mut(realm).ok()?;
+            let prepared = super::loading::prepare(&mut entry.document.borrow_mut(), node, false)?;
             let source = match prepared {
                 Prepared::Inline(source) => source,
+                Prepared::Module {
+                    src,
+                    code,
+                    line,
+                    asynchronous,
+                    integrity,
+                } => {
+                    if entry.external_count >= limits.script_resources {
+                        agent.report_error("external script count exceeds limit");
+                        return None;
+                    }
+                    let resources = super::loading::document_base(
+                        &entry.document.borrow(),
+                        entry.view.borrow().resource_url(),
+                    );
+                    let root = match src {
+                        Some(src) => super::loading::ModuleRoot::Url(
+                            resources.resolve(&src, None).map(|url| url.to_string()),
+                        ),
+                        None => super::loading::ModuleRoot::Inline {
+                            code,
+                            line,
+                            base: resources
+                                .base()
+                                .map_or_else(|| "about:blank".into(), |url| url.to_string()),
+                        },
+                    };
+                    entry.external_count += 1;
+                    // Module graphs of every realm are driven by the session
+                    // (the module maps are per realm), so the request joins
+                    // the top-level queue.
+                    agent
+                        .top_mut()
+                        .external_scripts
+                        .push_back(super::loading::ExternalRequest {
+                            node,
+                            url: None,
+                            asynchronous,
+                            fetch: super::loading::Fetch {
+                                integrity,
+                                charset: None,
+                            },
+                            module: Some((realm, root)),
+                        });
+                    return None;
+                }
+                Prepared::ImportMap { code, external } => {
+                    let result = if external {
+                        Err("external import maps are not supported".to_owned())
+                    } else {
+                        let base = super::loading::document_base(
+                            &entry.document.borrow(),
+                            entry.view.borrow().resource_url(),
+                        )
+                        .base()
+                        .map(|url| url.to_string());
+                        super::modules::register_import_map(realm, base.as_deref(), &code)
+                    };
+                    if let Err(error) = result {
+                        agent.report_error(&error);
+                    }
+                    return None;
+                }
                 Prepared::External {
                     src,
                     asynchronous,
-                    integrity,
+                    fetch,
                     ..
                 } => {
-                    if asynchronous && !host.allow_async {
-                        host.report_error(
+                    if asynchronous && !allow_async {
+                        agent.report_error(
                             "dynamic async external script loading is not implemented",
                         );
                         return None;
                     }
-                    if integrity {
-                        host.report_error("script integrity verification is not implemented");
-                        return None;
-                    }
-                    if host.external_count >= super::loading::MAX_SCRIPT_RESOURCES {
-                        host.report_error("external script count exceeds limit");
+                    if entry.external_count >= limits.script_resources {
+                        agent.report_error("external script count exceeds limit");
                         return None;
                     }
                     let url = if src.trim().is_empty() {
                         None
                     } else {
                         super::loading::document_base(
-                            &host.document.borrow(),
-                            host.view.borrow().inputs.url.as_deref(),
+                            &entry.document.borrow(),
+                            entry.view.borrow().resource_url(),
                         )
                         .resolve(&src, None)
                         .map(|url| url.to_string())
                     };
-                    host.external_count += 1;
-                    host.external_scripts
+                    // Child realm loads are queued on their own document; the
+                    // session drives the top-level document's queue.
+                    entry.external_count += 1;
+                    entry
+                        .external_scripts
                         .push_back(super::loading::ExternalRequest {
                             node,
                             url,
                             asynchronous,
+                            fetch,
+                            module: None,
                         });
                     return None;
                 }
-                Prepared::Unsupported(error) => {
-                    host.report_error(error);
-                    return None;
-                }
             };
-            if host.dynamic_depth >= 64 {
-                host.report_error("dynamic script nesting limit exceeded");
+            if agent.dynamic_depth >= 64 {
+                agent.report_error("dynamic script nesting limit exceeded");
                 return None;
             }
-            if source.code.len() > crate::parser::MAX_HTML_BYTES
-                || source.code.len() > MAX_SCRIPT_BYTES.saturating_sub(host.dynamic_bytes)
+            if source.code.len() > limits.script_bytes
+                || source.code.len()
+                    > limits
+                        .total_script_bytes
+                        .saturating_sub(agent.dynamic_bytes)
             {
-                host.report_error("dynamic script byte budget exceeded");
+                agent.report_error("dynamic script byte budget exceeded");
                 return None;
             }
-            host.dynamic_bytes += source.code.len();
-            host.dynamic_depth += 1;
+            agent.dynamic_bytes += source.code.len();
+            agent.dynamic_depth += 1;
+            let global = agent.global(realm);
+            let entry = agent.entry_mut(realm).ok()?;
             let guard = DynamicScriptGuard {
-                previous: host.current_script,
+                realm,
+                previous: entry.current_script,
             };
-            host.current_script = {
-                let document = host.document.borrow();
+            entry.current_script = {
+                let document = entry.document.borrow();
                 document
                     .tree_root(node)
                     .filter(|root| document.shadow_data(*root).is_none())
                     .map(|_| node)
             };
-            Some((source, guard))
+            Some((source, guard, global))
         });
-        let Some((source, guard)) = source else {
+        let Some((source, guard, global)) = source else {
             continue;
         };
         // SAFETY: Called by the owning VM thread with an active script realm. All
         // native borrows ended before evaluation, and every VM value is rooted.
-        let failed = unsafe {
-            rooted!(&in(cx) let global = mozjs::jsapi::CurrentGlobalOrNull(cx.raw_cx()));
+        let error = unsafe {
+            let global = if global.is_null() {
+                mozjs::jsapi::CurrentGlobalOrNull(cx.raw_cx())
+            } else {
+                global
+            };
+            rooted!(&in(cx) let global = global);
             rooted!(&in(cx) let mut value = UndefinedValue());
-            let options = CompileOptionsWrapper::new(cx, c"aero-dynamic-script.js".to_owned(), 1);
-            evaluate_script(
+            let (name, line) = source.origin(document_url);
+            let name =
+                std::ffi::CString::new(name.replace('\0', "%00")).expect("NUL bytes replaced");
+            let options = CompileOptionsWrapper::new(cx, name, line);
+            super::modules::evaluate_classic(
                 cx,
                 global.handle(),
                 &source.code,
                 value.handle_mut(),
                 options,
+                source.name.as_deref(),
             )
             .is_err()
+            .then(|| {
+                let mut realm = AutoRealm::new_from_handle(cx, global.handle());
+                let (_, cx) = realm.global_and_reborrow();
+                report_exception(cx)
+            })
+            .flatten()
         };
         drop(guard);
-        if failed {
-            let error = take_exception(cx);
-            HOST.with(|slot| {
-                if let Some(host) = slot.borrow_mut().as_mut() {
-                    host.report_error(&error)
+        if let Some(error) = error {
+            AGENT.with(|slot| {
+                if let Some(agent) = slot.borrow_mut().as_mut() {
+                    agent.report_error(&error)
                 }
             });
         }
@@ -1401,50 +2645,217 @@ fn execute_inserted_scripts(cx: &mut JSContext, candidates: Vec<NodeId>) {
     }
 }
 
+/// Clears the pending exception and describes it as `message (file:line:col)`
+/// followed by the stack captured with an Error object, when there is one.
 pub(super) fn take_exception(cx: &mut JSContext) -> String {
+    rooted!(&in(cx) let mut exception = UndefinedValue());
+    take_exception_value(cx, exception.handle_mut()).0
+}
+
+/// Where an exception was thrown: file, line and column (empty and 0 when
+/// unknown).
+type Location = (String, u32, u32);
+
+/// `take_exception`, also storing the exception value and returning where it
+/// was thrown.
+fn take_exception_value(
+    cx: &mut JSContext,
+    mut exception: mozjs::rust::MutableHandleValue,
+) -> (String, Location) {
+    let unknown = || (String::new(), 0, 0);
     unsafe {
-        rooted!(&in(cx) let mut exception = UndefinedValue());
-        if !JS_GetPendingException(cx, exception.handle_mut()) {
-            return "script interrupted or VM failure".into();
+        if !JS_IsExceptionPending(cx) {
+            return ("script interrupted or VM failure".into(), unknown());
         }
+        let info = mozjs::rust::error_info_from_exception_stack(cx, exception.reborrow());
         JS_ClearPendingException(cx);
-        rooted!(&in(cx) let string = ToString(cx, exception.handle()));
-        let Some(string) = NonNull::new(string.get()) else {
-            JS_ClearPendingException(cx);
-            return "unprintable script exception".into();
+        let Some(info) = info else {
+            return ("unprintable script exception".into(), unknown());
         };
-        mozjs::conversions::jsstr_to_string(cx, string)
+        rooted!(&in(cx) let string = ToString(cx, exception.handle()));
+        let mut text = match NonNull::new(string.get()) {
+            Some(string) => mozjs::conversions::jsstr_to_string(cx, string),
+            None => {
+                JS_ClearPendingException(cx);
+                info.message
+            }
+        };
+        if !info.filename.is_empty() {
+            text = format!("{text} ({}:{}:{})", info.filename, info.line, info.col);
+        }
+        if exception.get().is_object() {
+            rooted!(&in(cx) let object = exception.get().to_object());
+            rooted!(&in(cx) let stack = ExceptionStackOrNull(object.handle()));
+            rooted!(&in(cx) let mut trace = std::ptr::null_mut::<mozjs::jsapi::JSString>());
+            if !stack.get().is_null()
+                && BuildStackString(
+                    cx,
+                    std::ptr::null_mut(),
+                    stack.handle(),
+                    trace.handle_mut(),
+                    0,
+                    mozjs::jsapi::StackFormat::Default,
+                )
+                && let Some(trace) = NonNull::new(trace.get())
+            {
+                let trace = mozjs::conversions::jsstr_to_string(cx, trace);
+                let trace = trace.trim_end();
+                if !trace.is_empty() {
+                    text.push('\n');
+                    text.push_str(trace);
+                }
+            }
+            JS_ClearPendingException(cx);
+        }
+        (text, (info.filename, info.line, info.col))
+    }
+}
+
+/// Global reserved slot holding the realm's error kernel (ui_events.js):
+/// `report(0, error, file, line, column)` fires `error` at the global for an
+/// uncaught exception, `report(1, promise, reason)` fires
+/// `unhandledrejection`; each returns true when the event was canceled.
+pub(super) const ERROR_SLOT: u32 = 4;
+
+/// `errorInit(report)`: stores the calling realm's error kernel.
+pub(super) unsafe extern "C" fn error_init(
+    raw: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let args = CallArgs::from_vp(vp, argc);
+        let kernel = args.get(0).get();
+        let global = mozjs::jsapi::CurrentGlobalOrNull(raw);
+        if !kernel.is_object() || global.is_null() {
+            let Some(raw) = NonNull::new(raw) else {
+                return false;
+            };
+            let mut cx = JSContext::from_ptr(raw);
+            mozjs::error::throw_type_error(&mut cx, c"expected an error kernel");
+            return false;
+        }
+        mozjs::jsapi::JS_SetReservedSlot(global, ERROR_SLOT, &kernel);
+        args.rval().set(UndefinedValue());
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Calls the current realm's error kernel with `arguments`; true when the
+/// event it fired was canceled. Exceptions of the kernel itself are dropped
+/// (listener exceptions were reported inside it).
+///
+/// # Safety
+/// The caller entered a realm; `arguments` is rooted.
+unsafe fn call_error_kernel(
+    cx: &mut JSContext,
+    arguments: &mozjs::jsapi::HandleValueArray,
+) -> bool {
+    unsafe {
+        let global = mozjs::jsapi::CurrentGlobalOrNull(cx.raw_cx());
+        if global.is_null() {
+            return false;
+        }
+        rooted!(&in(cx) let global = global);
+        let mut slot = UndefinedValue();
+        mozjs::glue::JS_GetReservedSlot(global.get(), ERROR_SLOT, &mut slot);
+        rooted!(&in(cx) let kernel = slot);
+        if !kernel.get().is_object() {
+            return false;
+        }
+        rooted!(&in(cx) let mut result = UndefinedValue());
+        let ok = JS_CallFunctionValue(
+            cx,
+            global.handle(),
+            kernel.handle(),
+            arguments,
+            result.handle_mut(),
+        );
+        if !ok {
+            JS_ClearPendingException(cx);
+        }
+        ok && result.get().is_boolean() && result.get().to_boolean()
+    }
+}
+
+/// HTML "report the exception" for the pending exception, in the realm the
+/// caller entered: fires `error` (an ErrorEvent) at its global, so
+/// `window.onerror` and error listeners see it. Returns the console text
+/// unless a listener canceled the event. A termination (no exception) is
+/// never dispatched.
+pub(super) fn report_exception(cx: &mut JSContext) -> Option<String> {
+    unsafe {
+        if !JS_IsExceptionPending(cx) {
+            return Some(take_exception(cx));
+        }
+        rooted!(&in(cx) let mut exception = UndefinedValue());
+        let (text, (file, line, column)) = take_exception_value(cx, exception.handle_mut());
+        rooted!(&in(cx) let file = super::bindings::new_string(cx, &file));
+        if file.get().is_null() {
+            JS_ClearPendingException(cx);
+            return Some(text);
+        }
+        rooted!(&in(cx) let arguments = mozjs::gc::ValueArray::new([
+            mozjs::jsval::Int32Value(0),
+            exception.get(),
+            StringValue(&*file.get()),
+            mozjs::jsval::DoubleValue(f64::from(line)),
+            mozjs::jsval::DoubleValue(f64::from(column)),
+        ]));
+        let canceled = call_error_kernel(cx, &mozjs::jsapi::HandleValueArray::from(&arguments));
+        (!canceled).then_some(text)
+    }
+}
+
+/// Fires `unhandledrejection` (a PromiseRejectionEvent) at the global of the
+/// realm the caller entered; true when a listener canceled it.
+///
+/// # Safety
+/// `promise` and `reason` are rooted by the caller.
+pub(super) unsafe fn report_rejection(
+    cx: &mut JSContext,
+    promise: *mut JSObject,
+    reason: Value,
+) -> bool {
+    unsafe {
+        rooted!(&in(cx) let arguments = mozjs::gc::ValueArray::new([
+            mozjs::jsval::Int32Value(1),
+            mozjs::jsval::ObjectValue(promise),
+            reason,
+        ]));
+        call_error_kernel(cx, &mozjs::jsapi::HandleValueArray::from(&arguments))
     }
 }
 
 pub(super) fn set_loading(loading: bool) {
-    HOST.with(|host| {
-        host.borrow_mut()
+    AGENT.with(|slot| {
+        slot.borrow_mut()
             .as_mut()
-            .expect("active script host")
+            .expect("active script agent")
+            .top_mut()
             .loading = loading
     });
 }
 pub(super) fn is_loading() -> bool {
-    HOST.with(|host| host.borrow().as_ref().expect("active script host").loading)
-}
-
-// Native wait scheduling reads timing metadata without entering the VM.
-pub(super) fn task_timing() -> (f64, bool, Option<std::time::Duration>) {
-    HOST.with(|host| {
-        let host = host.borrow();
-        let host = host.as_ref().expect("active script host");
-        (
-            host.task_clock.now(),
-            host.task_clock.due(),
-            host.task_clock.remaining(),
-        )
+    AGENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .expect("active script agent")
+            .top()
+            .loading
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Agent {
+        fn call0(&mut self, request: &Request) -> anyhow::Result<Json> {
+            self.call(request, 0)
+        }
+    }
 
     #[test]
     fn host_observations_refresh_after_cssom_markup_parser_and_view_changes() {
@@ -1465,20 +2876,37 @@ mod tests {
             })
             .unwrap(),
         ));
-        let _guard = HostGuard::install(Rc::clone(&document), Rc::clone(&view), false).unwrap();
+        let _guard = AgentGuard::install(
+            Rc::clone(&document),
+            Rc::clone(&view),
+            false,
+            Default::default(),
+        )
+        .unwrap();
         let call = |op: &str, args| {
-            HOST.with(|slot| {
+            AGENT.with(|slot| {
                 let mut slot = slot.borrow_mut();
-                let host = slot.as_mut().unwrap();
-                let id = host.id(node);
-                host.call(Request {
-                    op: op.to_owned(),
-                    id,
-                    args,
-                })
+                let agent = slot.as_mut().unwrap();
+                let id = agent.id(node);
+                agent.call(
+                    &Request {
+                        op: op.to_owned(),
+                        id,
+                        args,
+                    },
+                    0,
+                )
             })
         };
-        let builds = || HOST.with(|slot| slot.borrow().as_ref().unwrap().observations.builds);
+        let builds = || {
+            AGENT.with(|slot| {
+                slot.borrow().as_ref().unwrap().docs[0]
+                    .as_ref()
+                    .unwrap()
+                    .observations
+                    .builds
+            })
+        };
         let rects = call("clientRects", Vec::new()).unwrap();
         assert_eq!(rects[0]["width"], json!(10.));
         call("cssGet", vec![json!("width")]).unwrap();
@@ -1502,6 +2930,23 @@ mod tests {
             json!(30.)
         );
         assert_eq!(builds(), 3);
+        // Parser progress that changed nothing keeps a shadow-free
+        // document's observations (a child frame parsing, for one).
+        mark_parser_progress();
+        call("clientRects", Vec::new()).unwrap();
+        assert_eq!(builds(), 3, "shadow-free documents keep their layout");
+        // A declarative shadow root attached by the parser leaves the
+        // document version alone; parser progress still invalidates.
+        {
+            let mut document = document.borrow_mut();
+            let root = document.create(NodeKind::Fragment);
+            document
+                .attach_shadow_fragment(node, root, Default::default(), true)
+                .unwrap();
+        }
+        mark_parser_progress();
+        call("clientRects", Vec::new()).unwrap();
+        assert_eq!(builds(), 4, "parser progress invalidates observations");
         call("removeAttribute", vec![json!("style")]).unwrap();
         update_viewport(super::super::ScriptViewport {
             width: 640,
@@ -1517,7 +2962,7 @@ mod tests {
             call("computedResolved", vec![json!(""), json!("width")]).unwrap(),
             json!("50px")
         );
-        assert_eq!(builds(), 4);
+        assert_eq!(builds(), 5);
         assert_eq!(
             rects[0]["width"],
             json!(10.),
@@ -1531,29 +2976,16 @@ mod tests {
             crate::parser::parse(b"<div id=box><b>old</b></div>").unwrap(),
         ));
         let node = document.borrow().get_element_by_id("box").unwrap();
-        let mut host = Host {
-            document: Rc::clone(&document),
-            view: Rc::new(RefCell::new(
+        let mut host = Agent::new(
+            Rc::clone(&document),
+            Rc::new(RefCell::new(
                 super::super::view::ViewState::new(Default::default()).unwrap(),
             )),
-            nodes: vec![node],
-            ids: HashMap::from([(node, 1)]),
-            mutation_bytes: 0,
-            current_script: None,
-            reported_errors: Vec::new(),
-            input_result: None,
-            revision: 0,
-            observations: Default::default(),
-            pending_scripts: Vec::new(),
-            pending_insertion: None,
-            dynamic_depth: 0,
-            dynamic_bytes: 0,
-            external_count: 0,
-            allow_async: false,
-            loading: false,
-            task_clock: crate::script::task_clock::TaskClock::new(false),
-            external_scripts: VecDeque::new(),
-        };
+            false,
+            Default::default(),
+        );
+        host.top_mut().loading = false;
+        assert_eq!(host.id(node), 1);
         let request = |text: String| Request {
             op: "innerHTML".into(),
             id: 1,
@@ -1562,7 +2994,7 @@ mod tests {
         let before = document.borrow().dump();
         let count = document.borrow().len();
         assert!(
-            host.call(request("x".repeat(crate::parser::MAX_HTML_BYTES + 1)))
+            host.call0(&request("x".repeat(crate::parser::MAX_HTML_BYTES + 1)))
                 .unwrap_err()
                 .to_string()
                 .contains("fragment exceeds byte limit")
@@ -1571,7 +3003,7 @@ mod tests {
         assert_eq!(document.borrow().dump(), before);
         assert_eq!(host.mutation_bytes, 0);
         assert!(
-            host.call(request("<div>".repeat(600)))
+            host.call0(&request("<div>".repeat(600)))
                 .unwrap_err()
                 .to_string()
                 .contains("depth limit")
@@ -1581,7 +3013,7 @@ mod tests {
         let text = "<p>new</p>".to_owned();
         host.mutation_bytes = 16 * 1024 * 1024 - text.len();
         assert!(
-            host.call(request(text))
+            host.call0(&request(text))
                 .unwrap_err()
                 .to_string()
                 .contains("mutation byte budget")
@@ -1596,7 +3028,7 @@ mod tests {
                 vec![json!("beforeend"), json!("<p>new</p>")]
             };
             assert!(
-                host.call(Request {
+                host.call0(&Request {
                     op: op.into(),
                     id: 1,
                     args
@@ -1614,24 +3046,24 @@ mod tests {
             document.borrow_mut().create(NodeKind::Fragment);
         }
         assert!(
-            host.call(request("<p>new</p>".into()))
+            host.call0(&request("<p>new</p>".into()))
                 .unwrap_err()
                 .to_string()
                 .contains("node budget")
         );
         assert_eq!(document.borrow().dump(), before);
-        host.call(request(String::new())).unwrap();
+        host.call0(&request(String::new())).unwrap();
         assert_eq!(document.borrow().len(), crate::parser::MAX_NODES);
         assert!(document.borrow().node(node).first_child.is_none());
         assert_eq!(host.revision, 1);
-        host.call(Request {
+        host.call0(&Request {
             op: "adjacentHTML".into(),
             id: 1,
             args: vec![json!("beforeend"), json!("")],
         })
         .unwrap();
         assert_eq!(host.revision, 1);
-        host.call(Request {
+        host.call0(&Request {
             op: "outerHTML".into(),
             id: 1,
             args: vec![json!("")],
@@ -1648,38 +3080,26 @@ mod tests {
             crate::parser::parse(b"<div id=box></div>").unwrap(),
         ));
         let node = document.borrow().get_element_by_id("box").unwrap();
-        let mut host = Host {
-            document: Rc::clone(&document),
-            view: Rc::new(RefCell::new(
+        let mut host = Agent::new(
+            Rc::clone(&document),
+            Rc::new(RefCell::new(
                 super::super::view::ViewState::new(Default::default()).unwrap(),
             )),
-            nodes: vec![node],
-            ids: HashMap::from([(node, 1)]),
-            mutation_bytes: 0,
-            current_script: None,
-            reported_errors: Vec::new(),
-            input_result: None,
-            revision: 0,
-            observations: Default::default(),
-            pending_scripts: Vec::new(),
-            pending_insertion: None,
-            dynamic_depth: 0,
-            dynamic_bytes: 0,
-            external_count: 0,
-            allow_async: false,
-            loading: false,
-            task_clock: crate::script::task_clock::TaskClock::new(false),
-            external_scripts: VecDeque::new(),
-        };
+            false,
+            Default::default(),
+        );
+        host.top_mut().loading = false;
+        assert_eq!(host.id(node), 1);
         let request = |op: &str, args: Vec<Json>| Request {
             op: op.to_owned(),
             id: 1,
             args,
         };
         let pending = format!("margin:var(--gap,{}); --gap:3px", "x".repeat(1024));
-        host.call(request("cssText", vec![json!(pending)])).unwrap();
+        host.call0(&request("cssText", vec![json!(pending)]))
+            .unwrap();
         assert!(host.mutation_bytes >= pending.len());
-        host.call(request(
+        host.call0(&request(
             "cssSet",
             vec![json!("margin-left"), json!("20px"), json!("")],
         ))
@@ -1688,7 +3108,7 @@ mod tests {
         let revision = host.revision;
         host.mutation_bytes = 16 * 1024 * 1024 - 1;
         assert!(
-            host.call(request(
+            host.call0(&request(
                 "cssSet",
                 vec![json!("padding"), json!("8px"), json!("")]
             ))
@@ -1705,5 +3125,92 @@ mod tests {
         assert_eq!(after.attr("style"), before.attr("style"));
         assert_eq!(after.inline_style, before.inline_style);
         assert_eq!(host.revision, revision);
+    }
+
+    #[test]
+    fn observations_are_per_document_and_style_reads_skip_layout() {
+        let view = || super::super::view::ViewState::new(Default::default()).unwrap();
+        let top = Rc::new(RefCell::new(
+            crate::parser::parse(b"<div id=a style='width:10px;height:5px'></div>").unwrap(),
+        ));
+        let a = top.borrow().get_element_by_id("a").unwrap();
+        let mut host = Agent::new(
+            Rc::clone(&top),
+            Rc::new(RefCell::new(view())),
+            false,
+            Default::default(),
+        );
+        host.top_mut().loading = false;
+        let child = crate::parser::parse(
+            b"<style>p{color:red;width:30px;height:4px}</style><p id=b>x</p><div id=h>y</div>",
+        )
+        .unwrap();
+        let (b, h) = (
+            child.get_element_by_id("b").unwrap(),
+            child.get_element_by_id("h").unwrap(),
+        );
+        let realm = host.add_document(child, view(), 0).unwrap();
+        let (a, b, h) = (host.id(a), host.id(b), host.id(h));
+        let request = |op: &str, id, args| Request {
+            op: op.to_owned(),
+            id,
+            args,
+        };
+        let builds = |host: &Agent, realm: usize| {
+            let cache = &host.docs[realm].as_ref().unwrap().observations;
+            (cache.builds, cache.style_builds)
+        };
+        let width = |host: &mut Agent, id, realm| {
+            host.call(&request("clientRects", id, Vec::new()), realm)
+                .unwrap()[0]["width"]
+                .clone()
+        };
+        assert_eq!(width(&mut host, a, 0), json!(10.));
+        assert_eq!(width(&mut host, b, realm), json!(30.));
+        host.call(
+            &request("setAttribute", b, vec![json!("style"), json!("color:blue")]),
+            realm,
+        )
+        .unwrap();
+        assert_eq!(width(&mut host, a, 0), json!(10.));
+        assert_eq!(
+            builds(&host, 0),
+            (1, 0),
+            "another document's mutation keeps this snapshot"
+        );
+        let resolved = |host: &mut Agent, property: &str| {
+            host.call(
+                &request("computedResolved", b, vec![json!(""), json!(property)]),
+                realm,
+            )
+            .unwrap()
+        };
+        assert_eq!(resolved(&mut host, "color"), json!("rgb(0, 0, 255)"));
+        assert_eq!(resolved(&mut host, "display"), json!("block"));
+        assert_eq!(builds(&host, realm), (1, 1), "style reads share a cascade");
+        assert_eq!(resolved(&mut host, "width"), json!("30px"));
+        assert_eq!(resolved(&mut host, "color"), json!("rgb(0, 0, 255)"));
+        assert_eq!(builds(&host, realm), (2, 1));
+        assert_eq!(width(&mut host, h, realm), json!(784.));
+        host.call(
+            &request(
+                "attachShadow",
+                h,
+                vec![
+                    json!({"mode": "open", "delegatesFocus": false, "serializable": false,
+                    "clonable": false, "slotAssignment": "named"}),
+                ],
+            ),
+            realm,
+        )
+        .unwrap();
+        assert!(
+            host.call(&request("clientRects", h, Vec::new()), realm)
+                .unwrap()[0]["height"]
+                == json!(0.),
+            "an attached shadow root hides the light children"
+        );
+        assert_eq!(builds(&host, realm), (3, 1));
+        assert_eq!(builds(&host, 0), (1, 0));
     }
 }

@@ -1,6 +1,6 @@
 //! Layout metadata for CSSOM queries. These records never participate in paint,
 //! hit testing or IPC. Clips and effects that only change pixels do not trim boxes.
-use super::{DisplayItem, Rect, raster};
+use super::{DisplayItem, Rect, ScrollOffsets, raster};
 use crate::dom::NodeId;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -37,6 +37,18 @@ pub struct BoxMetrics {
     pub inline: bool,
 }
 
+impl BoxMetrics {
+    /// The content box (inside border and padding), untransformed.
+    pub fn content_box(&self) -> Rect {
+        Rect {
+            x: self.border_box.x + self.border[3] + self.padding[3],
+            y: self.border_box.y + self.border[0] + self.padding[0],
+            width: self.content_size.0,
+            height: self.content_size.1,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Effect {
     Transform([f32; 6]),
@@ -47,6 +59,7 @@ enum Effect {
         bottom: Option<f32>,
     },
     Fixed,
+    Scroll(NodeId),
 }
 
 /// Sharing ancestry keeps memory linear even for deep transformed documents.
@@ -63,9 +76,10 @@ pub struct BoxFragment {
 }
 
 impl BoxFragment {
-    /// Axis-aligned border box in viewport CSS pixels, including transforms and
-    /// the renderer's fixed/sticky positioning, independent of overflow clipping.
-    pub fn client_rect(&self, scroll: f32, viewport_height: f32) -> Rect {
+    /// Axis-aligned border box in viewport CSS pixels, including transforms,
+    /// the scroll positions of scroll containers (`offsets`) and the renderer's
+    /// fixed/sticky positioning, independent of overflow clipping.
+    pub fn client_rect(&self, scroll: f32, offsets: &ScrollOffsets, viewport_height: f32) -> Rect {
         if self.effects.is_none() {
             return Rect {
                 y: self.metrics.border_box.y - scroll,
@@ -79,10 +93,15 @@ impl BoxFragment {
             current = ancestor.parent.as_deref();
         }
         let mut matrix = [1f64, 0., 0., 1., 0., 0.];
-        let mut scroll_y = f64::from(scroll);
+        let (mut scroll_x, mut scroll_y) = (0f64, f64::from(scroll));
         for effect in effects.into_iter().rev() {
             match effect {
                 Effect::Fixed => scroll_y -= f64::from(scroll),
+                Effect::Scroll(node) => {
+                    let (x, y) = offsets.get(node).copied().unwrap_or_default();
+                    scroll_x += f64::from(x);
+                    scroll_y += f64::from(y);
+                }
                 Effect::Sticky {
                     rect,
                     container,
@@ -102,7 +121,14 @@ impl BoxFragment {
                     let [a, b, c, d, e, f] = transform.map(f64::from);
                     // Conjugate document coordinates into this layer's viewport
                     // coordinates, matching raster and pointer hit testing.
-                    let viewport = [a, b, c, d, e + c * scroll_y, f + d * scroll_y - scroll_y];
+                    let viewport = [
+                        a,
+                        b,
+                        c,
+                        d,
+                        e + a * scroll_x + c * scroll_y - scroll_x,
+                        f + b * scroll_x + d * scroll_y - scroll_y,
+                    ];
                     matrix = multiply(matrix, viewport);
                 }
             }
@@ -121,7 +147,7 @@ impl BoxFragment {
             f64::NEG_INFINITY,
         );
         for (x, y) in corners {
-            let (x, y) = (f64::from(x), f64::from(y) - scroll_y);
+            let (x, y) = (f64::from(x) - scroll_x, f64::from(y) - scroll_y);
             let (x, y) = (
                 matrix[0] * x + matrix[2] * y + matrix[4],
                 matrix[1] * x + matrix[3] * y + matrix[5],
@@ -153,12 +179,24 @@ fn multiply(outer: [f64; 6], inner: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-/// Strip layout markers once every placement/stacking pass has finished. Persistent
-/// effect links are allocated only at layer boundaries, rather than per box.
-pub(super) fn take_boxes(items: &mut Vec<DisplayItem>) -> Vec<BoxFragment> {
-    let mut stack: Vec<Option<Arc<Effects>>> = vec![None];
-    let mut boxes = Vec::new();
-    items.retain(|item| {
+/// Collects box fragments from a finished item list in paint order, with the
+/// effects (transforms, sticky and fixed layers) open around each.
+pub(super) struct BoxCollector {
+    stack: Vec<Option<Arc<Effects>>>,
+    pub boxes: Vec<BoxFragment>,
+}
+
+impl BoxCollector {
+    pub fn new() -> Self {
+        Self {
+            stack: vec![None],
+            boxes: Vec::new(),
+        }
+    }
+
+    /// Takes `item` if it is a box fragment (it is then dropped from the
+    /// list), else tracks the effect it opens or closes and keeps it.
+    pub fn keep(&mut self, item: &DisplayItem) -> bool {
         let effect = match item {
             DisplayItem::PushTransform { matrix } => Some(Effect::Transform(*matrix)),
             DisplayItem::PushSticky {
@@ -173,30 +211,37 @@ pub(super) fn take_boxes(items: &mut Vec<DisplayItem>) -> Vec<BoxFragment> {
                 bottom: *bottom,
             }),
             DisplayItem::PushFixed => Some(Effect::Fixed),
-            DisplayItem::PopSticky | DisplayItem::PopTransform => {
-                if stack.len() > 1 {
-                    stack.pop();
+            DisplayItem::PushScroll { node } => Some(Effect::Scroll(*node)),
+            DisplayItem::PopSticky | DisplayItem::PopTransform | DisplayItem::PopScroll => {
+                if self.stack.len() > 1 {
+                    self.stack.pop();
                 }
                 None
             }
             DisplayItem::BoxFragment { metrics } => {
-                boxes.push(BoxFragment {
+                self.boxes.push(BoxFragment {
                     metrics: *metrics,
-                    effects: stack.last().cloned().flatten(),
+                    effects: self.stack.last().cloned().flatten(),
                 });
                 return false;
             }
             _ => None,
         };
         if let Some(effect) = effect {
-            stack.push(Some(Arc::new(Effects {
-                effect,
-                parent: stack.last().cloned().flatten(),
-            })));
+            let parent = self.stack.last().cloned().flatten();
+            self.stack.push(Some(Arc::new(Effects { effect, parent })));
         }
         true
-    });
-    boxes
+    }
+}
+
+/// Strip layout markers once every placement/stacking pass has finished. Persistent
+/// effect links are allocated only at layer boundaries, rather than per box.
+#[cfg(test)]
+pub(super) fn take_boxes(items: &mut Vec<DisplayItem>) -> Vec<BoxFragment> {
+    let mut collector = BoxCollector::new();
+    items.retain(|item| collector.keep(item));
+    collector.boxes
 }
 
 impl super::DisplayList {
@@ -212,7 +257,7 @@ impl super::DisplayList {
         self.boxes
             .iter()
             .filter(|b| b.metrics.node == node && b.metrics.pseudo == pseudo)
-            .map(|b| b.client_rect(scroll, height))
+            .map(|b| b.client_rect(scroll, &ScrollOffsets::default(), height))
             .collect()
     }
 }
@@ -364,7 +409,10 @@ mod tests {
             "ellipsis or clipping trimmed {rect:?}"
         );
         assert_eq!(rect[0].height, 42.);
-        assert_ne!(list.node_at(15., 40., 0., 200.), Some(node));
+        assert_ne!(
+            list.node_at(15., 40., 0., &ScrollOffsets::default(), 200.),
+            Some(node)
+        );
         assert_eq!(list.box_rects(node, None, 20., 200.)[0].y, rect[0].y - 20.);
         for id in ["none", "contents"] {
             assert!(
@@ -461,7 +509,7 @@ mod tests {
         assert_eq!(metrics.padding, [0.; 4]);
         assert_eq!(metrics.margin, [0.; 4]);
         assert_ne!(
-            list.node_at(10., 50., 0., 600.),
+            list.node_at(10., 50., 0., &ScrollOffsets::default(), 600.),
             document.get_element_by_id("row1")
         );
     }
@@ -588,7 +636,7 @@ mod tests {
         let boxes = take_boxes(&mut items);
         assert_eq!(boxes.len(), 3);
         assert_eq!(
-            boxes[0].client_rect(15., 100.),
+            boxes[0].client_rect(15., &ScrollOffsets::default(), 100.),
             Rect {
                 x: 40.,
                 y: -5.,
@@ -596,9 +644,12 @@ mod tests {
                 height: 30.
             }
         );
-        assert_eq!(boxes[1].client_rect(15., 100.), rect);
         assert_eq!(
-            boxes[2].client_rect(60., 100.),
+            boxes[1].client_rect(15., &ScrollOffsets::default(), 100.),
+            rect
+        );
+        assert_eq!(
+            boxes[2].client_rect(60., &ScrollOffsets::default(), 100.),
             Rect {
                 x: 10.,
                 y: 5.,
@@ -606,7 +657,12 @@ mod tests {
                 height: 10.
             }
         );
-        assert_eq!(boxes[2].client_rect(250., 100.).y, -60.);
+        assert_eq!(
+            boxes[2]
+                .client_rect(250., &ScrollOffsets::default(), 100.)
+                .y,
+            -60.
+        );
         assert!(
             items
                 .iter()
@@ -658,7 +714,7 @@ mod tests {
         ];
         let boxes = take_boxes(&mut items);
         assert_eq!(
-            boxes[0].client_rect(100., 200.),
+            boxes[0].client_rect(100., &ScrollOffsets::default(), 200.),
             Rect {
                 x: 16.,
                 y: -78.,
@@ -667,7 +723,7 @@ mod tests {
             }
         );
         assert_eq!(
-            boxes[1].client_rect(100., 200.),
+            boxes[1].client_rect(100., &ScrollOffsets::default(), 200.),
             Rect {
                 x: 8.,
                 y: -96.,
@@ -694,7 +750,10 @@ mod tests {
                 height: 34.
             }]
         );
-        assert_ne!(list.node_at(35., 15., 0., 200.), Some(node));
+        assert_ne!(
+            list.node_at(35., 15., 0., &ScrollOffsets::default(), 200.),
+            Some(node)
+        );
         let metrics = &list
             .boxes
             .iter()
@@ -725,10 +784,7 @@ mod tests {
     fn container_queries_return_final_used_geometry_and_final_styles() {
         let document=crate::parser::parse(br#"<!doctype html><style>body {margin:0} #container {width:200px;container-type:inline-size} #child {width:10px;height:20px} @container (min-width:150px) {#child {width:77px}}</style><div id=container><div id=child></div></div>"#).unwrap();
         let node = document.get_element_by_id("child").unwrap();
-        let element = crate::style::DomElement {
-            doc: &document,
-            id: node,
-        };
+        let element = crate::style::DomElement::new(&document, node).unwrap();
         let styled = crate::style::style_document(
             &document,
             aero_style::Device {
@@ -796,7 +852,10 @@ mod tests {
             }]
         );
         assert_eq!(list.box_rects(transformed, None, 30., 200.)[0].y, 7.);
-        assert_eq!(list.node_at(30., 10., 30., 200.), Some(transformed));
+        assert_eq!(
+            list.node_at(30., 10., 30., &ScrollOffsets::default(), 200.),
+            Some(transformed)
+        );
         let fixed = document.get_element_by_id("fixed").unwrap();
         assert_eq!(
             list.box_rects(fixed, None, 100., 200.),
@@ -807,14 +866,23 @@ mod tests {
                 height: 11.
             }]
         );
-        assert_eq!(list.node_at(10., 10., 100., 200.), Some(fixed));
+        assert_eq!(
+            list.node_at(10., 10., 100., &ScrollOffsets::default(), 200.),
+            Some(fixed)
+        );
         let sticky = document.get_element_by_id("sticky").unwrap();
         let initial = list.box_rects(sticky, None, 0., 200.)[0];
         let scroll = initial.y + 10.;
         let stuck = list.box_rects(sticky, None, scroll, 200.)[0];
         assert_eq!(stuck.y, 5.);
         assert_eq!(
-            list.node_at(stuck.x + 1., stuck.y + 1., scroll, 200.),
+            list.node_at(
+                stuck.x + 1.,
+                stuck.y + 1.,
+                scroll,
+                &ScrollOffsets::default(),
+                200.
+            ),
             Some(sticky)
         );
     }

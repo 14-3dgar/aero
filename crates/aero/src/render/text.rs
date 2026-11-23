@@ -14,6 +14,11 @@ pub struct LoadedFont {
     /// The font file, for loading variation instances.
     data: &'static [u8],
     index: u32,
+    /// Bit `b` is set when the font has a glyph for ASCII byte `b` (computed on
+    /// first use; whitespace and controls never need one).
+    ascii_coverage: OnceLock<u128>,
+    /// The same for the Latin and punctuation blocks of [`COMMON_BLOCKS`].
+    common_coverage: OnceLock<Box<[u64]>>,
 }
 
 /// A rasterized glyph: coverage rows relative to the pen position on the baseline.
@@ -96,7 +101,7 @@ const BUNDLED: [(Face, &[u8]); 12] = [
 ];
 
 /// A web font face available to the current document.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WebFace {
     pub family: String,
     pub weight: (u16, u16),
@@ -152,17 +157,51 @@ thread_local! {
     static WEB_FACES: std::cell::RefCell<Vec<WebFace>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Replaces the current document's web fonts.
+/// Face sets seen by `set_web_faces`, with their generations (most recent last).
+const KNOWN_FACE_SETS: usize = 16;
+
+/// Replaces the current document's web fonts. Documents laid out in turn (a
+/// page and its frames) swap their sets back and forth: a set seen before gets
+/// its generation back, so caches and kept layouts keyed on it stay valid.
 pub fn set_web_faces(faces: Vec<WebFace>) {
+    if WEB_FACES.with(|w| *w.borrow() == faces) {
+        return;
+    }
+    let generation = if faces.is_empty() {
+        0
+    } else {
+        KNOWN_SETS.with(|known| {
+            let mut known = known.borrow_mut();
+            if let Some(i) = known.iter().position(|(set, _)| *set == faces) {
+                let entry = known.remove(i);
+                let generation = entry.1;
+                known.push(entry);
+                generation
+            } else {
+                let generation = NEXT_GENERATION.with(|n| {
+                    n.set(n.get() + 1);
+                    n.get()
+                });
+                if known.len() >= KNOWN_FACE_SETS {
+                    known.remove(0);
+                }
+                known.push((faces.clone(), generation));
+                generation
+            }
+        })
+    };
     WEB_FACES.with(|w| *w.borrow_mut() = faces);
-    WEB_FACES_GENERATION.with(|g| g.set(g.get() + 1));
+    WEB_FACES_GENERATION.with(|g| g.set(generation));
 }
 
 thread_local! {
     static WEB_FACES_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static NEXT_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static KNOWN_SETS: std::cell::RefCell<Vec<(Vec<WebFace>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Changes whenever `set_web_faces` runs, for caches of family resolution.
+/// Identifies the current set of web faces (equal sets, equal generations),
+/// for caches of family resolution.
 pub fn web_faces_generation() -> u64 {
     WEB_FACES_GENERATION.with(|g| g.get())
 }
@@ -438,15 +477,15 @@ struct Registry {
     /// System font database, loaded on the first fallback lookup.
     db: Option<fontdb::Database>,
     /// Loaded system faces by fontdb id.
-    by_db_id: HashMap<fontdb::ID, FontId>,
+    by_db_id: aero_style::FxHashMap<fontdb::ID, FontId>,
     /// Fallback choice per (character, prefer serif); `None` means no installed font has it.
-    coverage: HashMap<(char, bool), Option<FontId>>,
+    coverage: aero_style::FxHashMap<(char, bool), Option<FontId>>,
     /// Whether the database holds all system fonts (not just preferred families).
     full_scan: bool,
     /// Installed faces chosen for (lowercase family, weight, italic).
     named: HashMap<(String, u16, bool), Option<FontId>>,
     /// Variation instances by (base font, weight), and the reverse mapping.
-    instances: HashMap<(FontId, u16), FontId>,
+    instances: aero_style::FxHashMap<(FontId, u16), FontId>,
     instance_of: HashMap<FontId, (FontId, u16)>,
 }
 
@@ -538,6 +577,8 @@ fn load(data: &'static [u8], index: u32) -> Option<&'static LoadedFont> {
         units_per_em,
         data,
         index,
+        ascii_coverage: OnceLock::new(),
+        common_coverage: OnceLock::new(),
     })))
 }
 
@@ -688,11 +729,11 @@ fn registry() -> &'static Mutex<Registry> {
         Mutex::new(Registry {
             fonts,
             db: None,
-            by_db_id: HashMap::new(),
-            coverage: HashMap::new(),
+            by_db_id: Default::default(),
+            coverage: Default::default(),
             full_scan: false,
             named: HashMap::new(),
-            instances: HashMap::new(),
+            instances: Default::default(),
             instance_of: HashMap::new(),
         })
     })
@@ -723,6 +764,8 @@ impl Registry {
             units_per_em: font.units_per_em,
             data: font.data,
             index: font.index,
+            ascii_coverage: OnceLock::new(),
+            common_coverage: OnceLock::new(),
         }));
         let id = FontId::try_from(self.fonts.len()).ok()?;
         self.fonts.push(Some(loaded));
@@ -747,11 +790,101 @@ impl Registry {
 }
 
 pub fn font(id: FontId) -> &'static LoadedFont {
-    registry().lock().expect("font registry").get(id)
+    // Fonts are never freed or replaced, so each thread keeps the ones it used
+    // and layout threads do not contend for the registry lock per word.
+    thread_local! {
+        static FONTS: std::cell::RefCell<Vec<Option<&'static LoadedFont>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let index = id as usize;
+    if let Some(font) = FONTS.with(|f| f.borrow().get(index).copied().flatten()) {
+        return font;
+    }
+    let mut registry = registry().lock().expect("font registry");
+    let known = index < registry.fonts.len();
+    let font = registry.get(id);
+    drop(registry);
+    // Unknown ids read as the first font; only real ids are kept.
+    if known {
+        FONTS.with(|f| {
+            let mut f = f.borrow_mut();
+            if f.len() <= index {
+                f.resize(index + 1, None);
+            }
+            f[index] = Some(font);
+        });
+    }
+    font
 }
 
 fn has_glyph(font: &LoadedFont, c: char) -> bool {
     font.shaper.glyph_index(c).is_some()
+}
+
+/// Whether `font` can draw all of ASCII `text` by itself, so itemizing it gives one
+/// run (whitespace and controls take the primary font anyway).
+fn covers_ascii(font: &LoadedFont, text: &str) -> bool {
+    if !text.is_ascii() {
+        return false;
+    }
+    let mask = ascii_mask(font);
+    text.bytes().all(|b| mask & (1u128 << b) != 0)
+}
+
+/// Bit `b` set when ASCII byte `b` needs no glyph from another font.
+fn ascii_mask(font: &LoadedFont) -> u128 {
+    let coverage = *font.ascii_coverage.get_or_init(|| {
+        (0x21u8..0x7F)
+            .filter(|&b| has_glyph(font, b as char))
+            .fold(0, |mask, b| mask | 1u128 << b)
+    });
+    // Bytes 0x00..=0x20 and 0x7F are controls or whitespace.
+    let free = ((1u128 << 0x21) - 1) | (1u128 << 0x7F);
+    free | coverage
+}
+
+/// Code point ranges whose coverage is cached per font as a bitset, so text in
+/// Latin scripts (accents, typographic quotes, dashes) itemizes without
+/// per-character lookups: Latin-1, Latin Extended-A/B, General Punctuation.
+const COMMON_BLOCKS: [(u32, u32); 2] = [(0x80, 0x250), (0x2000, 0x2070)];
+
+/// Whether `font` draws every character of `text` by itself (characters that
+/// never need a glyph count as covered), for characters in ASCII and
+/// [`COMMON_BLOCKS`]; false when `text` has others.
+fn covers_common(font: &LoadedFont, text: &str) -> bool {
+    let bits = font.common_coverage.get_or_init(|| {
+        let total: u32 = COMMON_BLOCKS.iter().map(|(a, b)| b - a).sum();
+        let mut bits = vec![0u64; total.div_ceil(64) as usize];
+        let mut bit = 0usize;
+        for (start, end) in COMMON_BLOCKS {
+            for cp in start..end {
+                let covered = char::from_u32(cp).is_some_and(|c| {
+                    c.is_whitespace() || c.is_control() || is_format(c) || has_glyph(font, c)
+                });
+                if covered {
+                    bits[bit / 64] |= 1 << (bit % 64);
+                }
+                bit += 1;
+            }
+        }
+        bits.into_boxed_slice()
+    });
+    let ascii = ascii_mask(font);
+    text.chars().all(|c| {
+        let cp = c as u32;
+        if cp < 0x80 {
+            return ascii & (1u128 << cp) != 0;
+        }
+        let mut offset = 0;
+        for (start, end) in COMMON_BLOCKS {
+            if (start..end).contains(&cp) {
+                let bit = (offset + cp - start) as usize;
+                return bits[bit / 64] & (1 << (bit % 64)) != 0;
+            }
+            offset += end - start;
+        }
+        false
+    })
 }
 
 /// Preferred fallback families for a character's script.
@@ -971,18 +1104,28 @@ fn is_mark(c: char) -> bool {
 }
 
 fn is_rtl_char(c: char) -> bool {
-    matches!(
-        unicode_bidi::bidi_class(c),
-        unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
-    )
+    // Every R and AL character is at or above U+0590.
+    c >= '\u{0590}'
+        && matches!(
+            unicode_bidi::bidi_class(c),
+            unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+        )
 }
 
 /// Splits text into runs that each use one font.
 fn itemize(text: &str, face: Face) -> Vec<(FontId, std::ops::Range<usize>)> {
     let primary = face.font_id();
     let serif = face.is_serif();
-    let mut registry = registry().lock().expect("font registry");
-    let primary_font = registry.get(primary);
+    let primary_font = font(primary);
+    if covers_ascii(primary_font, text) || covers_common(primary_font, text) {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![(primary, 0..text.len())]
+        };
+    }
+    // Locked only for characters the primary font lacks.
+    let mut locked = None;
     let mut runs: Vec<(FontId, std::ops::Range<usize>)> = Vec::new();
     for (i, c) in text.char_indices() {
         let end = i + c.len_utf8();
@@ -991,13 +1134,17 @@ fn itemize(text: &str, face: Face) -> Vec<(FontId, std::ops::Range<usize>)> {
                 primary
             } else if is_mark(c) {
                 runs.last().map_or(primary, |r| r.0)
-            } else if let Some(id) = web_siblings(&mut registry, primary)
-                .into_iter()
-                .find(|&id| has_glyph(registry.get(id), c))
-            {
-                id
             } else {
-                registry.fallback(c, serif).unwrap_or(primary)
+                let registry =
+                    locked.get_or_insert_with(|| registry().lock().expect("font registry"));
+                if let Some(id) = web_siblings(registry, primary)
+                    .into_iter()
+                    .find(|&id| has_glyph(registry.get(id), c))
+                {
+                    id
+                } else {
+                    registry.fallback(c, serif).unwrap_or(primary)
+                }
             };
         match runs.last_mut() {
             Some((f, range)) if *f == font || is_mark(c) => range.end = end,
@@ -1017,10 +1164,18 @@ fn plan(
     type Plans =
         HashMap<(FontId, rustybuzz::Direction, rustybuzz::Script), Arc<rustybuzz::ShapePlan>>;
     static PLANS: OnceLock<Mutex<Plans>> = OnceLock::new();
-    let plans = PLANS.get_or_init(|| Mutex::new(HashMap::new()));
+    thread_local! {
+        static RECENT: std::cell::RefCell<Plans> = std::cell::RefCell::new(HashMap::new());
+    }
     let key = (font_id, direction, script);
-    if let Some(plan) = plans.lock().expect("plan cache").get(&key) {
-        return plan.clone();
+    if let Some(plan) = RECENT.with(|r| r.borrow().get(&key).cloned()) {
+        return plan;
+    }
+    let plans = PLANS.get_or_init(|| Mutex::new(HashMap::new()));
+    let shared = plans.lock().expect("plan cache").get(&key).cloned();
+    if let Some(plan) = shared {
+        RECENT.with(|r| r.borrow_mut().insert(key, plan.clone()));
+        return plan;
     }
     let plan = Arc::new(rustybuzz::ShapePlan::new(
         &font.shaper,
@@ -1030,6 +1185,7 @@ fn plan(
         &[],
     ));
     plans.lock().expect("plan cache").insert(key, plan.clone());
+    RECENT.with(|r| r.borrow_mut().insert(key, plan.clone()));
     plan
 }
 
@@ -1066,19 +1222,12 @@ fn shape_uncached(text: &str, face: Face, size: f32) -> Shaped {
 }
 
 /// Shapes `text` in `face` at `size` px, caching the result.
-pub static SHAPE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SHAPE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn shape(text: &str, face: Face, size: f32) -> Arc<Shaped> {
-    let t = std::time::Instant::now();
-    let r = shape_inner(text, face, size);
-    SHAPE_NANOS.fetch_add(
-        t.elapsed().as_nanos() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     SHAPE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    r
+    shape_inner(text, face, size)
 }
 
 fn shape_inner(text: &str, face: Face, size: f32) -> Arc<Shaped> {
@@ -1086,13 +1235,12 @@ fn shape_inner(text: &str, face: Face, size: f32) -> Arc<Shaped> {
     // Keyed by a hash of the text so lookups do not allocate; entries keep the text to
     // resolve collisions.
     type Cache = aero_style::FxHashMap<(u64, Face, u32), Vec<(Box<str>, Arc<Shaped>)>>;
-    static CACHE: OnceLock<Mutex<(Cache, usize)>> = OnceLock::new();
-    let key = (
-        aero_style::FxBuildHasher.hash_one(text),
-        face,
-        size.to_bits(),
-    );
-    let cache = CACHE.get_or_init(|| Mutex::new(Default::default()));
+    // Sharded by the text hash: layout threads shape in parallel.
+    const SHARDS: usize = 16;
+    static CACHE: OnceLock<[Mutex<(Cache, usize)>; SHARDS]> = OnceLock::new();
+    let hash = aero_style::FxBuildHasher.hash_one(text);
+    let key = (hash, face, size.to_bits());
+    let cache = &CACHE.get_or_init(Default::default)[(hash >> 32) as usize % SHARDS];
     if let Some(hit) = cache
         .lock()
         .expect("shape cache")
@@ -1106,7 +1254,7 @@ fn shape_inner(text: &str, face: Face, size: f32) -> Arc<Shaped> {
     let shaped = Arc::new(shape_uncached(text, face, size));
     let mut guard = cache.lock().expect("shape cache");
     let (map, len) = &mut *guard;
-    if *len > 50_000 {
+    if *len > 50_000 / SHARDS {
         map.clear();
         *len = 0;
     }
@@ -1125,6 +1273,35 @@ pub fn is_rtl(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_block_coverage_matches_glyph_lookups() {
+        for (face, _) in BUNDLED {
+            let font = font(face.font_id());
+            for (start, end) in COMMON_BLOCKS {
+                for c in (start..end).filter_map(char::from_u32) {
+                    let direct =
+                        c.is_whitespace() || c.is_control() || is_format(c) || has_glyph(font, c);
+                    let text = format!("ab{c}cd");
+                    assert_eq!(
+                        covers_common(font, &text),
+                        direct,
+                        "{face:?} U+{:04X}",
+                        c as u32
+                    );
+                }
+            }
+        }
+        // Text in Latin scripts is one run of the primary font; other scripts
+        // still itemize per character.
+        let primary = Face::Sans.font_id();
+        let french = "« Déjà vu », dit-elle — l’été où ça a dû être…";
+        assert_eq!(
+            itemize(french, Face::Sans),
+            vec![(primary, 0..french.len())]
+        );
+        assert!(!covers_common(font(primary), "abc 漢字"));
+    }
 
     #[test]
     fn latin_shapes_with_kerning_and_ligature_free_dejavu() {

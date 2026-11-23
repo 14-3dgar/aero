@@ -1,0 +1,91 @@
+//! Realm-scoped natives: the agent's realm tree, cross-realm adoption
+//! bookkeeping and media queries against the realm's viewport.
+use super::{HandleList, native, set_adopted_pending};
+
+native!(parent_realm, false, realm, |ctx| Ok(ctx
+    .agent
+    .entry(ctx.realm)?
+    .parent
+    .map(|parent| parent as i32)));
+native!(take_adopted, false, realm, |ctx| {
+    set_adopted_pending(false);
+    Ok(HandleList(ctx.agent.take_adopted()))
+});
+// `takeDiscarded()`: handles of nodes of discarded documents; the kernel
+// drops their wrappers.
+native!(take_discarded, false, realm, |ctx| Ok(HandleList(
+    ctx.agent.take_discarded()
+)));
+// `frameLoadQueued(delta)`: counts iframe load events queued in the calling
+// realm (+1) and run or dropped (-1); while any is queued the realm's
+// document does not fire its own load.
+native!(frame_load_queued, false, realm, |ctx| {
+    let delta = ctx.int(0)?;
+    let entry = ctx.agent.entry_mut(ctx.realm)?;
+    entry.frame_loads = entry.frame_loads.saturating_add_signed(delta as isize);
+    Ok(())
+});
+native!(match_media, false, realm, |ctx| {
+    let query = ctx.string(0)?;
+    let device = ctx.agent.entry(ctx.realm)?.view.borrow().inputs.device();
+    Ok(aero_style::media_matches(&query, &device))
+});
+
+/// `frameRealm(iframe)`: the realm index of the iframe's current document, or
+/// null when it has no browsing context. It needs no document, so it also
+/// answers for iframes of discarded documents (from their discarded realm).
+pub(super) unsafe extern "C" fn frame_realm(
+    _raw: *mut mozjs::context::RawJSContext,
+    argc: u32,
+    vp: *mut mozjs::jsapi::Value,
+) -> bool {
+    unsafe {
+        let args = mozjs::jsapi::CallArgs::from_vp(vp, argc);
+        let value = args.get(0).get();
+        let realm = value
+            .is_int32()
+            .then(|| u32::try_from(value.to_int32()).ok())
+            .flatten()
+            .and_then(|handle| {
+                super::with_agent(|agent| {
+                    let node = agent.node(handle)?;
+                    Ok(agent.frames.get(&node).map(|frame| frame.realm as i32))
+                })
+                .ok()
+                .flatten()
+            });
+        args.rval().set(match realm {
+            Some(realm) => mozjs::jsval::Int32Value(realm),
+            None => mozjs::jsval::NullValue(),
+        });
+        true
+    }
+}
+// `frameElement()`: the iframe whose browsing context shows the calling
+// realm's document, or null.
+native!(frame_element, false, realm, |ctx| Ok(ctx
+    .agent
+    .entry(ctx.realm)?
+    .frame));
+// `frameList()`: the iframes of the calling realm's document that have a
+// browsing context, in tree order.
+native!(frame_list, false, realm, |ctx| {
+    let document = &*ctx.document;
+    let mut frames: Vec<_> = ctx
+        .agent
+        .frames
+        .keys()
+        .copied()
+        .filter(|node| document.get(*node).is_some())
+        .collect();
+    if frames.len() > 1 {
+        let order: std::collections::HashMap<_, _> = document
+            .shadow_including_preorder(document.root)
+            .into_iter()
+            .enumerate()
+            .map(|(index, node)| (node, index))
+            .collect();
+        frames.sort_by_key(|node| order.get(node).copied().unwrap_or(usize::MAX));
+    }
+    Ok(frames)
+});

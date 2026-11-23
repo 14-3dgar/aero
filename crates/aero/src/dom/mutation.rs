@@ -7,6 +7,10 @@ const MAX_REGISTRATIONS: usize = 16_384;
 const MAX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REGISTRATION_BYTES: usize = 4 * 1024 * 1024;
 
+thread_local! {
+    static NEXT_ORDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ObserverOptions {
@@ -34,7 +38,6 @@ impl ObserverOptions {
 struct Registration {
     id: u64,
     observer: u32,
-    target: NodeId,
     options: ObserverOptions,
     source: Option<u64>,
 }
@@ -51,6 +54,10 @@ pub(crate) struct Mutation {
     pub removed: Vec<NodeId>,
     pub previous: Option<NodeId>,
     pub next: Option<NodeId>,
+    /// Queue order across every document of the thread (an agent runs on
+    /// one), so records of several documents delivered to one observer keep
+    /// the order they happened in. Set when the record is queued.
+    pub order: u64,
 }
 impl Mutation {
     pub fn tree(
@@ -70,6 +77,7 @@ impl Mutation {
             removed,
             previous,
             next,
+            order: 0,
         }
     }
     pub fn value(
@@ -89,6 +97,7 @@ impl Mutation {
             removed: Vec::new(),
             previous: None,
             next: None,
+            order: 0,
         }
     }
     fn cost(&self) -> usize {
@@ -101,7 +110,10 @@ impl Mutation {
 
 #[derive(Debug, Default)]
 pub(crate) struct MutationObservers {
-    registrations: Vec<Registration>,
+    /// Registrations by target node, each list in registration (id) order, so
+    /// queueing looks only at the mutated node's ancestors.
+    registrations: aero_style::FxHashMap<NodeId, Vec<Registration>>,
+    count: usize,
     records: HashMap<u32, Vec<Mutation>>,
     pending: Vec<u32>,
     bytes: usize,
@@ -112,20 +124,25 @@ pub(crate) struct MutationObservers {
 #[cfg_attr(not(feature = "script"), allow(dead_code))]
 impl MutationObservers {
     pub fn active(&self) -> bool {
-        !self.registrations.is_empty()
+        self.count > 0
     }
     pub fn pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+    /// Whether some registration (transient ones included) targets `node`.
+    pub fn observes(&self, node: NodeId) -> bool {
+        self.count > 0 && self.registrations.contains_key(&node)
     }
     pub fn take_error(&mut self) -> Option<&'static str> {
         self.error.take()
     }
     pub fn wants_old_value(&self, kind: &str, ancestors: &[NodeId], name: Option<&str>) -> bool {
-        self.registrations.iter().any(|r| {
-            ancestors
-                .iter()
-                .position(|n| *n == r.target)
-                .is_some_and(|index| {
+        ancestors.iter().enumerate().any(|(index, ancestor)| {
+            self.registrations
+                .get(ancestor)
+                .into_iter()
+                .flatten()
+                .any(|r| {
                     if index > 0 && !r.options.subtree {
                         return false;
                     }
@@ -162,8 +179,10 @@ impl MutationObservers {
         }
         let existing = self
             .registrations
-            .iter()
-            .find(|r| r.observer == observer && r.target == target && r.source.is_none());
+            .get(&target)
+            .into_iter()
+            .flatten()
+            .find(|r| r.observer == observer && r.source.is_none());
         let cost = options.cost();
         let previous_cost = existing.map_or(0, |r| r.options.cost());
         if cost > MAX_REGISTRATION_BYTES.saturating_sub(self.registration_bytes - previous_cost) {
@@ -174,35 +193,45 @@ impl MutationObservers {
         }
         if let Some(existing) = self
             .registrations
-            .iter_mut()
-            .find(|r| r.observer == observer && r.target == target && r.source.is_none())
+            .get_mut(&target)
+            .into_iter()
+            .flatten()
+            .find(|r| r.observer == observer && r.source.is_none())
         {
             existing.options = options;
         } else {
-            if self.registrations.len() >= MAX_REGISTRATIONS {
+            if self.count >= MAX_REGISTRATIONS {
                 return Err("mutation observer registration limit exceeded");
             }
             self.next_registration += 1;
-            self.registrations.push(Registration {
-                id: self.next_registration,
-                observer,
-                target,
-                options,
-                source: None,
-            });
+            self.count += 1;
+            self.registrations
+                .entry(target)
+                .or_default()
+                .push(Registration {
+                    id: self.next_registration,
+                    observer,
+                    options,
+                    source: None,
+                });
         }
         self.registration_bytes = self.registration_bytes - previous_cost + cost;
         Ok(())
     }
     fn remove_registrations(&mut self, mut remove: impl FnMut(&Registration) -> bool) {
         let bytes = &mut self.registration_bytes;
-        self.registrations.retain(|r| {
-            if remove(r) {
-                *bytes -= r.options.cost();
-                false
-            } else {
-                true
-            }
+        let count = &mut self.count;
+        self.registrations.retain(|_, list| {
+            list.retain(|r| {
+                if remove(r) {
+                    *bytes -= r.options.cost();
+                    *count -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            !list.is_empty()
         });
     }
     pub fn disconnect(&mut self, observer: u32) {
@@ -226,53 +255,54 @@ impl MutationObservers {
     pub fn removing(&mut self, removed: NodeId, ancestors: &[NodeId]) {
         let mut added = Vec::new();
         let mut added_bytes = 0;
-        for registration in &self.registrations {
-            if registration.options.subtree && ancestors.contains(&registration.target) {
-                let source = registration.id;
-                if !self
-                    .registrations
-                    .iter()
-                    .chain(added.iter())
-                    .any(|r: &Registration| {
-                        r.observer == registration.observer
-                            && r.target == removed
-                            && r.source == Some(source)
-                    })
-                {
-                    if self.registrations.len() + added.len() >= MAX_REGISTRATIONS {
-                        self.error =
-                            Some("mutation observer transient registration limit exceeded");
-                        break;
-                    }
-                    let cost = registration.options.cost();
-                    if cost
-                        > MAX_REGISTRATION_BYTES
-                            .saturating_sub(self.registration_bytes + added_bytes)
-                    {
-                        self.error =
-                            Some("mutation observer transient registration byte limit exceeded");
-                        break;
-                    }
-                    added_bytes += cost;
-                    self.next_registration += 1;
-                    added.push(Registration {
-                        id: self.next_registration,
-                        observer: registration.observer,
-                        target: removed,
-                        options: registration.options.clone(),
-                        source: Some(source),
-                    });
-                }
+        // Registration (id) order across all ancestors, as one flat list had.
+        let mut sources: Vec<&Registration> = ancestors
+            .iter()
+            .filter_map(|ancestor| self.registrations.get(ancestor))
+            .flatten()
+            .filter(|r| r.options.subtree)
+            .collect();
+        sources.sort_by_key(|r| r.id);
+        let existing = self.registrations.get(&removed);
+        for registration in sources {
+            let source = registration.id;
+            if existing
+                .into_iter()
+                .flatten()
+                .chain(added.iter())
+                .any(|r: &Registration| {
+                    r.observer == registration.observer && r.source == Some(source)
+                })
+            {
+                continue;
             }
+            if self.count + added.len() >= MAX_REGISTRATIONS {
+                self.error = Some("mutation observer transient registration limit exceeded");
+                break;
+            }
+            let cost = registration.options.cost();
+            if cost > MAX_REGISTRATION_BYTES.saturating_sub(self.registration_bytes + added_bytes) {
+                self.error = Some("mutation observer transient registration byte limit exceeded");
+                break;
+            }
+            added_bytes += cost;
+            self.next_registration += 1;
+            added.push(Registration {
+                id: self.next_registration,
+                observer: registration.observer,
+                options: registration.options.clone(),
+                source: Some(source),
+            });
         }
-        self.registrations.extend(added);
+        self.count += added.len();
+        self.registrations.entry(removed).or_default().extend(added);
         self.registration_bytes += added_bytes;
     }
     pub fn queue(&mut self, mutation: Mutation, ancestors: &[NodeId]) {
         let mut interested: Vec<(u32, bool)> = Vec::new();
         // Ancestor order followed by registration order determines the pending set.
         for ancestor in ancestors {
-            for r in self.registrations.iter().filter(|r| r.target == *ancestor) {
+            for r in self.registrations.get(ancestor).into_iter().flatten() {
                 if *ancestor != mutation.target && !r.options.subtree {
                     continue;
                 }
@@ -313,8 +343,10 @@ impl MutationObservers {
             self.error = Some("mutation observer queue byte limit exceeded");
             return;
         }
+        let order = NEXT_ORDER.with(|next| next.replace(next.get() + 1));
         for (observer, old) in interested {
             let mut record = mutation.clone();
+            record.order = order;
             if !old {
                 record.old_value = None;
             }
@@ -399,7 +431,7 @@ mod tests {
         let records = doc.observers.notify(1);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].target, nested);
-        assert_eq!(doc.observers.registrations.len(), 1);
+        assert_eq!(doc.observers.count, 1);
         assert_eq!(doc.observers.registration_bytes, 128);
         doc.set_attribute(nested, "id", "after").unwrap();
         assert!(doc.observers.take_records(1).is_empty());

@@ -1206,6 +1206,33 @@ fn parse_keyframe_blocks<'i>(
 // ---------------------------------------------------------------------------
 // @supports
 
+/// `CSS.supports(property, value)`: whether `value` is a valid value of
+/// `property` (without `!important`).
+pub fn supports_declaration(property: &str, value: &str) -> bool {
+    let mut parser = Parser::new(value);
+    let name = if property.starts_with("--") {
+        property.to_owned()
+    } else {
+        property.to_ascii_lowercase()
+    };
+    parser
+        .parse_entirely(|i| parse_declaration(&name, i).map_err(|_| crate::values::err()))
+        .is_ok_and(|declarations| {
+            !declarations.is_empty() && !declarations.iter().any(|d| d.important)
+        })
+}
+
+/// `CSS.supports(conditionText)`: a supports condition, or a bare
+/// declaration (as if it were in parentheses).
+pub fn supports_condition(text: &str) -> bool {
+    if let Ok(result) = Parser::new(text).parse_entirely(parse_supports_condition) {
+        return result;
+    }
+    Parser::new(text)
+        .parse_entirely(parse_supports_declaration)
+        .unwrap_or(false)
+}
+
 fn parse_supports_condition<'i>(input: &mut Parser<'i>) -> ParseResult<bool> {
     if input.try_parse(|i| i.expect_ident_matching("not")).is_ok() {
         return Ok(!parse_supports_in_parens(input)?);
@@ -1846,6 +1873,22 @@ mod tests {
         let mut seen = Vec::new();
         sheet.for_each_rule(&Device::default(), |r| seen.push(r.line));
         assert_eq!(seen, [1, 4]);
+    }
+
+    #[test]
+    fn supports_api() {
+        assert!(supports_declaration("display", "grid"));
+        assert!(supports_declaration("DISPLAY", "flex"));
+        assert!(supports_declaration("--anything", "1px solid"));
+        assert!(!supports_declaration("display", "grid !important"));
+        assert!(!supports_declaration("colr", "red"));
+        assert!(supports_condition(
+            "(display: grid) and (not (display: inline-grid-x))"
+        ));
+        assert!(supports_condition("display: flex"));
+        assert!(supports_condition("selector(a > b)"));
+        assert!(!supports_condition("(colr: red)"));
+        assert!(!supports_condition("display"));
     }
 
     #[test]

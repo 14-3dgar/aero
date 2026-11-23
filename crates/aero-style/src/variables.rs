@@ -128,9 +128,9 @@ pub fn apply_custom_declarations(
     // cannot be reused for other values while the entry exists.
     type Declared = BTreeMap<Arc<str>, Option<Arc<str>>>;
     type Key = (usize, Vec<(usize, usize)>);
-    type Memo = HashMap<Key, (Option<Arc<CustomMap>>, Declared, Option<Arc<CustomMap>>)>;
+    type Memo = crate::FxHashMap<Key, (Option<Arc<CustomMap>>, Declared, Option<Arc<CustomMap>>)>;
     thread_local! {
-        static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(HashMap::new());
+        static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::default());
     }
     let address = |s: &Arc<str>| Arc::as_ptr(s) as *const u8 as usize;
     let key: Key = (

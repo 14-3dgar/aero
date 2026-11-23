@@ -16,8 +16,9 @@ mod desktop;
 #[derive(Parser)]
 #[command(name = "aero", about = "Aero experimental web engine")]
 struct Args {
+    /// Without a command, desktop builds open the bundled start page.
     #[command(subcommand)]
-    command: Action,
+    command: Option<Action>,
 }
 
 #[derive(Subcommand)]
@@ -29,6 +30,10 @@ enum Action {
         /// Enable experimental retained JavaScript sessions (requires the script feature).
         #[arg(long)]
         scripts: bool,
+        /// Run scripts with the benchmark limits (implies --scripts), e.g.
+        /// `aero open --benchmark "speedometer/index.html?startAutomatically"`.
+        #[arg(long)]
+        benchmark: bool,
     },
     /// Render a local HTML document or http(s) URL through an isolated renderer process.
     Render {
@@ -117,16 +122,34 @@ fn load_document(input: &Path) -> Result<(Vec<u8>, Option<String>, Source)> {
     ))
 }
 
+/// Start page opened by `aero` with no command (the repo fixture, resolved
+/// at build time; missing when the binary is moved out of the checkout).
+#[cfg(feature = "desktop")]
+const START_PAGE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/html/flex-start-page.html"
+);
+
 fn main() -> Result<()> {
-    match Args::parse().command {
+    let Some(command) = Args::parse().command else {
         #[cfg(feature = "desktop")]
-        Action::Open { input, scripts } => desktop::open(input, scripts)?,
+        if Path::new(START_PAGE).is_file() {
+            return desktop::open(START_PAGE.into(), cfg!(feature = "script"), false);
+        }
+        use clap::CommandFactory;
+        Args::command().print_help()?;
+        return Ok(());
+    };
+    match command {
+        #[cfg(feature = "desktop")]
+        Action::Open {
+            input,
+            scripts,
+            benchmark,
+        } => desktop::open(input, scripts || benchmark, benchmark)?,
         #[cfg(feature = "script")]
         Action::ScriptRenderer => {
-            aero::script::process::serve(
-                &mut std::io::stdin().lock(),
-                &mut std::io::stdout().lock(),
-            )?;
+            aero::script::process::serve_stdio()?;
         }
         Action::Renderer => {
             let mut input = std::io::stdin().lock();

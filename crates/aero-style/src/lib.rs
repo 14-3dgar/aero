@@ -14,18 +14,19 @@ pub mod transform;
 pub mod values;
 pub mod variables;
 
-pub use cascade::{CascadeLevel, PresentationalHints, StyleTree, Stylist};
+pub use cascade::{CascadeLevel, PresentationalHints, Pseudos, Reuse, StyleTree, Stylist};
 pub use computed::{
     BOTTOM, ComputedBackgroundSize, ComputedFlexBasis, ComputedImage, ComputedLineHeight,
     ComputedShadow, ComputedStyle, ComputedVerticalAlign, LEFT, RIGHT, TOP, TextDecoration,
 };
-pub use element::{Element, ElementState};
+pub use element::{DOCUMENT_SCOPE, Element, ElementState};
 pub use properties::*;
 /// Fast non-cryptographic hash maps (as used by [`StyleTree`]) for engine-internal tables.
 pub use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 pub use selector::PseudoElement;
 pub use stylesheet::{
     Device, Diagnostic, Origin, Stylesheet, media_matches, parse_style_attribute,
+    supports_condition, supports_declaration,
 };
 pub use values::{ComputedLengthPercentage, ComputedSize, IntrinsicSize, Rgba};
 

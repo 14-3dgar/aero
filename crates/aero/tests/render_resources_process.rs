@@ -267,7 +267,7 @@ fn actual_page_css_waits_suspend_inline_and_external_scripts_but_allow_async_inp
         };
         let target = async_frame
             .display_list
-            .node_at(15., 15., 0., 200.)
+            .node_at(15., 15., 0., &Default::default(), 200.)
             .expect("early control hit target");
         renderer.click(1, Some(target), 15., 15.).unwrap();
         let clicked = renderer.render(1, &mut req, &fetch).unwrap().unwrap();

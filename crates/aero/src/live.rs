@@ -1,0 +1,689 @@
+//! A live scripted page: a driver thread runs one retained script renderer
+//! on its real-time event loop (timers, animation frames, posted tasks and
+//! resource completions run when due, not when the window repaints) and
+//! paints the document whenever it changed, at most once per display frame.
+//! As in a browser, the page's thread only lays the frame out (between an
+//! animation frame's callbacks and the next task); the renderer's raster
+//! thread turns it into pixels meanwhile, and the window picks up the newest
+//! frame on its own vsync and forwards input.
+use crate::{
+    client::RendererKiller,
+    page::PageFetch,
+    protocol::{self, RenderRequest},
+    render_resources::RenderResources,
+    resources::ThreadedResourcePool,
+    script::{ScriptView, ScriptViewport, client::ScriptClient, process::InputEvent},
+};
+use anyhow::Result;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+/// Shortest time between two paints (one 60 Hz display frame).
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_000);
+/// How often a loading page is polled for resource completions.
+const LOADING_POLL: Duration = Duration::from_millis(4);
+/// Active VM budget of the initial load and of each turn (ms): a script that
+/// runs longer is stopped (benchmarks get longer turns).
+const BUDGET_MS: u64 = 10_000;
+const BENCHMARK_BUDGET_MS: u64 = 30_000;
+/// How long the driver may be in one renderer call before leaving its page
+/// (a navigation, closing the window) ends the renderer instead of waiting.
+const UNRESPONSIVE: Duration = Duration::from_millis(500);
+
+/// `AERO_LIVE_TRACE=1` prints one line per paint and per raster to stderr.
+fn trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("AERO_LIVE_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// Where a document comes from: called on the driver thread, so a web
+/// document can be awaited there. Returns (HTML, document URL).
+pub type DocumentSource = Box<dyn FnOnce() -> Result<(Vec<u8>, Option<String>)> + Send>;
+
+/// The newest painted frame of a live page.
+pub struct LiveFrame {
+    pub epoch: u64,
+    pub width: u32,
+    pub height: u32,
+    pub scroll_y: f32,
+    pub content_height: f32,
+    pub display_items: usize,
+    /// RGBA, `width * height * 4` bytes.
+    pub pixels: Vec<u8>,
+    /// Layout (style, layout, frame compositing) and raster time.
+    pub layout_us: u64,
+    pub raster_us: u64,
+}
+
+/// Something the window should act on.
+pub enum LiveEvent {
+    /// The page navigated (a link, `location`, a form) to this absolute URL.
+    Navigate { epoch: u64, url: String },
+    /// The user copied text from the page.
+    Copy { text: String },
+    /// The document's session failed; it stays on its last frame.
+    Failed { epoch: u64, error: String },
+}
+
+enum Command {
+    Open {
+        epoch: u64,
+        source: DocumentSource,
+        fetch: PageFetch,
+        size: (u32, u32),
+    },
+    Resize(u32, u32),
+    Input {
+        epoch: u64,
+        event: InputEvent,
+    },
+}
+
+#[derive(Default)]
+struct Shared {
+    frame: Option<LiveFrame>,
+    events: Vec<LiveEvent>,
+    /// The cursor over the element under the pointer, and the title of the
+    /// open document.
+    cursor: String,
+    title: String,
+    /// Since when the driver has been in a renderer call, and how to end that
+    /// renderer.
+    busy: Option<(Instant, RendererKiller)>,
+}
+
+/// Options for the renderer process of a live page.
+#[derive(Clone, Default)]
+pub struct LiveOptions {
+    /// Run documents with `ScriptLimits::benchmark` (local benchmarks such as
+    /// Speedometer) instead of the default browsing limits.
+    pub benchmark: bool,
+}
+
+pub struct LivePage {
+    commands: Option<Sender<Command>>,
+    shared: Arc<Mutex<Shared>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LivePage {
+    /// Starts the driver thread; `wake` is called (from it) when a frame or
+    /// an event is ready.
+    pub fn spawn(
+        executable: PathBuf,
+        options: LiveOptions,
+        resource_pool: ThreadedResourcePool,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let (commands, receiver) = mpsc::channel();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let driver = Driver {
+            executable,
+            options,
+            resource_pool,
+            outbox: Outbox {
+                shared: Arc::clone(&shared),
+                wake,
+            },
+            client: None,
+            session: None,
+            next_frame: 1,
+            stats: Stats::default(),
+            probe: std::env::var("AERO_LIVE_PROBE")
+                .ok()
+                .map(|expression| (expression, Instant::now())),
+            accept_from: Arc::new(AtomicU64::new(u64::MAX)),
+            frame_epoch: Arc::new(AtomicU64::new(0)),
+        };
+        let thread = std::thread::Builder::new()
+            .name("aero-live-page".into())
+            .spawn(move || driver.run(receiver))
+            .expect("spawn live page driver");
+        Self {
+            commands: Some(commands),
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    /// Replaces the current document (closing its session) with navigation
+    /// `epoch`'s, shown in a viewport of `size` (width, height) CSS px.
+    pub fn open(&self, epoch: u64, source: DocumentSource, fetch: PageFetch, size: (u32, u32)) {
+        self.end_busy_renderer(UNRESPONSIVE);
+        self.send(Command::Open {
+            epoch,
+            source,
+            fetch,
+            size,
+        });
+    }
+    pub fn resize(&self, width: u32, height: u32) {
+        self.send(Command::Resize(width, height));
+    }
+    /// User input for navigation `epoch`'s document (dropped for others).
+    /// Pointer moves queued behind a newer one are skipped.
+    pub fn input(&self, epoch: u64, event: InputEvent) {
+        self.send(Command::Input { epoch, event });
+    }
+    /// The newest frame painted since the last call.
+    pub fn take_frame(&self) -> Option<LiveFrame> {
+        self.shared.lock().ok()?.frame.take()
+    }
+    /// The CSS cursor keyword for the element under the pointer.
+    pub fn cursor(&self) -> String {
+        self.shared
+            .lock()
+            .map(|shared| shared.cursor.clone())
+            .unwrap_or_default()
+    }
+    /// The open document's title.
+    pub fn title(&self) -> String {
+        self.shared
+            .lock()
+            .map(|shared| shared.title.clone())
+            .unwrap_or_default()
+    }
+    pub fn take_events(&self) -> Vec<LiveEvent> {
+        self.shared
+            .lock()
+            .map(|mut shared| std::mem::take(&mut shared.events))
+            .unwrap_or_default()
+    }
+    fn send(&self, command: Command) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(command);
+        }
+    }
+    /// Ends the renderer when the driver has been waiting on it for at least
+    /// `after`: its document is being left, and a script stuck in a loop would
+    /// otherwise hold the driver until its budget runs out.
+    fn end_busy_renderer(&self, after: Duration) {
+        if let Ok(shared) = self.shared.lock()
+            && let Some((since, killer)) = &shared.busy
+            && since.elapsed() >= after
+        {
+            killer.kill();
+        }
+    }
+}
+
+impl Drop for LivePage {
+    fn drop(&mut self) {
+        // Disconnecting the channel ends the driver, which closes its renderer.
+        self.end_busy_renderer(Duration::ZERO);
+        self.commands.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The open document of the driver.
+struct Session {
+    epoch: u64,
+    url: Option<String>,
+    viewport: ScriptViewport,
+    resources: RenderResources,
+    /// (revision, viewport) of the last paint.
+    painted: Option<(u64, u32, u32, u32)>,
+    last_paint: Option<Instant>,
+    /// Render inputs arrived since the last paint.
+    inputs_changed: bool,
+}
+
+/// The driver's side of `Shared`: what it publishes, and the window's wake.
+struct Outbox {
+    shared: Arc<Mutex<Shared>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+impl Outbox {
+    fn publish(&self, f: impl FnOnce(&mut Shared)) {
+        if let Ok(mut shared) = self.shared.lock() {
+            f(&mut shared);
+        }
+        (self.wake)();
+    }
+    /// Publishes a changed value (and wakes the window) only when it differs.
+    fn update(&self, value: &str, field: fn(&mut Shared) -> &mut String) {
+        let changed = self
+            .shared
+            .lock()
+            .is_ok_and(|mut shared| field(&mut shared) != value);
+        if changed {
+            self.publish(|shared| value.clone_into(field(shared)));
+        }
+    }
+    /// Takes the page's scroll offset for the next turns and forwards a
+    /// navigation it requested.
+    fn follow_page(&self, session: &mut Session, client: &mut ScriptClient) {
+        session.viewport.scroll_y = client.scroll_y();
+        if let Some(url) = client.take_navigation() {
+            let epoch = session.epoch;
+            self.publish(|shared| shared.events.push(LiveEvent::Navigate { epoch, url }));
+        }
+    }
+}
+
+struct Driver {
+    executable: PathBuf,
+    options: LiveOptions,
+    resource_pool: ThreadedResourcePool,
+    outbox: Outbox,
+    client: Option<ScriptClient>,
+    session: Option<Session>,
+    /// Id of the next asynchronous paint.
+    next_frame: u64,
+    /// Frames with lower ids belong to an earlier document.
+    accept_from: Arc<AtomicU64>,
+    /// The epoch of the document whose frames are accepted.
+    frame_epoch: Arc<AtomicU64>,
+    stats: Stats,
+    /// `AERO_LIVE_PROBE`: an expression logged to the console twice a second.
+    probe: Option<(String, Instant)>,
+}
+
+/// Driver activity per second, for `AERO_LIVE_TRACE`.
+struct Stats {
+    since: Instant,
+    turns: u32,
+    loading_turns: u32,
+    advance: Duration,
+    waited: Duration,
+}
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            turns: 0,
+            loading_turns: 0,
+            advance: Duration::ZERO,
+            waited: Duration::ZERO,
+        }
+    }
+}
+
+impl Driver {
+    fn spawn_client(&self) -> Result<ScriptClient> {
+        let env: &[(&str, &str)] = if self.options.benchmark {
+            &[("AERO_SCRIPT_LIMITS", "benchmark")]
+        } else {
+            &[]
+        };
+        let shared = Arc::clone(&self.outbox.shared);
+        let wake = Arc::clone(&self.outbox.wake);
+        let accept_from = Arc::clone(&self.accept_from);
+        let frame_epoch = Arc::clone(&self.frame_epoch);
+        ScriptClient::spawn_live(
+            &self.executable,
+            env,
+            Box::new(move |frame| {
+                if trace() {
+                    eprintln!(
+                        "live raster id={} raster_us={} items={}",
+                        frame.frame_id, frame.raster_us, frame.display_items
+                    );
+                }
+                if frame.frame_id < accept_from.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok(mut shared) = shared.lock() {
+                    shared.frame = Some(LiveFrame {
+                        epoch: frame_epoch.load(Ordering::Acquire),
+                        width: frame.width,
+                        height: frame.height,
+                        scroll_y: frame.scroll_y,
+                        content_height: frame.content_height,
+                        display_items: frame.display_items,
+                        pixels: frame.pixels,
+                        layout_us: frame.layout_us,
+                        raster_us: frame.raster_us,
+                    });
+                }
+                wake();
+            }),
+        )
+    }
+
+    fn run(mut self, commands: Receiver<Command>) {
+        let mut wait: Option<Duration> = None;
+        loop {
+            let idle = Instant::now();
+            let command = match wait {
+                None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(wait) => commands.recv_timeout(wait),
+            };
+            self.stats.waited += idle.elapsed();
+            self.set_busy(true);
+            match command {
+                Ok(command) => {
+                    // Apply everything queued before running the page again;
+                    // only the newest of consecutive pointer moves matters.
+                    let mut queued = std::iter::once(command)
+                        .chain(commands.try_iter())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .peekable();
+                    while let Some(command) = queued.next() {
+                        if !(is_pointer_move(&command)
+                            && queued.peek().is_some_and(is_pointer_move))
+                        {
+                            self.handle(command);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            wait = match self.step() {
+                Ok(wait) => wait,
+                Err(error) => {
+                    self.fail(error);
+                    None
+                }
+            };
+            self.set_busy(false);
+        }
+        if let Some(mut client) = self.client.take()
+            && self.session.is_some()
+        {
+            let _ = client.close();
+        }
+    }
+
+    /// Publishes that the driver is (or is no longer) in renderer calls.
+    fn set_busy(&self, busy: bool) {
+        let busy = busy
+            .then(|| {
+                self.client
+                    .as_ref()
+                    .map(|client| (Instant::now(), client.killer()))
+            })
+            .flatten();
+        if let Ok(mut shared) = self.outbox.shared.lock() {
+            shared.busy = busy;
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        let result = match command {
+            Command::Open {
+                epoch,
+                source,
+                fetch,
+                size,
+            } => self.open(epoch, source, fetch, size),
+            Command::Resize(width, height) => {
+                if let Some(session) = &mut self.session {
+                    session.viewport.width = width;
+                    session.viewport.height = height;
+                }
+                Ok(())
+            }
+            Command::Input { epoch, event } => self.input(epoch, event),
+        };
+        if let Err(error) = result {
+            self.fail(error);
+        }
+    }
+
+    fn open(
+        &mut self,
+        epoch: u64,
+        source: DocumentSource,
+        fetch: PageFetch,
+        (width, height): (u32, u32),
+    ) -> Result<()> {
+        let viewport = ScriptViewport {
+            width,
+            height,
+            scroll_y: 0.,
+        };
+        // Reuse the renderer when its previous document closes cleanly.
+        if self.session.take().is_some()
+            && let Some(client) = &mut self.client
+            && client.close().is_err()
+        {
+            self.client = None;
+        }
+        let session = Session {
+            epoch,
+            url: None,
+            viewport,
+            resources: RenderResources::new(self.resource_pool.render_loader({
+                let fetch = Arc::clone(&fetch);
+                move |url| fetch(url)
+            })),
+            painted: None,
+            last_paint: None,
+            inputs_changed: false,
+        };
+        // A failed open still owns the epoch (its error is reported for it).
+        let (html, url) = match source() {
+            Ok(document) => document,
+            Err(error) => {
+                self.session = Some(session);
+                return Err(error);
+            }
+        };
+        let client = match self.client.take() {
+            Some(client) => client,
+            None => self.spawn_client()?,
+        };
+        // Frames of the previous document still in flight are dropped.
+        self.frame_epoch.store(epoch, Ordering::Release);
+        self.accept_from.store(self.next_frame, Ordering::Release);
+        let client = self.client.insert(client);
+        let busy = (Instant::now(), client.killer());
+        if let Ok(mut shared) = self.outbox.shared.lock() {
+            shared.busy = Some(busy);
+        }
+        self.session = Some(Session {
+            url: url.clone(),
+            ..session
+        });
+        self.outbox.publish(|shared| {
+            shared.cursor.clear();
+            shared.title.clear();
+        });
+        let loader = self.resource_pool.loader(move |url| fetch(url));
+        let budget = if self.options.benchmark {
+            BENCHMARK_BUDGET_MS
+        } else {
+            BUDGET_MS
+        };
+        let errors = client.open_progressive_with_loader(
+            html,
+            budget,
+            ScriptView {
+                width: viewport.width,
+                height: viewport.height,
+                scroll_y: viewport.scroll_y,
+                url,
+                resources: Vec::new(),
+            },
+            Box::new(loader),
+        )?;
+        report(&errors, "page script");
+        let session = self.session.as_mut().expect("just opened");
+        self.outbox.follow_page(session, client);
+        Ok(())
+    }
+
+    fn input(&mut self, epoch: u64, event: InputEvent) -> Result<()> {
+        let (Some(session), Some(client)) = (&mut self.session, &mut self.client) else {
+            return Ok(());
+        };
+        if session.epoch != epoch {
+            return Ok(());
+        }
+        let pointer = !matches!(event, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. });
+        let outcome = client.input(event)?;
+        report(&outcome.errors, "page input");
+        if pointer {
+            self.outbox
+                .update(&outcome.cursor, |shared| &mut shared.cursor);
+        }
+        if let Some(text) = outcome.clipboard {
+            self.outbox
+                .publish(|shared| shared.events.push(LiveEvent::Copy { text }));
+        }
+        self.outbox.follow_page(session, client);
+        Ok(())
+    }
+
+    /// Runs the page until nothing is runnable (or after an animation frame),
+    /// paints it if it changed, and returns how long to wait for the next task
+    /// (None: until a command arrives).
+    fn step(&mut self) -> Result<Option<Duration>> {
+        let (Some(session), Some(client)) = (&mut self.session, &mut self.client) else {
+            return Ok(None);
+        };
+        // Render inputs (images, fonts) fetched for earlier paints.
+        if session.resources.poll()? {
+            let request = RenderRequest {
+                version: protocol::VERSION,
+                request_id: session.epoch,
+                html: Vec::new(),
+                width: session.viewport.width,
+                height: session.viewport.height,
+                scroll_y: session.viewport.scroll_y,
+                url: session.url.clone(),
+                resources: session.resources.inputs().to_vec(),
+                discovery_only: false,
+                diagnostics: false,
+            };
+            client.update_render_inputs(&request)?;
+            session.inputs_changed = true;
+        }
+        let advance = Instant::now();
+        let errors = client.advance_with_viewport(0., Some(session.viewport))?;
+        report(&errors, "page task");
+        self.outbox.follow_page(session, client);
+        if let Some((expression, last)) = &mut self.probe
+            && last.elapsed() >= Duration::from_millis(500)
+        {
+            *last = Instant::now();
+            let errors = client.evaluate(format!(
+                "try {{ console.log('probe:', JSON.stringify({expression})) }} catch (e) {{ console.log('probe error:', String(e)) }}"
+            ))?;
+            report(&errors, "probe");
+        }
+        // The renderer already prints the page console to stderr.
+        client.take_console();
+        if trace() {
+            let stats = &mut self.stats;
+            stats.advance += advance.elapsed();
+            stats.turns += 1;
+            stats.loading_turns += u32::from(client.is_loading());
+            if stats.since.elapsed() >= Duration::from_secs(1) {
+                eprintln!(
+                    "live stats turns={} loading_turns={} advance_ms={} waited_ms={} delay={:?}",
+                    stats.turns,
+                    stats.loading_turns,
+                    stats.advance.as_millis(),
+                    stats.waited.as_millis(),
+                    client.next_delay_ms()
+                );
+                *stats = Stats::default();
+            }
+        }
+        let viewport = session.viewport;
+        let key = (
+            client.revision(),
+            viewport.width,
+            viewport.height,
+            viewport.scroll_y.to_bits(),
+        );
+        let mut wait = client
+            .next_delay_ms()
+            .map(|ms| Duration::from_secs_f64(ms.max(0.) / 1000.));
+        if self.probe.is_some() {
+            wait = Some(wait.map_or(Duration::from_millis(500), |w| {
+                w.min(Duration::from_millis(500))
+            }));
+        }
+        if session.painted != Some(key) || session.inputs_changed {
+            let since = session.last_paint.map_or(FRAME_INTERVAL, |t| t.elapsed());
+            if since >= FRAME_INTERVAL {
+                session.last_paint = Some(Instant::now());
+                let frame_id = self.next_frame;
+                self.next_frame += 1;
+                let started = Instant::now();
+                let frame = client.paint_async(viewport, frame_id)?;
+                if trace() {
+                    eprintln!(
+                        "live paint id={frame_id} layout_us={} round_trip_us={}",
+                        frame.layout_us,
+                        started.elapsed().as_micros()
+                    );
+                }
+                session.painted = Some((
+                    frame.revision,
+                    viewport.width,
+                    viewport.height,
+                    viewport.scroll_y.to_bits(),
+                ));
+                session.inputs_changed = false;
+                self.outbox.update(&frame.title, |shared| &mut shared.title);
+                let missing: Vec<String> = frame
+                    .missing
+                    .iter()
+                    .filter(|url| !client.stylesheet_pending(url))
+                    .cloned()
+                    .collect();
+                session.resources.discover(&missing)?;
+            } else {
+                let due = FRAME_INTERVAL - since;
+                wait = Some(wait.map_or(due, |wait| wait.min(due)));
+            }
+        }
+        let (Some(session), Some(client)) = (&self.session, &self.client) else {
+            return Ok(wait);
+        };
+        if client.is_loading() || session.resources.is_loading() {
+            wait = Some(wait.map_or(LOADING_POLL, |wait| wait.min(LOADING_POLL)));
+        }
+        Ok(wait)
+    }
+
+    fn fail(&mut self, error: anyhow::Error) {
+        let epoch = self.session.as_ref().map_or(0, |session| session.epoch);
+        eprintln!("page session failed: {error:#}");
+        // The renderer may be in any state after a failure: start a new one
+        // for the next document.
+        if let Some(mut client) = self.client.take() {
+            let _ = client.terminate();
+        }
+        self.session = None;
+        self.outbox.publish(|shared| {
+            shared.events.push(LiveEvent::Failed {
+                epoch,
+                error: format!("{error:#}"),
+            })
+        });
+    }
+}
+
+fn is_pointer_move(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Input {
+            event: InputEvent::PointerMove { .. },
+            ..
+        }
+    )
+}
+
+fn report(errors: &[String], kind: &str) {
+    for error in errors {
+        eprintln!("{kind}: {error}");
+    }
+}

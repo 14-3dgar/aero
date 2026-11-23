@@ -7,7 +7,8 @@ use crate::style::DomElement;
 use crate::subresource::Subresources;
 use aero_style::Element as _;
 use image::RgbaImage;
-use std::collections::HashMap;
+/// Keyed by node ids and small tuples: no DoS-resistant hashing needed.
+type HashMap<K, V> = aero_style::FxHashMap<K, V>;
 use std::sync::{Arc, OnceLock};
 
 /// An image whose dimensions are known and whose pixels decode on first use.
@@ -22,9 +23,42 @@ pub struct ImageData {
 enum Source {
     Encoded(Arc<[u8]>),
     Svg(Box<resvg::usvg::Tree>),
+    /// An inline `<svg>` drawn with `transform`: parsing and raster wait until
+    /// paint needs the pixels (layout and geometry reads only need the size).
+    Inline(Arc<InlineSvg>, resvg::tiny_skia::Transform),
+    /// Pixels another thread produces (a canvas bitmap still being drawn).
+    Pending(Box<dyn FnOnce() -> Option<RgbaImage> + Send>),
+}
+
+/// Serialized inline SVG markup and its tree, parsed on first use.
+struct InlineSvg {
+    xml: Box<str>,
+    tree: OnceLock<Option<Arc<resvg::usvg::Tree>>>,
+}
+
+impl InlineSvg {
+    fn tree(&self) -> Option<&resvg::usvg::Tree> {
+        self.tree
+            .get_or_init(|| parse_inline_svg(&self.xml))
+            .as_deref()
+    }
 }
 
 impl ImageData {
+    /// A `width` x `height` image whose pixels `pixels` produces on first use.
+    pub(crate) fn pending(
+        width: u32,
+        height: u32,
+        pixels: Box<dyn FnOnce() -> Option<RgbaImage> + Send>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            source: std::sync::Mutex::new(Some(Source::Pending(pixels))),
+            pixels: OnceLock::new(),
+        }
+    }
+
     pub fn decoded(image: RgbaImage) -> Self {
         Self {
             width: image.width(),
@@ -38,7 +72,7 @@ impl ImageData {
     /// `None` for unsupported, malformed or oversized images.
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let (width, height, source) = if looks_like_svg(bytes) {
-            let tree = resvg::usvg::Tree::from_data(bytes, svg_options()).ok()?;
+            let tree = resvg::usvg::Tree::from_data(bytes, svg_options_for(bytes)).ok()?;
             let size = tree.size();
             let (w, h) = (size.width().ceil() as u32, size.height().ceil() as u32);
             (w, h, Source::Svg(Box::new(tree)))
@@ -73,7 +107,16 @@ impl ImageData {
             .get_or_init(|| {
                 let image = match self.source.lock().ok()?.take()? {
                     Source::Encoded(bytes) => decode(&bytes)?,
-                    Source::Svg(tree) => render_svg(&tree, self.width, self.height)?,
+                    Source::Svg(tree) => render_svg(
+                        &tree,
+                        resvg::tiny_skia::Transform::identity(),
+                        self.width,
+                        self.height,
+                    )?,
+                    Source::Inline(svg, transform) => {
+                        render_svg(svg.tree()?, transform, self.width, self.height)?
+                    }
+                    Source::Pending(pixels) => pixels()?,
                 };
                 (image.dimensions() == (self.width, self.height)).then_some(image)
             })
@@ -193,6 +236,17 @@ pub fn load_css_images(
 }
 
 /// SVG parsing options with the bundled fonts for `<text>` (no system font access).
+/// The options for parsing `data`: documents without `<text` never consult the
+/// font database, so they parse with options that skip loading the bundled fonts.
+fn svg_options_for(data: &[u8]) -> &'static resvg::usvg::Options<'static> {
+    static PLAIN: std::sync::OnceLock<resvg::usvg::Options<'static>> = std::sync::OnceLock::new();
+    let compressed = data.starts_with(&[0x1f, 0x8b]);
+    if compressed || memchr::memmem::find(data, b"<text").is_some() {
+        return svg_options();
+    }
+    PLAIN.get_or_init(resvg::usvg::Options::default)
+}
+
 fn svg_options() -> &'static resvg::usvg::Options<'static> {
     static OPTIONS: std::sync::OnceLock<resvg::usvg::Options<'static>> = std::sync::OnceLock::new();
     OPTIONS.get_or_init(|| {
@@ -210,13 +264,14 @@ fn svg_options() -> &'static resvg::usvg::Options<'static> {
 }
 
 /// Rasterizes a parsed SVG document at its intrinsic `width`×`height`.
-fn render_svg(tree: &resvg::usvg::Tree, width: u32, height: u32) -> Option<RgbaImage> {
+fn render_svg(
+    tree: &resvg::usvg::Tree,
+    transform: resvg::tiny_skia::Transform,
+    width: u32,
+    height: u32,
+) -> Option<RgbaImage> {
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
-    resvg::render(
-        tree,
-        resvg::tiny_skia::Transform::identity(),
-        &mut pixmap.as_mut(),
-    );
+    resvg::render(tree, transform, &mut pixmap.as_mut());
     // tiny-skia pixels are premultiplied; images here are straight alpha.
     let mut data = pixmap.take();
     for px in data.chunks_exact_mut(4) {
@@ -284,7 +339,7 @@ fn load_all_cached(inputs: &[&[u8]]) -> Vec<Option<Arc<ImageData>>> {
     let mut fresh = Vec::new();
     let results = CACHE.with(|c| {
         let (map, total) = &mut *c.borrow_mut();
-        let mut found: HashMap<(u64, usize), Option<Arc<ImageData>>> = HashMap::new();
+        let mut found: HashMap<(u64, usize), Option<Arc<ImageData>>> = HashMap::default();
         for (&i, image) in misses.iter().zip(probed) {
             fresh.extend(image.clone());
             let size = image.as_ref().map_or(0, |i| i.size());
@@ -324,7 +379,7 @@ pub fn load_document_images_for(
     };
     // Find every image first, then decode them together.
     let mut uses: Vec<(NodeId, usize)> = Vec::new();
-    let mut urls: HashMap<String, usize> = HashMap::new();
+    let mut urls: HashMap<String, usize> = HashMap::default();
     let mut bytes = Vec::new();
     let mut pending = vec![doc.root];
     while let Some(id) = pending.pop() {
@@ -356,6 +411,10 @@ pub fn load_document_images_for(
         while let Some(c) = child {
             pending.push(c);
             child = doc.node(c).previous_sibling;
+        }
+        // Images in shadow trees render too.
+        if let Some(root) = doc.shadow_root(id) {
+            pending.push(root);
         }
     }
     let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
@@ -521,8 +580,9 @@ fn source_size(sizes: &str, device: &aero_style::Device) -> f32 {
 }
 
 /// An inline `<svg>` element kept as a parsed tree so it can be rasterized at its used size.
+#[derive(Clone)]
 pub struct SvgImage {
-    tree: Arc<resvg::usvg::Tree>,
+    svg: Arc<InlineSvg>,
     /// Intrinsic size from the `width`/`height` attributes and `viewBox` (300×150 default,
     /// keeping the `viewBox` ratio).
     pub size: (f32, f32),
@@ -729,10 +789,54 @@ pub fn load_inline_svgs(
     doc: &Document,
     styled: &crate::style::StyledDocument<'_>,
 ) {
+    load_inline_svgs_kept(cache, doc, styled, None);
+}
+
+/// Inline SVG images of a layout kept for the next one: an `<svg>` whose
+/// subtree was not touched since `version` and whose elements have the very
+/// same computed style objects serializes to the same markup, so its image
+/// (and its parsed tree) is reused.
+pub(crate) struct SvgMemo {
+    version: u64,
+    /// The render generation of the cascade the memo was built after.
+    generation: u32,
+    /// Every inline SVG got an entry (sprite users never do).
+    complete: bool,
+    entries: HashMap<NodeId, (SubtreeStyles, SvgImage)>,
+}
+/// The computed styles of an SVG subtree's elements, in tree order.
+type SubtreeStyles = Arc<[Arc<aero_style::ComputedStyle>]>;
+
+/// `load_inline_svgs` reusing `prior`'s images where they still hold; returns
+/// this layout's memo.
+pub(crate) fn load_inline_svgs_kept(
+    cache: &mut ImageCache,
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+    prior: Option<&SvgMemo>,
+) -> SvgMemo {
     use crate::dom::NodeKind;
+    let mut memo = SvgMemo {
+        version: doc.version(),
+        generation: styled.generation,
+        complete: true,
+        entries: HashMap::default(),
+    };
+    let verify = prior.is_some() && std::env::var_os("AERO_VERIFY_MEMO").is_some();
+    // Subtrees the cascade found unchanged since the cascade `prior` was built
+    // after (no node changed, every style kept) keep all their entries, so the
+    // walk skips them.
+    let pruned =
+        prior.filter(|prior| prior.complete && styled.prior_generation == Some(prior.generation));
     let mut by_id: Option<HashMap<String, NodeId>> = None;
     let mut pending = vec![doc.root];
     while let Some(id) = pending.pop() {
+        if pruned.is_some() && styled.unchanged.contains(id) {
+            continue;
+        }
+        if let Some(root) = doc.shadow_root(id) {
+            pending.push(root);
+        }
         let Some(e) = DomElement::new(doc, id) else {
             let mut child = doc.node(id).last_child;
             while let Some(c) = child {
@@ -749,16 +853,23 @@ pub fn load_inline_svgs(
                 // Sprite references (`<use href="#icon">`) to elements outside this subtree.
                 let mut defs = String::new();
                 let mut stack = vec![id];
-                let mut inside = std::collections::HashSet::new();
+                let mut inside = aero_style::FxHashSet::default();
                 let mut wanted = Vec::new();
+                let mut touched = 0;
+                let mut styles: Vec<&Arc<aero_style::ComputedStyle>> = Vec::new();
                 while let Some(n) = stack.pop() {
                     inside.insert(n);
-                    if let Some(el) = DomElement::new(doc, n)
-                        && el.local_name() == "use"
-                        && let Some(href) = el.attr("href").or_else(|| xlink_href(doc, n))
-                        && let Some(target) = href.strip_prefix('#')
-                    {
-                        wanted.push(target.to_owned());
+                    touched = touched.max(doc.touched(n));
+                    if let Some(el) = DomElement::new(doc, n) {
+                        if let Some(style) = styled.tree.styles.get(&el) {
+                            styles.push(style);
+                        }
+                        if el.local_name() == "use"
+                            && let Some(href) = el.attr("href").or_else(|| xlink_href(doc, n))
+                            && let Some(target) = href.strip_prefix('#')
+                        {
+                            wanted.push(target.to_owned());
+                        }
                     }
                     let mut child = doc.node(n).first_child;
                     while let Some(c) = child {
@@ -766,6 +877,31 @@ pub fn load_inline_svgs(
                         child = doc.node(c).next_sibling;
                     }
                 }
+                // Sprites read elements elsewhere in the document: never kept.
+                if wanted.is_empty()
+                    && let Some((kept_styles, image)) = prior.and_then(|prior| {
+                        prior.entries.get(&id).filter(|_| touched <= prior.version)
+                    })
+                    && kept_styles.len() == styles.len()
+                    && kept_styles
+                        .iter()
+                        .zip(&styles)
+                        .all(|(a, b)| Arc::ptr_eq(a, b) || **a == ***b)
+                {
+                    // AERO_VERIFY_MEMO: the kept markup must equal a fresh serialization.
+                    if verify {
+                        let fresh =
+                            load_inline_svgs_kept(&mut ImageCache::default(), doc, styled, None);
+                        if fresh.entries.get(&id).map(|(_, f)| &f.svg.xml) != Some(&image.svg.xml) {
+                            eprintln!("svg memo mismatch: {id:?}");
+                        }
+                    }
+                    cache.svgs.insert(id, image.clone());
+                    memo.entries
+                        .insert(id, (kept_styles.clone(), image.clone()));
+                    continue;
+                }
+                let wanted_none = wanted.is_empty();
                 if !wanted.is_empty() {
                     let index = by_id.get_or_insert_with(|| ids(doc));
                     for target in wanted {
@@ -821,17 +957,23 @@ pub fn load_inline_svgs(
                 {
                     xml.insert_str(close, &format!("<defs>{defs}</defs>"));
                 }
-                if let Some(tree) = parse_inline_svg(&xml) {
-                    cache.svgs.insert(
-                        id,
-                        SvgImage {
-                            tree,
-                            size,
-                            natural_width,
-                            fit,
-                        },
-                    );
+                // Markup that does not parse paints nothing (the box keeps its size).
+                let image = SvgImage {
+                    svg: Arc::new(InlineSvg {
+                        xml: xml.into(),
+                        tree: OnceLock::new(),
+                    }),
+                    size,
+                    natural_width,
+                    fit,
+                };
+                if wanted_none {
+                    let styles: Arc<[_]> = styles.into_iter().cloned().collect();
+                    memo.entries.insert(id, (styles, image.clone()));
+                } else {
+                    memo.complete = false;
                 }
+                cache.svgs.insert(id, image);
             }
             continue;
         }
@@ -841,6 +983,32 @@ pub fn load_inline_svgs(
             child = doc.node(c).previous_sibling;
         }
     }
+    if let Some(prior) = pruned {
+        for (&id, entry) in &prior.entries {
+            if styled.unchanged.contains(id) && doc.get(id).is_some() {
+                cache.svgs.insert(id, entry.1.clone());
+                memo.entries.insert(id, entry.clone());
+            }
+        }
+        // AERO_VERIFY_MEMO: the same images as a full walk.
+        if verify {
+            let mut fresh_cache = ImageCache::default();
+            let fresh = load_inline_svgs_kept(&mut fresh_cache, doc, styled, None);
+            let xml = |c: &ImageCache| {
+                let mut v: Vec<_> = c
+                    .svgs
+                    .iter()
+                    .map(|(id, i)| (*id, i.svg.xml.clone()))
+                    .collect();
+                v.sort_by_key(|(id, _)| (id.arena_index(), id.generation()));
+                v
+            };
+            if xml(&fresh_cache) != xml(cache) || fresh.entries.len() != memo.entries.len() {
+                eprintln!("svg prune mismatch");
+            }
+        }
+    }
+    memo
 }
 
 /// Parses serialized inline SVG, reusing trees across renders: script turns and
@@ -863,7 +1031,7 @@ fn parse_inline_svg(xml: &str) -> Option<Arc<resvg::usvg::Tree>> {
     if hit.is_some() {
         return hit;
     }
-    let tree = Arc::new(resvg::usvg::Tree::from_str(xml, svg_options()).ok()?);
+    let tree = Arc::new(resvg::usvg::Tree::from_str(xml, svg_options_for(xml.as_bytes())).ok()?);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         let (map, len) = &mut *c;
@@ -889,7 +1057,7 @@ fn xlink_href(doc: &Document, id: NodeId) -> Option<&str> {
 }
 
 fn ids(doc: &Document) -> HashMap<String, NodeId> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     let mut pending = vec![doc.root];
     while let Some(id) = pending.pop() {
         if let Some(e) = DomElement::new(doc, id)
@@ -927,24 +1095,18 @@ impl ImageCache {
         if let Some(hit) = self.rasterized.lock().ok()?.get(&key) {
             return Some(hit.clone());
         }
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
         // Without a viewBox, user units are CSS pixels: no scaling, the box clips.
         let transform = svg
             .fit
             .map_or(resvg::tiny_skia::Transform::identity(), |f| {
                 f.transform(w as f32, h as f32)
             });
-        resvg::render(&svg.tree, transform, &mut pixmap.as_mut());
-        let mut data = pixmap.take();
-        for px in data.chunks_exact_mut(4) {
-            let a = u32::from(px[3]);
-            if a > 0 && a < 255 {
-                for c in &mut px[..3] {
-                    *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
-        }
-        let image = Arc::new(ImageData::decoded(RgbaImage::from_raw(w, h, data)?));
+        let image = Arc::new(ImageData {
+            width: w,
+            height: h,
+            source: std::sync::Mutex::new(Some(Source::Inline(svg.svg.clone(), transform))),
+            pixels: OnceLock::new(),
+        });
         self.rasterized.lock().ok()?.insert(key, image.clone());
         Some(image)
     }
@@ -953,6 +1115,65 @@ impl ImageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "script")]
+    fn kept_inline_svgs_are_reused_until_their_subtree_or_styles_change() {
+        type Svgs = HashMap<NodeId, (usize, Box<str>)>;
+        let run = |doc: &Document,
+                   prior: Option<&(crate::style::StylePrior, SvgMemo)>|
+         -> ((crate::style::StylePrior, SvgMemo), Svgs) {
+            let (styled, kept) = crate::style::style_document_kept(
+                doc,
+                aero_style::Device::default(),
+                &mut crate::subresource::Subresources::none(),
+                prior.map(|(styles, _)| styles),
+                true,
+            )
+            .unwrap();
+            let mut cache = ImageCache::default();
+            let memo = load_inline_svgs_kept(&mut cache, doc, &styled, prior.map(|(_, svgs)| svgs));
+            let svgs = cache
+                .svgs
+                .iter()
+                .map(|(id, image)| {
+                    (
+                        *id,
+                        (Arc::as_ptr(&image.svg) as usize, image.svg.xml.clone()),
+                    )
+                })
+                .collect();
+            ((kept.unwrap(), memo), svgs)
+        };
+        let mut doc = crate::parser::parse(
+            br#"<style>.hot circle { fill: red }</style><svg id=b width=5 height=5><rect width=5 height=5></rect></svg><div id=d><svg id=a width=10 height=10><circle r=4></circle></svg></div>"#,
+        )
+        .unwrap();
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let (kept, first) = run(&doc, None);
+        let (kept, again) = run(&doc, Some(&kept));
+        assert_eq!(again, first, "nothing changed: the same images");
+        // A style change inside `a` (through an ancestor class) re-serializes `a`
+        // only (`b` precedes the changed element, so its styles are kept).
+        let d = doc.get_element_by_id("d").unwrap();
+        doc.set_attribute(d, "class", "hot").unwrap();
+        let (kept, styled) = run(&doc, Some(&kept));
+        assert_ne!(styled[&a], again[&a]);
+        assert!(
+            styled[&a].1.contains("red") || styled[&a].1.contains("255"),
+            "{}",
+            styled[&a].1
+        );
+        assert_eq!(styled[&b], again[&b]);
+        // An attribute change in `b`'s subtree re-serializes `b`.
+        let rect = doc.node(b).first_child.unwrap();
+        doc.set_attribute(rect, "width", "3").unwrap();
+        let (_, changed) = run(&doc, Some(&kept));
+        assert_ne!(changed[&b], styled[&b]);
+        assert_eq!(changed[&a], styled[&a]);
+        assert!(changed[&b].1.contains("width=\"3\""), "{}", changed[&b].1);
+    }
 
     #[test]
     fn view_box_fit_follows_preserve_aspect_ratio() {
@@ -1016,5 +1237,22 @@ mod tests {
             select_image_source(&doc, img, e, &device).as_deref(),
             Some("big.webp")
         );
+    }
+
+    #[test]
+    fn shadow_tree_images_load() {
+        let doc = crate::parser::parse(
+            b"<div id=host><template shadowrootmode=closed><img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAAC56t6BAAAAEUlEQVR4nGP4z8DwH4QZMBgAoXkL9U3EmgcAAAAASUVORK5CYII='></template></div>",
+        )
+        .unwrap();
+        let host = doc.get_element_by_id("host").unwrap();
+        let root = doc.shadow_root(host).unwrap();
+        let img = doc.children(root).next().unwrap();
+        let cache = load_document_images(&doc, &mut Subresources::none());
+        let image = cache
+            .by_node
+            .get(&img)
+            .expect("the shadow tree image loads");
+        assert_eq!((image.width, image.height), (2, 3));
     }
 }

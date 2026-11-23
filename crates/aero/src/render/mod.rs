@@ -9,10 +9,10 @@
 //! overflow clipping and visibility. Floats, absolute positioning, tables,
 //! flex and grid currently lay out as ordinary blocks.
 use crate::dom::NodeId;
+pub use crate::dom::ScrollOffsets;
 use aero_style::{ComputedStyle, FontFamily, FontStyle};
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,11 +113,14 @@ impl Face {
 
     pub fn for_style(style: &ComputedStyle) -> Self {
         type Key = (usize, u16, bool, u64);
-        type Cache = HashMap<Key, (Arc<[FontFamily]>, Face)>;
+        type Cache = aero_style::FxHashMap<Key, (Arc<[FontFamily]>, Face)>;
         thread_local! {
             /// Faces by (family list, weight, italic, web font generation). Values keep the
             /// family list alive so its address cannot be reused by another list.
-            static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(HashMap::new());
+            static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache::default());
+            /// The last lookup: consecutive words of a run share their style. The key's
+            /// family list is alive in `CACHE` while it is set (cleared with it).
+            static LAST: std::cell::Cell<Option<(Key, Face)>> = const { std::cell::Cell::new(None) };
         }
         let italic = style.font_style != FontStyle::Normal;
         let key = (
@@ -126,7 +129,13 @@ impl Face {
             italic,
             text::web_faces_generation(),
         );
+        if let Some((last, face)) = LAST.get()
+            && last == key
+        {
+            return face;
+        }
         if let Some(face) = CACHE.with(|c| c.borrow().get(&key).map(|v| v.1)) {
+            LAST.set(Some((key, face)));
             return face;
         }
         let face = Self::resolve(style);
@@ -137,6 +146,7 @@ impl Face {
             }
             c.insert(key, (style.font_family.clone(), face));
         });
+        LAST.set(Some((key, face)));
         face
     }
 
@@ -263,11 +273,11 @@ pub enum DisplayItem {
         node: NodeId,
         x: f32,
         baseline: f32,
-        text: String,
+        text: std::sync::Arc<str>,
         size: f32,
         face: Face,
         color: [u8; 4],
-        href: Option<String>,
+        href: Option<std::sync::Arc<str>>,
         /// Extra advance after each character (`letter-spacing`).
         #[serde(default)]
         letter_spacing: f32,
@@ -331,6 +341,13 @@ pub enum DisplayItem {
     /// Following items belong to a `position: fixed` box: they stay put in the viewport
     /// as the page scrolls. Closed by `PopSticky`.
     PushFixed,
+    /// Following items are the content of the scroll container `node`: they
+    /// paint moved up and left by its scroll position (`ScrollOffsets`) until
+    /// the matching `PopScroll`.
+    PushScroll {
+        node: NodeId,
+    },
+    PopScroll,
     /// Layout-internal marker of an absolutely positioned box's static position;
     /// it moves with its surrounding items and is removed before the list is returned.
     Anchor {
@@ -376,6 +393,23 @@ pub enum DisplayItem {
         stops: Vec<(f32, [u8; 4])>,
         repeating: bool,
     },
+    /// Layout-internal: a shared run of items (a cached formatting root's layout)
+    /// placed `dx`, `dy` from where it was laid out, with its anchor ids shifted by
+    /// `anchor_shift` and its image indices by `image_shift` (items kept from an
+    /// earlier layout index that layout's image list). Layout flattens groups
+    /// before it returns a display list, so painting, hit testing and IPC never
+    /// see one.
+    #[doc(hidden)]
+    #[serde(skip)]
+    Group {
+        items: std::sync::Arc<[DisplayItem]>,
+        dx: f32,
+        dy: f32,
+        anchor_shift: u32,
+        image_shift: usize,
+        /// Some item inside is a `PushSticky` that has no container yet.
+        open_sticky: bool,
+    },
 }
 
 /// A CSS filter operation with resolved values (Filter Effects §6).
@@ -398,6 +432,42 @@ pub enum FilterOp {
     },
 }
 
+/// Native input targets elements: each hit region of a text fragment names
+/// its element instead, so replacing a button's text does not invalidate
+/// queued input against the same still-connected element.
+pub(crate) fn resolve_hit_regions(doc: &crate::dom::Document, items: &mut [DisplayItem]) {
+    for item in items {
+        if let DisplayItem::HitRegion { node, .. } = item {
+            let mut current = *node;
+            while let Some(entry) = doc.get(current) {
+                if matches!(entry.kind, crate::dom::NodeKind::Element(_)) {
+                    *node = current;
+                    break;
+                }
+                let Some(parent) = entry.parent else {
+                    break;
+                };
+                current = parent;
+            }
+        }
+    }
+}
+
+/// The paintable list of a layout kept for the next one (whose items still
+/// hold kept groups, see `layout_document_memo`), for `doc` as laid out.
+#[cfg(feature = "script")]
+pub(crate) fn flatten_kept_list(doc: &crate::dom::Document, list: &DisplayList) -> DisplayList {
+    let mut items = layout::flatten_kept_items(&list.items);
+    resolve_hit_regions(doc, &mut items);
+    DisplayList {
+        items,
+        boxes: Vec::new(),
+        content_height: list.content_height,
+        width: list.width,
+        images: list.images.clone(),
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DisplayList {
     pub items: Vec<DisplayItem>,
@@ -412,6 +482,115 @@ pub struct DisplayList {
 }
 
 impl DisplayList {
+    /// The content box of `node`'s first box fragment, in document
+    /// coordinates (lists that kept their box metrics).
+    pub fn content_box(&self, node: NodeId) -> Option<Rect> {
+        self.boxes
+            .iter()
+            .find(|fragment| fragment.metrics.node == node && fragment.metrics.pseudo.is_none())
+            .map(|fragment| fragment.metrics.content_box())
+    }
+
+    /// A paint-only copy (no box metrics), sharing the decoded images.
+    pub fn paint_copy(&self) -> DisplayList {
+        DisplayList {
+            items: self.items.clone(),
+            boxes: Vec::new(),
+            content_height: self.content_height,
+            width: self.width,
+            images: self.images.clone(),
+        }
+    }
+
+    /// Paints `child`, another document's list (the document of the iframe
+    /// `frame`), into the box `content` of this list's document: translated
+    /// to its origin and clipped to its size, right after the iframe's own
+    /// paint (inside its transforms, clips and opacity; on top when the
+    /// iframe has no hit region). The child's hit regions are left out,
+    /// since its nodes belong to another document.
+    pub fn embed(&mut self, frame: NodeId, child: &DisplayList, content: Rect) {
+        let base = self.images.len();
+        self.images.extend(child.images.iter().cloned());
+        let mut items = Vec::with_capacity(child.items.len() + 4);
+        items.push(DisplayItem::PushTransform {
+            matrix: [1., 0., 0., 1., content.x, content.y],
+        });
+        items.push(DisplayItem::PushClip {
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: content.width,
+                height: content.height,
+            },
+        });
+        for item in &child.items {
+            let mut item = item.clone();
+            match &mut item {
+                // Scroll positions are keyed by node, and these nodes belong to
+                // another document: frames paint unscrolled for now.
+                DisplayItem::HitRegion { .. }
+                | DisplayItem::BoxFragment { .. }
+                | DisplayItem::PushScroll { .. }
+                | DisplayItem::PopScroll => continue,
+                DisplayItem::Image { image, .. }
+                | DisplayItem::MaskedColor { image, .. }
+                | DisplayItem::BackgroundImage { image, .. } => *image += base,
+                _ => {}
+            }
+            items.push(item);
+        }
+        items.push(DisplayItem::PopClip);
+        items.push(DisplayItem::PopTransform);
+        let at = self
+            .items
+            .iter()
+            .position(|item| matches!(item, DisplayItem::HitRegion { node, .. } if *node == frame))
+            .map_or(self.items.len(), |index| index + 1);
+        self.items.splice(at..at, items);
+    }
+
+    /// Paints the overlay scrollbar thumbs `thumbs` gives for each scroll
+    /// container (rects in document coordinates) over its content: inside its
+    /// clip, but not moved by its own scroll position.
+    pub fn add_scrollbars(&mut self, mut thumbs: impl FnMut(NodeId) -> Vec<Rect>) {
+        const THUMB: [u8; 4] = [128, 128, 128, 170];
+        if !self
+            .items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::PushScroll { .. }))
+        {
+            return;
+        }
+        let mut items = Vec::with_capacity(self.items.len() + 8);
+        let mut open = Vec::new();
+        // Positioned descendants repeat their container's scroll group; its
+        // thumbs paint once, after its in-flow content.
+        let mut painted = aero_style::FxHashSet::default();
+        for item in std::mem::take(&mut self.items) {
+            let closed = match item {
+                DisplayItem::PushScroll { node } => {
+                    open.push(node);
+                    None
+                }
+                DisplayItem::PopScroll => open.pop(),
+                _ => None,
+            };
+            items.push(item);
+            if let Some(node) = closed.filter(|&node| painted.insert(node)) {
+                items.extend(
+                    thumbs(node)
+                        .into_iter()
+                        .map(|rect| DisplayItem::RoundedRect {
+                            rect,
+                            radii: [(3., 3.); 4],
+                            color: THUMB,
+                        }),
+                );
+            }
+        }
+        self.items = items;
+    }
+
     pub fn link_at(&self, x: f32, y: f32) -> Option<&str> {
         self.items.iter().rev().find_map(|item| {
             if let DisplayItem::Text {
@@ -432,7 +611,7 @@ impl DisplayList {
                     && y >= baseline - size
                     && y <= baseline + size * 0.25
                 {
-                    return Some(href.as_str());
+                    return Some(&**href);
                 }
             }
             None
@@ -442,31 +621,34 @@ impl DisplayList {
 
 impl DisplayList {
     /// The topmost hit target at viewport point (`x`, `viewport_y`) when the page is
-    /// scrolled by `scroll` and the viewport is `viewport_height` tall. It follows
-    /// paint order and applies the same clips, transforms and fixed/sticky shifts as
-    /// `rasterize`. Text fragments report their text node; boxes report their element
+    /// scrolled by `scroll`, its scroll containers by `offsets`, and the viewport is
+    /// `viewport_height` tall. It follows paint order and applies the same clips,
+    /// transforms, scroll positions and fixed/sticky shifts as `rasterize`. Text
+    /// fragments report their text node; boxes report their element
     /// (pseudo-elements report their owner).
     pub fn node_at(
         &self,
         x: f32,
         viewport_y: f32,
         scroll: f32,
+        offsets: &ScrollOffsets,
         viewport_height: f32,
     ) -> Option<NodeId> {
         let inside = |r: &Rect, (px, py): (f32, f32)| {
             px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height
         };
         // The point in the coordinates of each open transform layer (viewport space,
-        // like raster), whether every open clip contains it, and the sticky shifts.
+        // like raster), whether every open clip contains it, and the content shifts.
         let mut points = vec![Some((x, viewport_y))];
         let mut clips = vec![true];
-        let mut sticky: Vec<f32> = Vec::new();
+        let mut shifts = raster::Shifts::new(scroll);
         let mut hit = None;
         for item in &self.items {
             let point = *points.last().expect("point stack never empties");
             let clipped_in = *clips.last().expect("clip stack never empties");
-            let scroll_y = scroll - sticky.iter().sum::<f32>();
+            let (scroll_x, scroll_y) = shifts.scroll();
             let scrolled = |r: &Rect| Rect {
+                x: r.x - scroll_x,
                 y: r.y - scroll_y,
                 ..*r
             };
@@ -476,18 +658,13 @@ impl DisplayList {
                     container,
                     top,
                     bottom,
-                } => sticky.push(raster::sticky_shift(
-                    *rect,
-                    *container,
-                    *top,
-                    *bottom,
-                    scroll,
-                    viewport_height,
+                } => shifts.push((
+                    0.,
+                    raster::sticky_shift(*rect, *container, *top, *bottom, scroll, viewport_height),
                 )),
-                DisplayItem::PushFixed => sticky.push(scroll),
-                DisplayItem::PopSticky => {
-                    sticky.pop();
-                }
+                DisplayItem::PushFixed => shifts.push((0., scroll)),
+                DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
+                DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
                 DisplayItem::PushClip { rect } => {
                     clips.push(clipped_in && point.is_some_and(|p| inside(&scrolled(rect), p)))
                 }
@@ -497,8 +674,7 @@ impl DisplayList {
                     }
                 }
                 DisplayItem::PushTransform { matrix } => {
-                    let [a, b, c, d, e, f] = *matrix;
-                    let (e, f) = (e + c * scroll_y, f + d * scroll_y - scroll_y);
+                    let [a, b, c, d, e, f] = raster::to_viewport(*matrix, scroll_x, scroll_y);
                     let det = a * d - b * c;
                     points.push(point.filter(|_| det.abs() > 1e-6).map(|(px, py)| {
                         let (px, py) = (px - e, py - f);
@@ -541,14 +717,21 @@ fn rgba(c: aero_style::Rgba) -> [u8; 4] {
     c.to_array()
 }
 
+/// The number of cores, read once (`available_parallelism` reads cgroup files).
+pub(crate) fn cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
 /// `f` over `items` on all cores (scoped threads taking the next item in turn, so one
 /// slow item does not hold up a fixed share of the others); results keep input order.
 /// Runs inline for a single item or when threads are unavailable.
 pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(items.len());
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let threads = cores().min(items.len());
     if threads <= 1 {
         return items.iter().map(f).collect();
     }
@@ -582,6 +765,7 @@ pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + 
 }
 
 /// Collapsible vertical margins: the maximum positive plus the most negative.
+pub(crate) mod canvas;
 mod counters;
 mod font_cache;
 mod images;
@@ -592,8 +776,10 @@ pub use images::{
     ImageCache, decode as decode_image, load_css_images, load_document_images,
     load_document_images_for, load_inline_svgs,
 };
+pub(crate) use images::{SvgMemo, load_inline_svgs_kept};
 mod geometry;
 pub use geometry::{BoxFragment, BoxMetrics, BoxPseudo};
+pub(crate) use layout::{LayoutMemo, layout_document_memo};
 pub use layout::{
     layout, layout_document, layout_document_with_styles, layout_styled, layout_viewport,
 };
@@ -604,7 +790,7 @@ pub fn layout_block_calls() -> usize {
 }
 
 mod raster;
-pub use raster::rasterize;
+pub use raster::{rasterize, rasterize_scrolled};
 
 #[cfg(test)]
 mod tests {
@@ -615,7 +801,7 @@ mod tests {
             .iter()
             .filter_map(|i| {
                 if let DisplayItem::Text { text, .. } = i {
-                    Some(text.as_str())
+                    Some(&**text)
                 } else {
                     None
                 }
@@ -634,7 +820,7 @@ mod tests {
                     face,
                     color,
                     ..
-                } => Some((text.clone(), *x, *baseline, *size, *face, *color)),
+                } => Some((text.to_string(), *x, *baseline, *size, *face, *color)),
                 _ => None,
             })
             .collect()
@@ -827,7 +1013,7 @@ mod tests {
                 text,
                 letter_spacing,
                 ..
-            } if text == "AB" => Some(*letter_spacing),
+            } if &**text == "AB" => Some(*letter_spacing),
             _ => None,
         });
         assert_eq!(ab, Some(2.));
@@ -1008,7 +1194,7 @@ mod tests {
                 href,
                 baseline,
                 ..
-            } if text == "in" => Some((href.clone(), *baseline)),
+            } if &**text == "in" => Some((href.clone(), *baseline)),
             _ => None,
         });
         let (href, baseline) = inside.unwrap();
@@ -1086,7 +1272,7 @@ mod tests {
             .filter(|(_, c)| *c == [0, 128, 0, 255])
             .collect();
         assert!(dots.len() > 3 && dots.iter().all(|(r, _)| r.width <= 1.));
-        let cd = list.items.iter().rposition(|i| matches!(i, DisplayItem::Text { text, color: [0, 128, 0, 255], .. } if text == "cd")).unwrap();
+        let cd = list.items.iter().rposition(|i| matches!(i, DisplayItem::Text { text, color: [0, 128, 0, 255], .. } if &**text == "cd")).unwrap();
         let first_dot = list
             .items
             .iter()
@@ -1102,7 +1288,7 @@ mod tests {
             .unwrap();
         assert!(first_dot > cd);
         // Its shadow is a blue copy offset by (1, 1) painted before the text.
-        let shadow = list.items.iter().position(|i| matches!(i, DisplayItem::Text { text, color: [0, 0, 255, 255], .. } if text == "cd")).unwrap();
+        let shadow = list.items.iter().position(|i| matches!(i, DisplayItem::Text { text, color: [0, 0, 255, 255], .. } if &**text == "cd")).unwrap();
         assert!(shadow < cd);
     }
 
@@ -1463,7 +1649,7 @@ mod tests {
         .unwrap();
         let list = layout_viewport(&d, 400, 300).unwrap();
         let id = |name| d.get_element_by_id(name);
-        let at = |x, y, scroll| list.node_at(x, y, scroll, 300.);
+        let at = |x, y, scroll| list.node_at(x, y, scroll, &ScrollOffsets::default(), 300.);
         // Text hits its text node; the fixed box covers the page's top-left corner,
         // and `pointer-events: none` lets clicks through.
         let text = at(60., 8., 0.).expect("text");
@@ -1479,6 +1665,44 @@ mod tests {
         // Scrolling moves in-flow content but not the fixed box.
         assert_eq!(at(220., 150., 100.), id("moved"));
         assert_eq!(at(10., 10., 100.), id("fixed"));
+    }
+    #[test]
+    fn scroll_containers_move_their_content_only() {
+        let d = parse(
+            br#"<style>body{margin:0} #box{overflow:auto;width:100px;height:100px;background:rgb(0,0,255)}
+            #wide{width:300px;height:300px} #mark{margin-left:150px;width:20px;height:20px;
+            transform:rotate(90deg);background:rgb(255,0,0)}</style>
+            <div id=box><div id=wide><div id=mark></div></div></div>"#,
+        )
+        .unwrap();
+        let list = layout_viewport(&d, 400, 300).unwrap();
+        let (bx, mark) = (
+            d.get_element_by_id("box").unwrap(),
+            d.get_element_by_id("mark"),
+        );
+        let offsets: ScrollOffsets = [(bx, (140., 0.))].into_iter().collect();
+        // The rotated mark (150..170) is out of the box until it scrolls 140px left.
+        assert_ne!(
+            list.node_at(15., 5., 0., &ScrollOffsets::default(), 300.),
+            mark
+        );
+        assert_eq!(list.node_at(15., 5., 0., &offsets, 300.), mark);
+        let pixel = |offsets: &ScrollOffsets| {
+            rasterize_scrolled(&list, 300, 0., offsets)
+                .unwrap()
+                .get_pixel(15, 5)
+                .0
+        };
+        assert_eq!(pixel(&ScrollOffsets::default()), [0, 0, 255, 255]);
+        assert_eq!(pixel(&offsets), [255, 0, 0, 255]);
+        // The box itself (its background and hit region) does not move, and
+        // content never paints outside it.
+        assert_eq!(
+            list.node_at(90., 90., 0., &offsets, 300.),
+            d.get_element_by_id("wide")
+        );
+        let image = rasterize_scrolled(&list, 300, 0., &offsets).unwrap();
+        assert_eq!(image.get_pixel(150, 5).0, [255, 255, 255, 255]);
     }
     #[test]
     fn intrinsic_min_width_keywords_stop_shrinking() {

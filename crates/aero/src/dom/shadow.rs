@@ -61,14 +61,14 @@ pub struct ShadowData {
 }
 #[derive(Default, Debug)]
 pub(crate) struct ShadowTrees {
-    hosts: HashMap<NodeId, NodeId>,
-    roots: HashMap<NodeId, ShadowData>,
-    manual_slots: HashMap<NodeId, Vec<NodeId>>,
-    manual_nodes: HashMap<NodeId, NodeId>,
-    pub(super) assignment_cache: HashMap<NodeId, Vec<NodeId>>,
-    pub(super) root_slots: HashMap<NodeId, Vec<NodeId>>,
+    hosts: aero_style::FxHashMap<NodeId, NodeId>,
+    roots: aero_style::FxHashMap<NodeId, ShadowData>,
+    manual_slots: aero_style::FxHashMap<NodeId, Vec<NodeId>>,
+    manual_nodes: aero_style::FxHashMap<NodeId, NodeId>,
+    pub(super) assignment_cache: aero_style::FxHashMap<NodeId, Vec<NodeId>>,
+    pub(super) root_slots: aero_style::FxHashMap<NodeId, Vec<NodeId>>,
     pub(super) signals: Vec<NodeId>,
-    pub(super) signal_set: HashSet<NodeId>,
+    pub(super) signal_set: aero_style::FxHashSet<NodeId>,
 }
 
 fn custom_name(name: &str) -> bool {
@@ -200,6 +200,14 @@ impl Document {
             ancestor = self.shadow_including_parent(node);
         }
         self.shadows.hosts.insert(host, root);
+        // The host's flat subtree changes: stamping it makes kept styles and
+        // layouts of the host and everything below it stale (the root and its
+        // contents are new to the flat tree, so nothing of theirs is kept).
+        self.get_mut(host);
+        if !self.owners.is_empty() {
+            let owner = self.owner_document(host).unwrap_or(self.root);
+            self.adopt_into(root, owner);
+        }
         self.shadows.roots.insert(
             root,
             ShadowData {
@@ -320,6 +328,8 @@ impl Document {
         if nodes.iter().any(|node| !self.slottable(*node)) {
             return Err("not a slottable");
         }
+        // The flat tree changes: styles and layout are stale.
+        self.touch_flat_tree();
         let mut seen = HashSet::new();
         let nodes: Vec<_> = nodes
             .iter()
@@ -360,6 +370,62 @@ impl Document {
             self.refresh_slot_root(root);
         }
         Ok(())
+    }
+    /// Whether any element has a shadow root (style and layout skip their
+    /// flat-tree work otherwise).
+    pub fn has_shadow_trees(&self) -> bool {
+        !self.shadows.hosts.is_empty()
+    }
+    /// Every slot of shadow root `root` in tree order with the nodes assigned to
+    /// it, computed in one pass (`assigned_nodes` per slot walks the whole tree).
+    pub fn slot_assignments(&self, root: NodeId) -> Vec<(NodeId, Vec<NodeId>)> {
+        let Some(data) = self.shadow_data(root).copied() else {
+            return Vec::new();
+        };
+        let mut slots: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+        let mut pending: Vec<_> = self.children(root).collect();
+        pending.reverse();
+        while let Some(node) = pending.pop() {
+            if self.is_slot(node) {
+                slots.push((node, Vec::new()));
+            }
+            let mut child = self.node(node).last_child;
+            while let Some(node) = child {
+                pending.push(node);
+                child = self.node(node).previous_sibling;
+            }
+        }
+        if data.options.slot_assignment == SlotAssignment::Manual {
+            for (slot, nodes) in &mut slots {
+                *nodes = self.assigned_nodes(*slot, false);
+            }
+            return slots;
+        }
+        let mut first: HashMap<&str, usize> = HashMap::new();
+        for (i, (slot, _)) in slots.iter().enumerate() {
+            first.entry(self.slot_name(*slot, "name")).or_insert(i);
+        }
+        for node in self.children(data.host) {
+            if self.slottable(node)
+                && let Some(&i) = first.get(self.slot_name(node, "slot"))
+            {
+                slots[i].1.push(node);
+            }
+        }
+        slots
+    }
+    /// The parent of `node` in the flat tree: the assigned slot of a slotted node,
+    /// the host of a shadow root's child, else the tree parent. `None` for nodes
+    /// outside the flat tree (host children assigned to no slot) and roots.
+    pub fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
+        let parent = self.get(node)?.parent?;
+        if self.shadow_root(parent).is_some() {
+            return self.assigned_slot(node);
+        }
+        if let Some(data) = self.shadow_data(parent) {
+            return Some(data.host);
+        }
+        Some(parent)
     }
     /// Flat child input for style/layout integration. Slot fallback is ordinary
     /// children (including non-slottable nodes); assignment replaces fallback.

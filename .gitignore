@@ -5,8 +5,7 @@ target/
 # Generated renders, diagnostics, and benchmark artifacts.
 /artifacts/
 
-# Local collaboration and agent settings.
-/docs/COORDINATION.md
+# Local agent settings.
 /.claude/settings.local.json
 
 # Local environment and credentials; keep shareable examples.

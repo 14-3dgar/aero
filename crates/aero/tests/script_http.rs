@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct Server {
@@ -73,7 +73,7 @@ impl Server {
                     // A real network wait longer than the renderer's JS allowance.
                     thread::sleep(Duration::from_millis(400));
                 }
-                let (status, mime, extra, body) = response(&path);
+                let (status, mime, extra, body) = response(path.split('?').next().unwrap());
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}", body.len()).unwrap();
                 finished.lock().unwrap().push(path);
                 }));
@@ -167,6 +167,38 @@ fn response(path: &str) -> (&'static str, &'static str, &'static str, &'static s
         "/pages/next.html" => (
             "text/html; charset=utf-8",
             r#"<!doctype html><p>next HTTP page</p><script>if(typeof httpOrder!=='undefined') throw Error('HTTP realm leak'); if(innerWidth!==640) throw Error('HTTP navigation viewport');</script>"#,
+        ),
+        "/frames/index.html" => (
+            "text/html; charset=utf-8",
+            r#"<!doctype html><style>body{margin:0} iframe{position:absolute;left:20px;top:30px;width:200px;height:100px;border:0}</style><body><script>
+          const frame = document.createElement('iframe');
+          let loads = 0;
+          frame.onload = () => {
+            loads++;
+            const win = frame.contentWindow, doc = frame.contentDocument;
+            const result = [loads, win.location.search, win.location.hash, doc.querySelector('#box') !== null, win.childFunction(2),
+              doc.body.getBoundingClientRect().height, win.innerWidth + 'x' + win.innerHeight];
+            doc.getElementById('box').dispatchEvent(new KeyboardEvent('keydown', {keyCode: 65, bubbles: true}));
+            result.push(win.lastKey);
+            win.expando = 'x';
+            result.push(win.readExpando());
+            document.body.setAttribute('data-frame', result.join('|'));
+          };
+          frame.src = 'child.html?type=svg#/charts/2';
+          document.body.append(frame);
+        </script>"#,
+        ),
+        "/frames/child.html" => (
+            "text/html; charset=utf-8",
+            r#"<!doctype html><link rel=stylesheet href=child.css><body><div id=box></div><script src=child.js></script>"#,
+        ),
+        "/frames/child.css" => (
+            "text/css",
+            "body{margin:0} #box{height:100px;background:rgb(200,10,30)}",
+        ),
+        "/frames/child.js" => (
+            "application/javascript",
+            "window.childFunction=n=>n*2;window.readExpando=()=>window.expando;window.ticks=0;setInterval(()=>window.ticks++,5);document.addEventListener('keydown',e=>{window.lastKey=e.keyCode;});",
         ),
         _ => return ("404 Not Found", "text/plain", "", "missing"),
     };
@@ -563,14 +595,28 @@ fn owned_concurrent_provider_preserves_redirect_base_and_stylesheet_cache() {
     );
     assert!(client.evaluate("const s=document.createElement('script');s.async=false;s.src='dynamic.js';document.body.appendChild(s);".into()).unwrap().is_empty());
     request.width = 640;
-    let later = client
-        .render_with_resources(&mut request, &mut |url| {
-            panic!("later CSS refetched: {url}")
-        })
-        .unwrap();
+    // Timers run on the renderer's real-time clock: turn the event loop until
+    // the dynamic script and the page's timer have run.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let later = loop {
+        let later = client
+            .render_with_resources(&mut request, &mut |url| {
+                panic!("later CSS refetched: {url}")
+            })
+            .unwrap();
+        let done = later.dom.contains("data-dynamic=\"HTTP ordered PASS\"")
+            && later.dom.contains("data-timer=\"fired\"");
+        if done || Instant::now() > deadline {
+            break later;
+        }
+        thread::sleep(Duration::from_millis(10));
+        assert!(client.advance(0.).unwrap().is_empty());
+    };
     assert!(
         later.dom.contains("data-dynamic=\"HTTP ordered PASS\"")
-            && later.dom.contains("data-timer=\"fired\"")
+            && later.dom.contains("data-timer=\"fired\""),
+        "{}",
+        later.dom
     );
     client.close().unwrap();
     let requests = server.requests.lock().unwrap();
@@ -678,7 +724,6 @@ fn pending_network_sources_service_timers_abort_timeouts_and_created_requests() 
 #[test]
 fn progressive_http_open_returns_frames_before_slow_source_and_resumes_on_ticks() {
     use aero::script::resources::ThreadedResources;
-    use std::time::Instant;
     let server = Server::start();
     let fetcher = Arc::new(Fetcher::new());
     let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
@@ -781,4 +826,112 @@ fn progressive_http_open_returns_frames_before_slow_source_and_resumes_on_ticks(
         assert_eq!(client.process_id(), pid);
         client.close().unwrap();
     }
+}
+
+#[test]
+fn http_iframe_navigates_paints_and_stops_timers_when_removed() {
+    use aero::script::resources::ThreadedResources;
+    let server = Server::start();
+    let fetcher = Arc::new(Fetcher::new());
+    let url = format!("{}/frames/index.html", server.url);
+    let page = fetcher.fetch(&url).unwrap();
+    let loader_fetch = Arc::clone(&fetcher);
+    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let errors = client
+        .open_with_loader(
+            page.body,
+            1000,
+            ScriptView {
+                width: 320,
+                height: 200,
+                url: Some(url.clone()),
+                ..Default::default()
+            },
+            Box::new(ThreadedResources::new(move |url| {
+                loader_fetch.fetch_resource(url)
+            })),
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    // The iframe's load event is a task queued by the child's load.
+    assert!(client.advance(20.).unwrap().is_empty());
+    let request = RenderRequest {
+        version: protocol::VERSION,
+        request_id: 1,
+        html: Vec::new(),
+        width: 320,
+        height: 200,
+        scroll_y: 0.,
+        url: Some(url),
+        resources: Vec::new(),
+        discovery_only: false,
+        diagnostics: false,
+    };
+    let frame = client.render(&request).unwrap();
+    assert!(
+        frame
+            .dom
+            .contains(r#"data-frame="1|?type=svg|#/charts/2|true|4|100|200x100|65|x""#),
+        "{}",
+        frame.dom
+    );
+    // The child document is painted into the iframe's content box.
+    let pixels = image::load_from_memory(&frame.png).unwrap().into_rgba8();
+    assert_eq!(pixels.get_pixel(30, 40).0, [200, 10, 30, 255]);
+    assert_eq!(pixels.get_pixel(219, 129).0, [200, 10, 30, 255]);
+    assert_eq!(pixels.get_pixel(10, 40).0, [255, 255, 255, 255]);
+    assert_eq!(pixels.get_pixel(30, 140).0, [255, 255, 255, 255]);
+    // The child's 5 ms interval runs on real time.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !client
+        .evaluate("if (!(frame.contentWindow.ticks > 0)) throw Error('no ticks yet');".into())
+        .unwrap()
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the child's interval never ran");
+        thread::sleep(Duration::from_millis(10));
+        assert!(client.advance(0.).unwrap().is_empty());
+    }
+    // Removal discards the browsing context and its interval.
+    let removal = client
+        .evaluate(
+            "globalThis.removed = frame.contentWindow; frame.remove(); globalThis.ticks = removed.ticks; if (!(ticks > 0) || frame.contentWindow !== null) throw Error('removal ' + ticks);"
+                .into(),
+        )
+        .unwrap();
+    assert!(removal.is_empty(), "{removal:?}");
+    // Real time passes: the child's 5 ms interval would have run.
+    thread::sleep(Duration::from_millis(60));
+    assert!(client.advance(0.).unwrap().is_empty());
+    assert!(
+        client
+            .evaluate(
+                "if (removed.ticks !== ticks) throw Error('child timers kept running');".into()
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let repainted = client.render(&request).unwrap();
+    let pixels = image::load_from_memory(&repainted.png)
+        .unwrap()
+        .into_rgba8();
+    assert_eq!(pixels.get_pixel(30, 40).0, [255, 255, 255, 255]);
+    client.close().unwrap();
+    let mut paths: Vec<_> = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "/frames/child.css",
+            "/frames/child.html?type=svg",
+            "/frames/child.js",
+            "/frames/index.html"
+        ]
+    );
 }

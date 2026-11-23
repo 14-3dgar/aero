@@ -1,7 +1,9 @@
 // Native queues include parser changes and transient detached-subtree observers.
 // Promise intrinsics are captured so page changes cannot replace delivery jobs.
-const observerSlots = new WeakMap(), observerObjects = new Map();
-const recordSlots = new WeakMap();
+// Identities, the observer map and the pending delivery are the agent's
+// (kernel), so one microtask notifies the observers of every realm.
+const observerSlots = K.table('observers'), observerObjects = K.observers.objects;
+const recordSlots = K.table('mutationRecords');
 const observerApply = Reflect.apply, observerString = String, observerFrom = Array.from;
 const observerThen = Promise.prototype.then, observerPromise = Promise.resolve();
 Object.defineProperty(observerPromise, 'constructor', {value: undefined});
@@ -9,7 +11,7 @@ const observerDOMString = value => {
   if (typeof value === 'symbol') throw new TypeError('cannot convert a symbol to DOMString');
   return observerString(value);
 };
-let observerId = 0, observerScheduled = false;
+const observerState = K.observers;
 const observerSlot = (slots, object) => {
   const value = slots.get(object);
   if (!value) throw new TypeError('Illegal invocation');
@@ -67,9 +69,10 @@ const observerOptions = options => {
 class MutationObserver {
   constructor(callback) {
     if (typeof callback !== 'function') throw new TypeError('callback must be callable');
-    if (observerId >= 4096) throw new TypeError('mutation observer identity limit exceeded');
-    const identity = ++observerId;
-    observerSlots.set(this, {identity, callback}); observerObjects.set(identity, this);
+    if (observerState.id >= AERO_MAX_OBSERVERS) throw new TypeError('mutation observer identity limit exceeded');
+    const identity = ++observerState.id;
+    // Records are built with the observer's own realm's interfaces.
+    observerSlots.set(this, {identity, callback, record: observerRecord}); observerObjects.set(identity, this);
   }
   observe(target, options) {
     const slot = observerSlot(observerSlots, this), handle = id(target);
@@ -80,24 +83,20 @@ class MutationObserver {
   takeRecords() { return call('observerRecords', 0, observerSlot(observerSlots, this).identity).map(observerRecord); }
 }
 const notifyMutationObservers = () => {
-  observerScheduled = false;
+  observerState.scheduled = false;
   const batch = call('observerBatch');
   for (const identity of batch.observers) {
-    const records = call('observerNotify', 0, identity).map(observerRecord);
     const observer = observerObjects.get(identity), slot = observerSlots.get(observer);
+    const records = call('observerNotify', 0, identity).map(slot ? slot.record : observerRecord);
     if (!slot || !records.length) continue;
     try { observerApply(slot.callback, observer, [records, observer]); }
-    catch (error) {
-      let message;
-      try { message = observerString(error); } catch (_) { message = 'unprintable observer exception'; }
-      call('reportError', 0, message);
-    }
+    catch (error) { reportException(error); }
   }
   for (const handle of batch.slots) fireEvent(wrap(handle), 'slotchange', {bubbles: true});
 };
 scheduleMutationObservers = () => {
-  if (observerScheduled) return;
-  observerScheduled = true;
+  if (observerState.scheduled) return;
+  observerState.scheduled = true;
   observerApply(observerThen, observerPromise, [notifyMutationObservers]);
 };
 Object.assign(globalThis, {MutationObserver, MutationRecord, NodeList});

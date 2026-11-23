@@ -1,5 +1,5 @@
 //! Browser-side client for the experimental retained script renderer.
-use super::process::{ClickTarget, Command, Reply, Request, Response};
+use super::process::{ClickTarget, Command, InputEvent, PageState, Reply, Request, Response};
 use crate::{
     client::{ProcessClient, ProcessEvent},
     protocol::{self, Frame, RenderRequest},
@@ -15,16 +15,130 @@ pub struct ScriptClient {
     revision: u64,
     broker: Option<super::broker::ResourceBroker>,
     loading: bool,
+    next_deadline: Option<f64>,
+    next_delay_ms: Option<f64>,
+    /// Console output of the replies since the last `take_console`.
+    console: Vec<super::ConsoleMessage>,
+    /// The page's scroll offset, from the latest reply that reported it.
+    scroll_y: f32,
+    /// A navigation the page requested, until `take_navigation`.
+    navigation: Option<String>,
 }
+
+/// What a page did with an input event (`ScriptClient::input`).
+pub struct InputOutcome {
+    pub errors: Vec<String>,
+    pub default_prevented: bool,
+    /// The CSS cursor keyword for the element under the pointer.
+    pub cursor: String,
+    /// Text the user copied or cut, for the system clipboard.
+    pub clipboard: Option<String>,
+}
+
+/// One rasterized frame of a retained document (`ScriptClient::paint`, or
+/// a live client's sink for `paint_async`).
+pub struct PaintedFrame {
+    /// The `paint_async` id (0 for synchronous paints).
+    pub frame_id: u64,
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub scroll_y: f32,
+    pub content_height: f32,
+    pub display_items: usize,
+    /// Subresources the layout lacked (fetch them and send render inputs).
+    pub missing: Vec<String>,
+    /// RGBA, `width * height * 4` bytes.
+    pub pixels: Vec<u8>,
+    pub layout_us: u64,
+    pub raster_us: u64,
+    /// The document's title (empty for off-thread frames: `QueuedPaint`
+    /// carries it).
+    pub title: String,
+}
+
+/// What `paint_async` reports once layout is done (the pixels follow).
+pub struct QueuedPaint {
+    pub revision: u64,
+    pub content_height: f32,
+    pub missing: Vec<String>,
+    pub layout_us: u64,
+    pub title: String,
+}
+
 impl ScriptClient {
+    /// Spawns a renderer whose off-thread frames (`paint_async`) are passed
+    /// to `on_frame` on the client's reader thread as they arrive.
+    pub fn spawn_live(
+        executable: &Path,
+        env: &[(&str, &str)],
+        mut on_frame: Box<dyn FnMut(PaintedFrame) + Send>,
+    ) -> Result<Self> {
+        let sink: crate::client::Sink<Response> = Box::new(move |response: Response| {
+            if let Ok(Reply::Raster {
+                frame_id,
+                revision,
+                width,
+                height,
+                scroll_y,
+                content_height,
+                display_items,
+                bytes,
+                layout_us,
+                raster_us,
+            }) = response.result
+                && response.pixels.len() == bytes
+                && bytes == width as usize * height as usize * 4
+            {
+                on_frame(PaintedFrame {
+                    frame_id,
+                    revision,
+                    width,
+                    height,
+                    scroll_y,
+                    content_height,
+                    display_items,
+                    missing: Vec::new(),
+                    pixels: response.pixels,
+                    layout_us,
+                    raster_us,
+                    title: String::new(),
+                });
+            }
+        });
+        Ok(Self::with_transport(ProcessClient::spawn_with_sink(
+            executable,
+            "script-renderer",
+            env,
+            Some(sink),
+        )?))
+    }
+
     pub fn spawn(executable: &Path) -> Result<Self> {
-        Ok(Self {
-            transport: ProcessClient::spawn(executable, "script-renderer")?,
+        Self::spawn_with_env(executable, &[])
+    }
+    /// Spawns the renderer with extra environment variables (for example
+    /// `AERO_GC_STRESS=1`).
+    pub fn spawn_with_env(executable: &Path, env: &[(&str, &str)]) -> Result<Self> {
+        Ok(Self::with_transport(ProcessClient::spawn_with_env(
+            executable,
+            "script-renderer",
+            env,
+        )?))
+    }
+    fn with_transport(transport: ProcessClient<Response>) -> Self {
+        Self {
+            transport,
             next_id: 1,
             revision: 0,
             broker: None,
             loading: false,
-        })
+            next_deadline: None,
+            next_delay_ms: None,
+            console: Vec::new(),
+            scroll_y: 0.,
+            navigation: None,
+        }
     }
     fn send(&mut self, command: Command) -> Result<Reply> {
         self.send_with_loader(command, None)
@@ -32,8 +146,16 @@ impl ScriptClient {
     fn send_with_loader(
         &mut self,
         command: Command,
-        mut fetch: Option<&mut ResourceFetcher<'_>>,
+        fetch: Option<&mut ResourceFetcher<'_>>,
     ) -> Result<Reply> {
+        Ok(self.exchange(command, fetch)?.0)
+    }
+    /// One request and its reply, with the raw bytes that followed it.
+    fn exchange(
+        &mut self,
+        command: Command,
+        mut fetch: Option<&mut ResourceFetcher<'_>>,
+    ) -> Result<(Reply, Vec<u8>)> {
         anyhow::ensure!(
             self.broker.is_none() || fetch.is_none(),
             "resource loader is already owned by this document"
@@ -103,11 +225,40 @@ impl ScriptClient {
             let _ = self.transport.terminate();
             anyhow::bail!("stale or incompatible script response");
         }
-        let reply = response.result.map_err(anyhow::Error::msg)?;
+        let pixels = response.pixels;
+        let mut reply = response.result.map_err(anyhow::Error::msg)?;
+        if let Reply::Ready { console, .. }
+        | Reply::Clicked { console, .. }
+        | Reply::Rendered { console, .. }
+        | Reply::Painted { console, .. }
+        | Reply::Input { console, .. } = &mut reply
+            && self.console.len() < 10_000
+        {
+            self.console.append(console);
+        }
         if let Reply::SessionFailed { error } = reply {
             self.broker.take();
             self.loading = false;
             anyhow::bail!(error);
+        }
+        if let Reply::Ready {
+            next_deadline,
+            next_delay_ms,
+            ..
+        } = &reply
+        {
+            self.next_deadline = *next_deadline;
+            self.next_delay_ms = *next_delay_ms;
+        }
+        if let Reply::Ready { page, .. } | Reply::Input { page, .. } = &mut reply {
+            let PageState {
+                scroll_y,
+                navigation,
+            } = std::mem::take(page);
+            self.scroll_y = scroll_y;
+            if navigation.is_some() {
+                self.navigation = navigation;
+            }
         }
         match &reply {
             Reply::Ready {
@@ -118,13 +269,19 @@ impl ScriptClient {
             }
             | Reply::Rendered {
                 revision, loading, ..
+            }
+            | Reply::Painted {
+                revision, loading, ..
+            }
+            | Reply::Input {
+                revision, loading, ..
             } => {
                 self.revision = *revision;
                 self.loading = *loading;
             }
             _ => {}
         }
-        Ok(reply)
+        Ok((reply, pixels))
     }
 
     /// Owns one concurrent provider through parsing and all retained turns.
@@ -360,6 +517,127 @@ impl ScriptClient {
     ) -> Result<Frame> {
         crate::client::render_with_resources(request, fetch, &mut |request| self.render(request))
     }
+    /// Lays out and rasterizes the document at `viewport` (the layout is the
+    /// one script observations use, so unchanged subtrees are replayed).
+    pub fn paint(&mut self, viewport: super::ScriptViewport) -> Result<PaintedFrame> {
+        viewport.validate()?;
+        match self.exchange(
+            Command::Paint {
+                viewport,
+                frame_id: 0,
+            },
+            None,
+        )? {
+            (
+                Reply::Painted {
+                    revision,
+                    width,
+                    height,
+                    scroll_y,
+                    content_height,
+                    display_items,
+                    missing,
+                    bytes,
+                    layout_us,
+                    raster_us,
+                    title,
+                    ..
+                },
+                pixels,
+            ) => {
+                anyhow::ensure!(
+                    pixels.len() == bytes && bytes == width as usize * height as usize * 4,
+                    "painted frame size mismatch"
+                );
+                Ok(PaintedFrame {
+                    frame_id: 0,
+                    revision,
+                    width,
+                    height,
+                    scroll_y,
+                    content_height,
+                    display_items,
+                    missing,
+                    pixels,
+                    layout_us,
+                    raster_us,
+                    title,
+                })
+            }
+            _ => anyhow::bail!("unexpected paint response"),
+        }
+    }
+    /// Lays out the document at `viewport` and has the renderer's raster
+    /// thread paint it; the frame reaches the `spawn_live` sink with
+    /// `frame_id` (non-zero). A frame not started before the next paint is
+    /// skipped.
+    pub fn paint_async(
+        &mut self,
+        viewport: super::ScriptViewport,
+        frame_id: u64,
+    ) -> Result<QueuedPaint> {
+        viewport.validate()?;
+        anyhow::ensure!(frame_id != 0, "asynchronous paints need a frame id");
+        match self.exchange(Command::Paint { viewport, frame_id }, None)? {
+            (
+                Reply::Painted {
+                    revision,
+                    content_height,
+                    missing,
+                    bytes: 0,
+                    layout_us,
+                    title,
+                    ..
+                },
+                _,
+            ) => Ok(QueuedPaint {
+                revision,
+                content_height,
+                missing,
+                layout_us,
+                title,
+            }),
+            _ => anyhow::bail!("unexpected paint response"),
+        }
+    }
+    /// Milliseconds until the next task is runnable, from the latest Ready
+    /// reply (0 when one is runnable now); None when nothing was scheduled.
+    pub fn next_delay_ms(&self) -> Option<f64> {
+        self.next_delay_ms
+    }
+    /// Dispatches trusted user input and runs its default actions.
+    pub fn input(&mut self, event: InputEvent) -> Result<InputOutcome> {
+        match self.send(Command::Input(event))? {
+            Reply::Input {
+                errors,
+                default_prevented,
+                cursor,
+                clipboard,
+                ..
+            } => Ok(InputOutcome {
+                errors,
+                default_prevented,
+                cursor,
+                clipboard,
+            }),
+            _ => anyhow::bail!("unexpected input response"),
+        }
+    }
+    /// The page's scroll offset as of the latest turn (pages scroll
+    /// themselves: wheel and key input, script); pass it back with the
+    /// viewport of later turns.
+    pub fn scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+    /// A navigation of the document the page requested (link activation,
+    /// `location`, form submission), as an absolute URL.
+    pub fn take_navigation(&mut self) -> Option<String> {
+        self.navigation.take()
+    }
+    /// Console messages the page logged since the last call.
+    pub fn take_console(&mut self) -> Vec<super::ConsoleMessage> {
+        std::mem::take(&mut self.console)
+    }
     pub fn close(&mut self) -> Result<()> {
         match self.send(Command::Close)? {
             Reply::Closed => {
@@ -382,8 +660,17 @@ impl ScriptClient {
     pub fn is_loading(&self) -> bool {
         self.loading
     }
+    /// Document time (ms) of the next runnable task, from the latest Ready
+    /// reply (Advance, Evaluate, open); None when nothing was scheduled.
+    pub fn next_deadline(&self) -> Option<f64> {
+        self.next_deadline
+    }
     pub fn process_id(&self) -> u32 {
         self.transport.process_id()
+    }
+    /// A handle that ends this client's renderer from another thread.
+    pub fn killer(&self) -> crate::client::RendererKiller {
+        self.transport.killer()
     }
     pub fn terminate(&mut self) -> Result<()> {
         let result = self.transport.terminate();

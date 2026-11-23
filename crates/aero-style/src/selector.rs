@@ -154,6 +154,12 @@ pub enum Simple {
     Required(bool),
     /// `:defined`: custom elements are never upgraded, so only built-in elements match.
     Defined,
+    /// `:host` or `:host(<compound>)`: matches only the (featureless) shadow host of
+    /// the rule's tree, when the argument matches the host in its own tree.
+    Host(Option<Box<Selector>>),
+    /// `:host-context(<compound>)`: the host, when it or a shadow-including ancestor
+    /// matches the argument.
+    HostContext(Box<Selector>),
 }
 
 /// One compound selector and the combinator that links it to the compound on its left.
@@ -168,6 +174,9 @@ pub struct Compound {
 pub struct Selector {
     pub compounds: Vec<Compound>,
     pub pseudo_element: Option<PseudoElement>,
+    /// The argument of `::slotted()`: the selector's compounds match a slot and
+    /// this compound matches an element assigned to it.
+    pub slotted: Option<Vec<Simple>>,
     pub specificity: Specificity,
 }
 
@@ -175,6 +184,113 @@ impl Selector {
     /// Whether two elements with the same parent, tag, id and classes can still differ
     /// in matching this selector: its subject tests something else (attributes,
     /// position, state, `:is()`…) or it involves siblings. Style sharing re-checks these.
+    /// Whether the selector contains `:has()` (at any depth), whose matches
+    /// depend on descendants and later siblings.
+    pub fn uses_has(&self) -> bool {
+        fn simple(s: &Simple) -> bool {
+            match s {
+                Simple::Has(_) => true,
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                    list.iter().any(Selector::uses_has)
+                }
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => arg.uses_has(),
+                _ => false,
+            }
+        }
+        self.compounds
+            .iter()
+            .flat_map(|c| &c.simples)
+            .chain(self.slotted.iter().flatten())
+            .any(simple)
+    }
+
+    /// Whether the selector has a `+` or `~` combinator (at any depth), so an
+    /// element's match can depend on its earlier siblings' attributes and state.
+    pub fn uses_sibling_combinators(&self) -> bool {
+        fn simple(s: &Simple) -> bool {
+            match s {
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                    list.iter().any(Selector::uses_sibling_combinators)
+                }
+                Simple::Has(list) => list.iter().any(|(combinator, selector)| {
+                    matches!(
+                        combinator,
+                        Combinator::NextSibling | Combinator::SubsequentSibling
+                    ) || selector.uses_sibling_combinators()
+                }),
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
+                    arg.uses_sibling_combinators()
+                }
+                _ => false,
+            }
+        }
+        self.compounds.iter().any(|c| {
+            matches!(
+                c.combinator,
+                Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+            ) || c.simples.iter().any(simple)
+        }) || self.slotted.iter().flatten().any(simple)
+    }
+
+    /// Whether matching may depend on an ancestor's position among its
+    /// siblings, its siblings or its descendants (`:nth-*`, `:empty`, `:has()`,
+    /// `+`/`~`), not only on the ancestor's own name, id, classes,
+    /// attributes and state. Elements whose ancestors are pairwise alike up to
+    /// a common ancestor match such selectors alike only when none is.
+    pub fn ancestors_beyond_attributes(&self) -> bool {
+        fn positional(s: &Simple) -> bool {
+            match s {
+                Simple::Nth { .. } | Simple::Empty | Simple::Has(_) | Simple::Root => true,
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                    list.iter().any(|sel| {
+                        sel.compounds
+                            .iter()
+                            .flat_map(|c| &c.simples)
+                            .any(positional)
+                            || sel.ancestors_beyond_attributes()
+                    })
+                }
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
+                    arg.ancestors_beyond_attributes()
+                        || arg
+                            .compounds
+                            .iter()
+                            .flat_map(|c| &c.simples)
+                            .any(positional)
+                }
+                _ => false,
+            }
+        }
+        fn nested(s: &Simple) -> bool {
+            match s {
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                    list.iter().any(Selector::ancestors_beyond_attributes)
+                }
+                Simple::Has(_) => true,
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
+                    arg.ancestors_beyond_attributes()
+                }
+                _ => false,
+            }
+        }
+        self.compounds.iter().any(|c| {
+            matches!(
+                c.combinator,
+                Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+            )
+        }) || self
+            .compounds
+            .first()
+            .is_some_and(|c| c.simples.iter().any(nested))
+            || self
+                .compounds
+                .iter()
+                .skip(1)
+                .flat_map(|c| &c.simples)
+                .any(positional)
+            || self.slotted.iter().flatten().any(positional)
+    }
+
     pub fn needs_revalidation(&self) -> bool {
         self.compounds.iter().any(|c| {
             matches!(
@@ -211,20 +327,22 @@ fn parse_forgiving_list<'i>(input: &mut Parser<'i>) -> ParseResult<Vec<Selector>
 fn parse_complex<'i>(input: &mut Parser<'i>, allow_pseudo_element: bool) -> ParseResult<Selector> {
     let mut left_to_right: Vec<(Vec<Simple>, Option<Combinator>)> = Vec::new();
     let mut pseudo_element = None;
+    let mut slotted = None;
     let mut pending: Option<Combinator> = None;
     loop {
         input.skip_whitespace();
         if input.is_exhausted() {
             break;
         }
-        if pseudo_element.is_some() {
+        if pseudo_element.is_some() || slotted.is_some() {
             return invalid(input);
         }
-        let (simples, pe) = parse_compound(input, allow_pseudo_element)?;
-        if simples.is_empty() && pe.is_none() {
+        let (simples, pe, slot) = parse_compound(input, allow_pseudo_element)?;
+        if simples.is_empty() && pe.is_none() && slot.is_none() {
             return invalid(input);
         }
         pseudo_element = pe;
+        slotted = slot;
         left_to_right.push((simples, pending.take()));
         // Combinator detection: whitespace is significant.
         let state = input.state();
@@ -280,9 +398,40 @@ fn parse_complex<'i>(input: &mut Parser<'i>, allow_pseudo_element: bool) -> Pars
     if pseudo_element.is_some() {
         specificity = specificity.add(Specificity::new(0, 0, 1));
     }
+    if let Some(inner) = &slotted {
+        specificity = inner
+            .iter()
+            .fold(specificity.add(Specificity::new(0, 0, 1)), |s, simple| {
+                s.add(simple_specificity(simple))
+            });
+    }
     Ok(Selector {
         compounds,
         pseudo_element,
+        slotted,
+        specificity,
+    })
+}
+
+/// A `<compound-selector>` argument (`:host()`, `:host-context()`, `::slotted()`).
+fn parse_compound_arg<'i>(input: &mut Parser<'i>) -> ParseResult<Selector> {
+    input.skip_whitespace();
+    let (simples, pseudo_element, slotted) = parse_compound(input, false)?;
+    input.skip_whitespace();
+    if simples.is_empty() || pseudo_element.is_some() || slotted.is_some() {
+        return invalid(input);
+    }
+    input.expect_exhausted()?;
+    let specificity = simples.iter().fold(Specificity::default(), |s, simple| {
+        s.add(simple_specificity(simple))
+    });
+    Ok(Selector {
+        compounds: vec![Compound {
+            simples,
+            combinator: None,
+        }],
+        pseudo_element: None,
+        slotted: None,
         specificity,
     })
 }
@@ -297,6 +446,9 @@ fn simple_specificity(simple: &Simple) -> Specificity {
         Simple::Type(_) => Specificity::new(0, 0, 1),
         Simple::Id(_) => Specificity::new(1, 0, 0),
         Simple::Not(list) | Simple::Is(list) => max_specificity(list),
+        Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
+            Specificity::new(0, 1, 0).add(arg.specificity)
+        }
         Simple::Has(list) => list
             .iter()
             .map(|(_, s)| s.specificity)
@@ -306,12 +458,15 @@ fn simple_specificity(simple: &Simple) -> Specificity {
     }
 }
 
+type CompoundParts = (Vec<Simple>, Option<PseudoElement>, Option<Vec<Simple>>);
+
 fn parse_compound<'i>(
     input: &mut Parser<'i>,
     allow_pseudo_element: bool,
-) -> ParseResult<(Vec<Simple>, Option<PseudoElement>)> {
+) -> ParseResult<CompoundParts> {
     let mut simples = Vec::new();
     let mut pseudo_element = None;
+    let mut slotted: Option<Vec<Simple>> = None;
     let mut first = true;
     loop {
         let state = input.state();
@@ -319,7 +474,7 @@ fn parse_compound<'i>(
             Ok(t) => t.clone(),
             Err(_) => break,
         };
-        if pseudo_element.is_some() && !matches!(token, Token::Colon) {
+        if (pseudo_element.is_some() || slotted.is_some()) && !matches!(token, Token::Colon) {
             input.reset(&state);
             break;
         }
@@ -341,8 +496,23 @@ fn parse_compound<'i>(
                 match input.next_including_whitespace()?.clone() {
                     Token::Colon => {
                         let pe = match input.next_including_whitespace()?.clone() {
+                            Token::Function(name)
+                                if name.eq_ignore_ascii_case("slotted")
+                                    && allow_pseudo_element
+                                    && slotted.is_none()
+                                    && pseudo_element.is_none() =>
+                            {
+                                let arg = input.parse_nested_block(parse_compound_arg)?;
+                                slotted = arg.compounds.into_iter().next().map(|c| c.simples);
+                                first = false;
+                                continue;
+                            }
                             Token::Ident(name) => parse_pseudo_element(&name),
-                            Token::Function(name) if is_functional_pseudo_element(&name) => {
+                            Token::Function(name)
+                                if is_functional_pseudo_element(&name)
+                                    && !(slotted.is_some()
+                                        && name.eq_ignore_ascii_case("slotted")) =>
+                            {
                                 input.parse_nested_block(|i| -> ParseResult<()> {
                                     while i.next().is_ok() {}
                                     Ok(())
@@ -351,10 +521,16 @@ fn parse_compound<'i>(
                             }
                             _ => None,
                         };
+                        if pseudo_element.is_some() {
+                            return Err(crate::values::err());
+                        }
                         pseudo_element = Some(pe.ok_or_else(crate::values::err)?);
                         if !allow_pseudo_element {
                             return Err(crate::values::err());
                         }
+                    }
+                    Token::Ident(_) | Token::Function(_) if slotted.is_some() => {
+                        return Err(crate::values::err());
                     }
                     Token::Ident(name) => {
                         // Legacy single-colon pseudo-elements.
@@ -387,7 +563,7 @@ fn parse_compound<'i>(
         }
         first = false;
     }
-    Ok((simples, pseudo_element))
+    Ok((simples, pseudo_element, slotted))
 }
 
 fn parse_pseudo_element(name: &str) -> Option<PseudoElement> {
@@ -452,6 +628,7 @@ fn parse_pseudo_class(name: &str) -> Option<Simple> {
         "required" => Simple::Required(true),
         "optional" => Simple::Required(false),
         "defined" => Simple::Defined,
+        "host" => Simple::Host(None),
         "open" => Simple::Attr {
             name: "open".into(),
             op: AttrOp::Exists,
@@ -512,6 +689,7 @@ fn only(of_type: bool) -> Simple {
     Simple::Is(vec![Selector {
         compounds: vec![compound],
         pseudo_element: None,
+        slotted: None,
         specificity: Specificity::new(0, 1, 0),
     }])
 }
@@ -531,6 +709,8 @@ fn parse_functional_pseudo<'i>(name: &CowRcStr<'i>, input: &mut Parser<'i>) -> P
         "is" | "matches" | "-webkit-any" => Ok(Simple::Is(parse_forgiving_list(input)?)),
         "where" => Ok(Simple::Where(parse_forgiving_list(input)?)),
         "has" => Ok(Simple::Has(input.parse_comma_separated(parse_relative)?)),
+        "host" => Ok(Simple::Host(Some(Box::new(parse_compound_arg(input)?)))),
+        "host-context" => Ok(Simple::HostContext(Box::new(parse_compound_arg(input)?))),
         "lang" => Ok(Simple::Lang(input.parse_comma_separated(|i| {
             let token = i.next()?.clone();
             match token {
@@ -614,8 +794,48 @@ pub struct MatchContext {
 }
 
 impl Selector {
+    /// Whether `element` matches in its own tree (`::slotted()` selectors match
+    /// only through [`Self::matches_slotted`]).
     pub fn matches<E: Element>(&self, element: E, cx: &MatchContext) -> bool {
-        match_from(&self.compounds, 0, element, None, cx)
+        self.slotted.is_none() && match_from(&self.compounds, 0, element, None, cx)
+    }
+
+    /// Whether the subject compound has `:host`, `:host()` or `:host-context()`, so
+    /// the selector can match only a shadow host from inside its shadow tree.
+    pub fn is_host_only_rule(&self) -> bool {
+        self.slotted.is_none()
+            && self.compounds[0]
+                .simples
+                .iter()
+                .any(|s| matches!(s, Simple::Host(_) | Simple::HostContext(_)))
+    }
+
+    /// Whether the selector may match the featureless shadow host: a `:host`
+    /// pseudo-class in the subject, directly or inside `:is()` / `:where()`.
+    pub fn is_host_rule(&self) -> bool {
+        self.slotted.is_none()
+            && self.compounds[0].simples.iter().any(|s| match s {
+                Simple::Host(_) | Simple::HostContext(_) => true,
+                // `:is(:host)` / `:where(:host .x, ...)` subjects.
+                Simple::Is(list) | Simple::Where(list) => list.iter().any(Self::is_host_rule),
+                _ => false,
+            })
+    }
+
+    /// Whether the shadow host `host` matches as the featureless host of the
+    /// rule's shadow tree (CSS Scoping §3.1.1).
+    pub fn matches_host<E: Element>(&self, host: E, cx: &MatchContext) -> bool {
+        self.slotted.is_none()
+            && match_complex(&self.compounds, 0, host, true, None, cx) == MatchResult::Matched
+    }
+
+    /// `::slotted()`: `element` matches the argument and `slot`, the slot it is
+    /// assigned to, matches the rest.
+    pub fn matches_slotted<E: Element>(&self, element: E, slot: E, cx: &MatchContext) -> bool {
+        self.slotted
+            .as_ref()
+            .is_some_and(|inner| inner.iter().all(|s| matches_simple(s, element, cx)))
+            && match_from(&self.compounds, 0, slot, None, cx)
     }
 
     /// The rightmost compound, used for rule indexing.
@@ -649,22 +869,38 @@ fn match_from<E: Element>(
     anchor: Option<(E, Combinator)>,
     cx: &MatchContext,
 ) -> bool {
-    match_complex(compounds, index, element, anchor, cx) == MatchResult::Matched
+    match_complex(compounds, index, element, false, anchor, cx) == MatchResult::Matched
 }
 
+/// `featureless`: `element` is the shadow host seen from inside its shadow tree,
+/// which only `:host` pseudo-classes match and which has no siblings or parent.
 fn match_complex<E: Element>(
     compounds: &[Compound],
     index: usize,
     element: E,
+    featureless: bool,
     anchor: Option<(E, Combinator)>,
     cx: &MatchContext,
 ) -> MatchResult {
     let compound = &compounds[index];
-    if !compound
-        .simples
-        .iter()
-        .all(|s| matches_simple(s, element, cx))
-    {
+    let matched = if featureless {
+        // A featureless host matches only compounds naming it with a `:host`
+        // pseudo-class: `*` alone does not (CSS Scoping §3.1.1).
+        compound
+            .simples
+            .iter()
+            .any(|s| !matches!(s, Simple::Universal))
+            && compound
+                .simples
+                .iter()
+                .all(|s| matches_featureless(s, element, cx))
+    } else {
+        compound
+            .simples
+            .iter()
+            .all(|s| matches_simple(s, element, cx))
+    };
+    if !matched {
         return MatchResult::RestartFromClosestLaterSibling;
     }
     let Some(combinator) = compound.combinator else {
@@ -678,14 +914,17 @@ fn match_complex<E: Element>(
         combinator,
         Combinator::NextSibling | Combinator::SubsequentSibling
     );
-    let step = |e: &E| {
-        if siblings {
-            e.prev_sibling_element()
-        } else {
-            e.parent_element()
-        }
+    // The top-level elements of a shadow tree have the host as their parent; the
+    // walk ends there.
+    let step = |e: &(E, bool)| match e {
+        (_, true) => None,
+        (e, false) if siblings => e.prev_sibling_element().map(|s| (s, false)),
+        (e, false) => e
+            .parent_element()
+            .map(|p| (p, false))
+            .or_else(|| e.shadow_host().map(|h| (h, true))),
     };
-    let mut candidate = step(&element);
+    let mut candidate = step(&(element, featureless));
     loop {
         let Some(next) = candidate else {
             // Out of siblings, an outer descendant combinator may still find another
@@ -696,7 +935,7 @@ fn match_complex<E: Element>(
                 MatchResult::NotMatchedGlobally
             };
         };
-        let result = match_complex(compounds, index + 1, next, anchor, cx);
+        let result = match_complex(compounds, index + 1, next.0, next.1, anchor, cx);
         match (result, combinator) {
             (MatchResult::Matched, _) | (MatchResult::NotMatchedGlobally, _) => return result,
             (_, Combinator::NextSibling) => return result,
@@ -789,8 +1028,31 @@ fn eq(a: &str, b: &str, ci: bool) -> bool {
     }
 }
 
+/// A simple selector on a featureless shadow host: only `:host` pseudo-classes
+/// (and `*` beside one, and `:is()`/`:where()` of them) match it.
+fn matches_featureless<E: Element>(simple: &Simple, host: E, cx: &MatchContext) -> bool {
+    match simple {
+        Simple::Universal => true,
+        Simple::Host(arg) => arg.as_ref().is_none_or(|s| s.matches(host, cx)),
+        Simple::HostContext(arg) => {
+            let mut current = Some(host);
+            while let Some(e) = current {
+                if arg.matches(e, cx) {
+                    return true;
+                }
+                current = e.parent_element().or_else(|| e.shadow_host());
+            }
+            false
+        }
+        Simple::Is(list) | Simple::Where(list) => list.iter().any(|s| s.matches_host(host, cx)),
+        _ => false,
+    }
+}
+
 fn matches_simple<E: Element>(simple: &Simple, e: E, cx: &MatchContext) -> bool {
     match simple {
+        // Only a featureless host matches these.
+        Simple::Host(_) | Simple::HostContext(_) => false,
         Simple::Universal => true,
         Simple::Type(name) => e.local_name().eq_ignore_ascii_case(name),
         Simple::Id(id) => e.id().is_some_and(|v| eq(v, id, cx.quirks)),

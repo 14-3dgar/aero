@@ -1,0 +1,221 @@
+#![cfg(feature = "script")]
+//! Live pages: off-thread paints, trusted input and the live driver.
+use aero::{
+    live::{LiveOptions, LivePage},
+    resources::ThreadedResourcePool,
+    script::{
+        ScriptView, ScriptViewport,
+        client::{PaintedFrame, ScriptClient},
+        process::{InputEvent, Modifiers},
+        resources::ThreadedResources,
+    },
+};
+use std::{
+    path::Path,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+const PAGE: &[u8] = br#"<!doctype html><style>body{margin:0;background:#fff}
+#box{position:absolute;left:10px;top:10px;width:80px;height:50px;background:rgb(0,200,0)}</style>
+<body><div id=box></div><script>
+document.getElementById('box').addEventListener('click', e => e.target.style.background = 'rgb(200,0,0)');
+setTimeout(() => {}, 40);
+</script>"#;
+
+fn pixel(frame: &PaintedFrame, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * frame.width + x) * 4) as usize;
+    [frame.pixels[i], frame.pixels[i + 1], frame.pixels[i + 2]]
+}
+
+fn viewport() -> ScriptViewport {
+    ScriptViewport {
+        width: 200,
+        height: 100,
+        scroll_y: 0.,
+    }
+}
+
+fn open(client: &mut ScriptClient) {
+    let errors = client
+        .open_progressive_with_loader(
+            PAGE.to_vec(),
+            2000,
+            ScriptView {
+                width: 200,
+                height: 100,
+                url: Some("file:///fixture/index.html".into()),
+                ..Default::default()
+            },
+            Box::new(ThreadedResources::new(|_| None)),
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    while client.is_loading() {
+        client.advance_with_viewport(0., Some(viewport())).unwrap();
+    }
+}
+
+#[test]
+fn async_paints_arrive_on_the_sink_and_pointer_input_hits_the_painted_layout() {
+    let (sender, frames) = mpsc::channel();
+    let mut client = ScriptClient::spawn_live(
+        Path::new(env!("CARGO_BIN_EXE_aero")),
+        &[],
+        Box::new(move |frame| {
+            let _ = sender.send(frame);
+        }),
+    )
+    .unwrap();
+    open(&mut client);
+    let errors = client.advance_with_viewport(0., Some(viewport())).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    // The pending 40 ms timer is reported as a delay on the renderer's clock.
+    let delay = client.next_delay_ms().expect("a scheduled timer");
+    assert!((0. ..=40.).contains(&delay), "{delay}");
+
+    let queued = client.paint_async(viewport(), 7).unwrap();
+    assert!(queued.missing.is_empty());
+    let frame = frames.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((frame.frame_id, frame.width, frame.height), (7, 200, 100));
+    assert_eq!(frame.revision, queued.revision);
+    assert_eq!(pixel(&frame, 40, 30), [0, 200, 0]);
+    assert_eq!(pixel(&frame, 150, 80), [255, 255, 255]);
+
+    for event in [
+        InputEvent::PointerDown {
+            x: 40.,
+            y: 30.,
+            button: 0,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+        },
+        InputEvent::PointerUp {
+            x: 40.,
+            y: 30.,
+            button: 0,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        let outcome = client.input(event).unwrap();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    }
+    assert!(client.take_navigation().is_none());
+    client.paint_async(viewport(), 8).unwrap();
+    let frame = frames.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(frame.frame_id, 8);
+    assert_eq!(pixel(&frame, 40, 30), [200, 0, 0]);
+
+    // A synchronous paint carries its pixels in the reply.
+    let frame = client.paint(viewport()).unwrap();
+    assert_eq!(frame.frame_id, 0);
+    assert_eq!(frame.pixels.len(), 200 * 100 * 4);
+    assert_eq!(pixel(&frame, 40, 30), [200, 0, 0]);
+    assert!(
+        frames.try_recv().is_err(),
+        "synchronous paints do not reach the sink"
+    );
+    client.close().unwrap();
+}
+
+#[test]
+fn live_page_runs_timers_on_its_own_and_presents_their_frames() {
+    let html = br#"<!doctype html><style>body{margin:0} #box{width:100px;height:50px;background:rgb(0,0,200)}</style>
+<div id=box></div><script>
+let n = 0;
+function tick() { if (++n < 5) setTimeout(tick, 10); else requestAnimationFrame(() => document.getElementById('box').style.background = 'rgb(0,200,0)'); }
+setTimeout(tick, 10);
+</script>"#
+        .to_vec();
+    let page = LivePage::spawn(
+        env!("CARGO_BIN_EXE_aero").into(),
+        LiveOptions::default(),
+        ThreadedResourcePool::new(),
+        Arc::new(|| {}),
+    );
+    page.open(
+        3,
+        Box::new(move || Ok((html, Some("file:///fixture/live.html".into())))),
+        Arc::new(|_| None),
+        (200, 100),
+    );
+    // No host advances anything: the driver runs the timers and paints.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut green = false;
+    while Instant::now() < deadline && !green {
+        if let Some(frame) = page.take_frame() {
+            assert_eq!(frame.epoch, 3);
+            assert_eq!(
+                frame.pixels.len(),
+                (frame.width * frame.height * 4) as usize
+            );
+            let i = ((20 * frame.width + 20) * 4) as usize;
+            green = frame.pixels[i..i + 3] == [0, 200, 0];
+        }
+        for event in page.take_events() {
+            if let aero::live::LiveEvent::Failed { error, .. } = event {
+                panic!("live page failed: {error}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(green, "the timer-driven change was painted");
+    drop(page);
+}
+
+#[test]
+fn leaving_an_unresponsive_page_ends_its_renderer() {
+    let page = LivePage::spawn(
+        env!("CARGO_BIN_EXE_aero").into(),
+        LiveOptions::default(),
+        ThreadedResourcePool::new(),
+        Arc::new(|| {}),
+    );
+    let looping = b"<!doctype html><script>for (;;) {}</script>".to_vec();
+    page.open(
+        1,
+        Box::new(move || Ok((looping, Some("file:///fixture/loop.html".into())))),
+        Arc::new(|_| None),
+        (200, 100),
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    // The next document does not wait for the loop's 10 s budget.
+    let start = Instant::now();
+    let green = b"<!doctype html><body style='margin:0;background:rgb(0,200,0)'>".to_vec();
+    page.open(
+        2,
+        Box::new(move || Ok((green, Some("file:///fixture/next.html".into())))),
+        Arc::new(|_| None),
+        (200, 100),
+    );
+    let mut painted = false;
+    while start.elapsed() < Duration::from_secs(5) && !painted {
+        if let Some(frame) = page.take_frame() {
+            painted = frame.epoch == 2 && frame.pixels[..3] == [0, 200, 0];
+        }
+        for event in page.take_events() {
+            if let aero::live::LiveEvent::Failed { epoch: 2, error } = event {
+                panic!("the next page failed: {error}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(painted, "the next page painted in {:?}", start.elapsed());
+    // Closing the window does not wait for a looping page either.
+    let looping = b"<!doctype html><script>for (;;) {}</script>".to_vec();
+    page.open(
+        3,
+        Box::new(move || Ok((looping, Some("file:///fixture/loop.html".into())))),
+        Arc::new(|_| None),
+        (200, 100),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    drop(page);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}

@@ -1,6 +1,6 @@
 // Basic WebIDL DOMException identity and legacy codes. Structured cloning and
 // generated exception conversion remain part of the future bindings work.
-const exceptionSlots = new WeakMap();
+const exceptionSlots = K.table('exceptions');
 const exceptionCodes = Object.freeze(Object.assign(Object.create(null), {IndexSizeError:1, DOMStringSizeError:2,
   HierarchyRequestError:3, WrongDocumentError:4, InvalidCharacterError:5,
   NoDataAllowedError:6, NoModificationAllowedError:7, NotFoundError:8,

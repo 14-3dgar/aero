@@ -30,6 +30,11 @@ impl Document {
             self.shadows.assignment_cache.insert(slot, assigned);
         }
     }
+    /// Whether some slot of shadow root `root` has assigned nodes (the
+    /// host's light children, which then sit in the slot's flat subtree).
+    pub(crate) fn has_assigned_slots(&self, root: NodeId) -> bool {
+        self.shadows.root_slots.contains_key(&root)
+    }
     pub(crate) fn refresh_slot_root(&mut self, root: NodeId) {
         let Some(data) = self.shadow_data(root).copied() else {
             return;

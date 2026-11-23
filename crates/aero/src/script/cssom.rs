@@ -44,6 +44,25 @@ const SHORTHANDS: &[&str] = &[
     "grid-gap",
 ];
 
+/// SHORTHANDS (in order) grouped by their first longhand, computed once.
+fn shorthands_starting_with(longhand: &str) -> &'static [&'static str] {
+    static FIRST: std::sync::OnceLock<std::collections::HashMap<String, Vec<&'static str>>> =
+        std::sync::OnceLock::new();
+    FIRST
+        .get_or_init(|| {
+            let mut first = std::collections::HashMap::<_, Vec<_>>::new();
+            for shorthand in SHORTHANDS {
+                if let Some(name) = longhands(shorthand).and_then(|names| names.into_iter().next())
+                {
+                    first.entry(name).or_default().push(*shorthand);
+                }
+            }
+            first
+        })
+        .get(longhand)
+        .map_or(&[], Vec::as_slice)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DeclarationBlock {
     pub names: Vec<String>,
@@ -354,9 +373,10 @@ impl DeclarationBlock {
                 DeclValue::Unparsed(v) => Some(v.property.as_str()),
                 _ => None,
             };
+            // A shorthand can only start at a declaration of its first longhand.
             let candidates: Vec<_> = pending
                 .into_iter()
-                .chain(SHORTHANDS.iter().copied())
+                .chain(shorthands_starting_with(&self.names[index]).iter().copied())
                 .collect();
             for shorthand in candidates {
                 let Some(indices) = self.indices(shorthand) else {
@@ -436,6 +456,84 @@ impl DeclarationBlock {
         Ok(())
     }
 }
+/// Splits a style sheet (or a grouping rule's body) into the source text of
+/// its top-level rules: at-rules end at their `;` or their block, other rules
+/// at their block. Comments, strings and escapes never end a rule; `<!--` and
+/// `-->` at the top level are dropped; an unterminated block runs to the end.
+/// The CSSOM (`cssRules`, `insertRule`) keeps rules as this text.
+pub(crate) fn split_rules(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut rules = Vec::new();
+    let (mut start, mut depth, mut i) = (None::<usize>, 0usize, 0);
+    let mut at_rule = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = text[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |end| i + 2 + end + 2);
+            continue;
+        }
+        if start.is_none() {
+            if byte.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if text[i..].starts_with("<!--") {
+                i += 4;
+                continue;
+            }
+            if text[i..].starts_with("-->") {
+                i += 3;
+                continue;
+            }
+            start = Some(i);
+            at_rule = byte == b'@';
+        }
+        match byte {
+            b'\\' => i += 1,
+            b'"' | b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != byte && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' | b'[' | b'(' => depth += 1,
+            b']' | b')' => depth = depth.saturating_sub(1),
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    rules.push(text[start.take().unwrap_or(i)..=i].trim().to_owned());
+                }
+            }
+            b';' if depth == 0 => {
+                // A stray declaration at the top level is not a rule.
+                let rule = &text[start.take().unwrap_or(i)..=i];
+                if at_rule {
+                    rules.push(rule.trim().to_owned());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(start) = start {
+        let mut rule = text[start..].trim().to_owned();
+        if !rule.is_empty() {
+            for _ in 0..depth {
+                rule.push('}');
+            }
+            if depth > 0 || at_rule {
+                rules.push(rule);
+            }
+        }
+    }
+    rules
+}
+
 fn valid_components(parser: &mut Parser<'_>, top: bool) -> bool {
     while let Ok(token) = parser.next_including_whitespace_and_comments().cloned() {
         match token {
@@ -650,6 +748,7 @@ pub(super) fn specified(value: &Value, id: LonghandId) -> String {
         TableLayout,
         OverflowWrap,
         WordBreak,
+        Cursor,
         ObjectFit,
         TextOverflow
     );

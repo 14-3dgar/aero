@@ -1,0 +1,405 @@
+  // Trusted user input (the host's `Command::Input`): pointer, wheel and
+  // key events at the top-level document, and their default actions: hover
+  // and active state, focus on press, click activation, viewport scrolling,
+  // text editing in focused text controls, implicit form submission and
+  // sequential focus navigation. The renderer hit-tests pointer events and
+  // passes the element under the pointer (0: none).
+  // References: https://w3c.github.io/uievents/#events-mouseevent-event-order,
+  // https://w3c.github.io/pointerevents/#the-primary-pointer,
+  // https://html.spec.whatwg.org/#focusing-steps, #sequential-focus-navigation,
+  // #implicit-submission, https://w3c.github.io/input-events/.
+  const SHIFT = 1, CONTROL = 2, ALT = 4, META = 8;
+  const modifierInit = bits => ({shiftKey: (bits & SHIFT) !== 0, ctrlKey: (bits & CONTROL) !== 0,
+    altKey: (bits & ALT) !== 0, metaKey: (bits & META) !== 0});
+  // `MouseEvent.buttons` bit of a `MouseEvent.button` number.
+  const buttonBit = button => button === 1 ? 4 : button === 2 ? 2 : 1 << button;
+  // `origin`: the element last pressed, where scrolling keys start when no
+  // element has focus.
+  const pointerState = {hover: 0, pressed: 0, origin: 0, buttons: 0, x: 0, y: 0, mouseSuppressed: false};
+  const topDocument = () => handleOf(document);
+  const trusted = (target, event) => dispatchEventInternal(target, event, true);
+  const connectedElement = handle => handle !== 0 && N.isConnected(handle) && kindOf(wrap(handle)).type === 1;
+  // The element and its shadow-including ancestor elements, innermost first.
+  const elementChain = handle => {
+    const flat = N.eventPath(handle, true, false), chain = [];
+    for (let i = 1; i < flat.length; i += 3) if (flat[i] !== 0 && kindOf(wrap(flat[i])).type === 1) chain.push(flat[i]);
+    return chain;
+  };
+  const mouseInit = (type, x, y, bits, button, detail, related) => {
+    const boundary = type.endsWith('enter') || type.endsWith('leave');
+    return {bubbles: !boundary, cancelable: !boundary, composed: !boundary, view: globalThis, detail,
+      screenX: x, screenY: y, clientX: x, clientY: y, button, buttons: pointerState.buttons,
+      relatedTarget: related, ...modifierInit(bits)};
+  };
+  const firePointer = (type, handle, x, y, bits, button, related = null) => trusted(wrap(handle),
+    new PointerEvent(type, {...mouseInit(type, x, y, bits, button, 0, related), pointerId: 1, pointerType: 'mouse',
+      isPrimary: true, width: 1, height: 1, pressure: pointerState.buttons === 0 ? 0 : 0.5}));
+  const fireMouse = (type, handle, x, y, bits, button, related = null, detail = 0) =>
+    trusted(wrap(handle), new MouseEvent(type, mouseInit(type, x, y, bits, button, detail, related)));
+
+  // Moving the pointer from one element to another: out and leave at the old
+  // one (leave at each ancestor the new one is not inside), then over and
+  // enter at the new one, pointer events before their mouse events.
+  const hoverTo = (next, x, y, bits) => {
+    const previous = pointerState.hover;
+    if (previous === next) return;
+    pointerState.hover = next;
+    N.setPointerState(topDocument(), next === 0 ? null : next, connectedElement(pointerState.pressed) ? pointerState.pressed : null);
+    const old = connectedElement(previous) ? previous : 0;
+    const oldChain = old === 0 ? [] : elementChain(old), newChain = next === 0 ? [] : elementChain(next);
+    const left = oldChain.filter(handle => !newChain.includes(handle));
+    const entered = newChain.filter(handle => !oldChain.includes(handle)).reverse();
+    const oldNode = old === 0 ? null : wrap(old), newNode = next === 0 ? null : wrap(next);
+    for (const [prefix, fire, button] of [['pointer', firePointer, -1], ['mouse', fireMouse, 0]]) {
+      if (old !== 0) {
+        fire(prefix + 'out', old, x, y, bits, button, newNode);
+        for (const handle of left) if (N.isConnected(handle)) fire(prefix + 'leave', handle, x, y, bits, button, newNode);
+      }
+      if (next !== 0) {
+        fire(prefix + 'over', next, x, y, bits, button, oldNode);
+        for (const handle of entered) if (N.isConnected(handle)) fire(prefix + 'enter', handle, x, y, bits, button, oldNode);
+      }
+    }
+  };
+
+  // Text fields typing edits: text-like inputs and textareas that are
+  // neither disabled nor read-only.
+  const TEXT_TYPES = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
+  const editable = handle => {
+    if (handle === null || !connectedElement(handle)) return false;
+    const node = wrap(handle), kind = kindOf(node);
+    if (!isHTML(node, 'input', 'textarea') || actuallyDisabled(handle, kind) || N.hasAttribute(handle, 'readonly')) return false;
+    return kind.local === 'textarea' || TEXT_TYPES.includes(N.inputType(handle));
+  };
+  // The value each text field had when the user started editing it; focus
+  // leaving the field (or Enter in an input) commits it with `change`.
+  const editedFields = new Map();
+  commitUserEdit = node => {
+    const handle = handleOf(node);
+    if (!editedFields.has(handle)) return;
+    const before = editedFields.get(handle);
+    editedFields.delete(handle);
+    if (N.isConnected(handle) && N.controlValue(handle) !== before)
+      trusted(node, new Event('change', {bubbles: true}));
+  };
+
+  // Pointer focus: the nearest focusable inclusive ancestor gets focus (the
+  // caret goes to the end of a text field's value); pressing anywhere else
+  // unfocuses the focused element.
+  const focusForPointer = handle => {
+    const target = elementChain(handle).find(candidate => focusable(wrap(candidate)));
+    const focused = N.focused(topDocument());
+    if (target === undefined) {
+      if (focused !== null) blurElement(wrap(focused));
+      return;
+    }
+    if (target === focused) return;
+    focusElement(wrap(target));
+    if (N.focused(topDocument()) === target && editable(target)) {
+      const length = N.controlValue(target).length;
+      N.setSelection(target, length, length, 0);
+    }
+  };
+  const clickTarget = (a, b) => {
+    if (a === b) return a;
+    const chain = elementChain(a);
+    return elementChain(b).find(handle => chain.includes(handle)) ?? 0;
+  };
+  // A trusted click (a PointerEvent, as in current browsers) at an element;
+  // disabled form controls get none. Returns whether it was not cancelled.
+  const fireClick = (type, handle, x, y, bits, button, detail) => {
+    const node = wrap(handle), kind = kindOf(node);
+    if (kind.namespace === HTML_NS && actuallyDisabled(handle, kind)) return true;
+    return trusted(node, new PointerEvent(type, {...mouseInit(type, x, y, bits, button, detail, null),
+      pointerId: 1, pointerType: 'mouse', isPrimary: true}));
+  };
+
+  const pointer = (type, target, x, y, button, clicks, bits) => {
+    pointerState.x = x; pointerState.y = y;
+    if (type === 'leave') { hoverTo(0, x, y, bits); return true; }
+    if (!connectedElement(target)) return true;
+    hoverTo(target, x, y, bits);
+    if (type === 'move') {
+      firePointer('pointermove', target, x, y, bits, -1);
+      return pointerState.mouseSuppressed ? true : fireMouse('mousemove', target, x, y, bits, 0);
+    }
+    const bit = buttonBit(button);
+    if (type === 'down') {
+      // Pressing a second button while one is held is a pointer move (a
+      // chorded button press), and a cancelled pointerdown suppresses the
+      // compatibility mouse events until every button is released.
+      const first = pointerState.buttons === 0;
+      pointerState.buttons |= bit;
+      const proceed = firePointer(first ? 'pointerdown' : 'pointermove', target, x, y, bits, button);
+      if (first) pointerState.mouseSuppressed = !proceed;
+      let allowed = proceed;
+      if (!pointerState.mouseSuppressed) allowed = fireMouse('mousedown', target, x, y, bits, button, null, clicks);
+      if (button === 0) {
+        pointerState.pressed = pointerState.origin = target;
+        N.setPointerState(topDocument(), target, target);
+        if (allowed) focusForPointer(target);
+      } else if (button === 2 && allowed) {
+        allowed = fireClick('contextmenu', target, x, y, bits, button, 0);
+      }
+      return allowed;
+    }
+    pointerState.buttons &= ~bit;
+    const last = pointerState.buttons === 0;
+    let allowed = firePointer(last ? 'pointerup' : 'pointermove', target, x, y, bits, button);
+    if (!pointerState.mouseSuppressed) allowed = fireMouse('mouseup', target, x, y, bits, button, null, clicks) && allowed;
+    if (last) pointerState.mouseSuppressed = false;
+    if (button === 0) {
+      const pressed = pointerState.pressed;
+      pointerState.pressed = 0;
+      N.setPointerState(topDocument(), target, null);
+      const clicked = connectedElement(pressed) ? clickTarget(pressed, target) : 0;
+      if (clicked !== 0) {
+        allowed = fireClick('click', clicked, x, y, bits, 0, clicks);
+        if (clicks === 2) fireMouse('dblclick', clicked, x, y, bits, 0, null, 2);
+      }
+    } else if (button === 1) {
+      allowed = fireClick('auxclick', target, x, y, bits, 1, clicks);
+    }
+    return allowed;
+  };
+
+  // A wheel turn: `wheel` at the element under the pointer, then (unless a
+  // non-passive listener cancelled it) the viewport scrolls.
+  // User scrolling by (dx, dy) from `handle`: the innermost scroll container
+  // around it that can still move that way takes it, else the viewport.
+  const scrollFrom = (handle, dx, dy) => {
+    const chain = connectedElement(handle) ? elementChain(handle) : [];
+    for (const each of chain) {
+      if (N.documentElement(topDocument()) === each) break;
+      const [left, top] = N.scrollOffset(each);
+      if (scrollElementTo(each, dx === 0 ? null : left + dx, dy === 0 ? null : top + dy, true)) return;
+    }
+    if (dy !== 0) scrollViewportTo(globalThis.scrollY + dy);
+  };
+  const wheel = (target, x, y, dx, dy, bits) => {
+    const node = connectedElement(target) ? wrap(target) : document;
+    const allowed = trusted(node, new WheelEvent('wheel', {...mouseInit('wheel', x, y, bits, 0, 0, null),
+      deltaX: dx, deltaY: dy, deltaZ: 0, deltaMode: 0}));
+    if (allowed && (dx !== 0 || dy !== 0)) scrollFrom(target, dx, dy);
+    return allowed;
+  };
+
+  // Legacy `keyCode` values of the keys pages test for.
+  const KEY_CODES = {Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18, Pause: 19, CapsLock: 20,
+    Escape: 27, ' ': 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39,
+    ArrowDown: 40, Insert: 45, Delete: 46, Meta: 91};
+  const legacyKeyCode = (key, code) => {
+    if (Object.hasOwn(KEY_CODES, key)) return KEY_CODES[key];
+    const match = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(code);
+    if (match !== null) return (match[1] ?? match[2]).charCodeAt(0);
+    if (/^F([1-9]|1[0-2])$/.test(key)) return 111 + Number(key.slice(1));
+    return 0;
+  };
+
+  // Replaces a text field's selection with `data` (the user's edit):
+  // beforeinput (cancelable), the edit with the caret after it, then input.
+  const editField = (handle, inputType, data, start, end) => {
+    const node = wrap(handle);
+    if (!trusted(node, new InputEvent('beforeinput', {bubbles: true, cancelable: true, composed: true,
+      view: globalThis, inputType, data}))) return;
+    if (!editable(handle)) return;
+    const value = N.controlValue(handle);
+    if (!editedFields.has(handle)) editedFields.set(handle, value);
+    const stored = N.setControlValue(handle, value.slice(0, start) + (data ?? '') + value.slice(end));
+    const caret = Math.min(start + (data ?? '').length, stored.length);
+    N.setSelection(handle, caret, caret, 0);
+    trusted(node, new InputEvent('input', {bubbles: true, composed: true, view: globalThis, inputType, data}));
+  };
+  // Caret movement and deletion step over whole code points.
+  const previousBoundary = (value, index) => index - (index >= 2 && /[\uDC00-\uDFFF]/.test(value[index - 1]) ? 2 : 1);
+  const nextBoundary = (value, index) => index + (/[\uD800-\uDBFF]/.test(value[index]) ? 2 : 1);
+  // Editing default actions of a key in a focused text field; true when
+  // the key was handled.
+  const editKey = (handle, key, text, bits) => {
+    const value = N.controlValue(handle), [start, end] = N.selection(handle);
+    const textarea = isHTML(wrap(handle), 'textarea');
+    const command = (bits & (CONTROL | META)) !== 0;
+    if (text !== null && !command) { editField(handle, 'insertText', text, start, end); return true; }
+    switch (key) {
+      case 'Backspace':
+        if (start !== end) editField(handle, 'deleteContentBackward', null, start, end);
+        else if (start > 0) editField(handle, 'deleteContentBackward', null, previousBoundary(value, start), start);
+        return true;
+      case 'Delete':
+        if (start !== end) editField(handle, 'deleteContentForward', null, start, end);
+        else if (start < value.length) editField(handle, 'deleteContentForward', null, start, nextBoundary(value, start));
+        return true;
+      case 'ArrowLeft': case 'ArrowRight': case 'Home': case 'End': {
+        const extend = (bits & SHIFT) !== 0;
+        let caret = key === 'Home' ? 0 : key === 'End' ? value.length
+          : key === 'ArrowLeft' ? (start !== end && !extend ? start : Math.max(0, previousBoundary(value, start)))
+          : (start !== end && !extend ? end : Math.min(value.length, nextBoundary(value, end)));
+        if (extend) N.setSelection(handle, Math.min(start, caret), Math.max(end, caret), 0);
+        else N.setSelection(handle, caret, caret, 0);
+        return true;
+      }
+      case 'Enter':
+        if (textarea) editField(handle, 'insertLineBreak', null, start, end);
+        return textarea;
+      case 'a':
+        if (!command) return false;
+        N.setSelection(handle, 0, value.length, 0);
+        return true;
+      case 'c': case 'x': {
+        if (!command || start === end) return command;
+        const node = wrap(handle), type = key === 'c' ? 'copy' : 'cut';
+        if (!trusted(node, new Event(type, {bubbles: true, cancelable: true, composed: true}))) return true;
+        // Password fields do not give their value away.
+        if (textarea || N.inputType(handle) !== 'password') call('setClipboard', 0, value.slice(start, end));
+        if (type === 'cut') editField(handle, 'deleteByCut', null, start, end);
+        return true;
+      }
+    }
+    return false;
+  };
+  // A paste (the host sends the text after the key that asked for it):
+  // `paste` at the focused element, then the text replaces a text field's
+  // selection.
+  const paste = text => {
+    const focused = N.focused(topDocument());
+    const target = focused ?? N.body(topDocument());
+    if (target === null) return true;
+    if (!trusted(wrap(target), new Event('paste', {bubbles: true, cancelable: true, composed: true}))) return false;
+    if (focused !== null && editable(focused)) {
+      const [start, end] = N.selection(focused);
+      const line = isHTML(wrap(focused), 'textarea') ? text : text.replace(/[\r\n]+/g, ' ');
+      editField(focused, 'insertFromPaste', line, start, end);
+    }
+    return true;
+  };
+  // Arrow keys in a focused select pick the next or previous enabled
+  // option, as a user's choice: input and change follow.
+  const selectKey = (handle, key) => {
+    if (key !== 'ArrowDown' && key !== 'ArrowUp') return false;
+    const options = N.options(handle), current = N.selectedIndex(handle);
+    const step = key === 'ArrowDown' ? 1 : -1;
+    for (let index = current + step; index >= 0 && index < options.length; index += step) {
+      if (actuallyDisabled(options[index], kindOf(wrap(options[index])))) continue;
+      N.setSelectedIndex(handle, index);
+      trusted(wrap(handle), new Event('input', {bubbles: true, composed: true}));
+      trusted(wrap(handle), new Event('change', {bubbles: true}));
+      break;
+    }
+    return true;
+  };
+  // Implicit submission: Enter in an input submits its form through the
+  // form's default button (clicking it), or directly when it has none.
+  const submitImplicitly = handle => {
+    const form = N.formOwner(handle);
+    if (form === null) return;
+    const isSubmit = control => isHTML(wrap(control), 'button') ? buttonType(control) === 'submit'
+      : isHTML(wrap(control), 'input') && ['submit', 'image'].includes(N.inputType(control));
+    const button = N.formElements(form).find(isSubmit);
+    if (button !== undefined) {
+      if (!actuallyDisabled(button, kindOf(wrap(button)))) fireClick('click', button, 0, 0, 0, 0, 0);
+      return;
+    }
+    submitForm(wrap(form), wrap(form), false);
+  };
+  // Sequential focus navigation (Tab, Shift+Tab): positive tabindex values
+  // in order, then the other focusable elements in tree order, wrapping
+  // around at the ends.
+  const moveFocus = backward => {
+    const order = [];
+    for (const handle of N.queryAll(topDocument(), '*')) {
+      const node = wrap(handle);
+      if (!focusable(node)) continue;
+      const index = parseInteger(N.getAttribute(handle, 'tabindex')) ?? 0;
+      if (index >= 0) order.push([index, order.length, handle]);
+    }
+    if (order.length === 0) return;
+    order.sort((a, b) => (a[0] === 0) - (b[0] === 0) || a[0] - b[0] || a[1] - b[1]);
+    const focused = N.focused(topDocument()), at = order.findIndex(entry => entry[2] === focused);
+    const next = at === -1 ? (backward ? order.length - 1 : 0) : (at + (backward ? order.length - 1 : 1)) % order.length;
+    const handle = order[next][2];
+    focusElement(wrap(handle));
+    if (N.focused(topDocument()) !== handle) return;
+    N.setFocusVisible(topDocument(), true);
+    if (editable(handle)) N.setSelection(handle, 0, N.controlValue(handle).length, 0);
+  };
+  // Keyboard scrolling of the viewport when no text field has focus.
+  // Scrolling keys move the scroll container around the focused element, or
+  // around the last element pressed, else the viewport.
+  const scrollKey = (key, bits, origin) => {
+    const page = Math.max(40, globalThis.innerHeight * 0.875);
+    const far = Number.MAX_SAFE_INTEGER;
+    const delta = {ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, Home: -far, End: far,
+      ' ': (bits & SHIFT) !== 0 ? -page : page}[key];
+    if (delta !== undefined) scrollFrom(origin, 0, delta);
+  };
+  // Keys that activate the focused element: Enter on links and buttons,
+  // Space (on release, as browsers do) on buttons, checkboxes and radios.
+  const activatesOn = (handle, key) => {
+    const node = wrap(handle);
+    if (key === 'Enter') return isHTML(node, 'a', 'area') ? N.hasAttribute(handle, 'href')
+      : isHTML(node, 'button') || (isHTML(node, 'input') && ['submit', 'reset', 'button', 'image'].includes(N.inputType(handle)));
+    return isHTML(node, 'button') || isHTML(node, 'summary')
+      || (isHTML(node, 'input') && ['submit', 'reset', 'button', 'image', 'checkbox', 'radio'].includes(N.inputType(handle)));
+  };
+
+  const key = (type, keyValue, code, text, repeat, bits) => {
+    const focusedTarget = () => {
+      const focused = N.focused(topDocument());
+      return focused !== null ? focused : N.body(topDocument()) ?? N.documentElement(topDocument());
+    };
+    const target = focusedTarget();
+    if (target === null) return true;
+    const keyCode = legacyKeyCode(keyValue, code);
+    const init = {bubbles: true, cancelable: true, composed: true, view: globalThis, key: keyValue, code, repeat,
+      keyCode, which: keyCode, ...modifierInit(bits)};
+    if (type === 'up') {
+      const allowed = trusted(wrap(target), new KeyboardEvent('keyup', init));
+      if (allowed && keyValue === ' ' && target === N.focused(topDocument()) && activatesOn(target, ' ') && !editable(target))
+        fireClick('click', target, 0, 0, 0, 0, 0);
+      return allowed;
+    }
+    if (!trusted(wrap(target), new KeyboardEvent('keydown', init))) return false;
+    // Keys that type characters (Enter too, as browsers do) fire keypress.
+    const typed = text ?? (keyValue === 'Enter' ? '\r' : null);
+    if (typed !== null && (bits & (CONTROL | META)) === 0) {
+      const charCode = typed.codePointAt(0);
+      if (!trusted(wrap(target), new KeyboardEvent('keypress', {...init, charCode, keyCode: charCode, which: charCode})))
+        return false;
+    }
+    // Default actions, at the element focused now (listeners may move focus).
+    const focused = N.focused(topDocument());
+    if (keyValue === 'Tab') { moveFocus((bits & SHIFT) !== 0); return true; }
+    if (focused !== null && editable(focused)) {
+      if (keyValue === 'Enter' && !isHTML(wrap(focused), 'textarea')) {
+        commitUserEdit(wrap(focused));
+        submitImplicitly(focused);
+      } else {
+        editKey(focused, keyValue, keyValue === 'Enter' ? null : text, bits);
+      }
+      return true;
+    }
+    if (focused !== null && isHTML(wrap(focused), 'select') && selectKey(focused, keyValue)) return true;
+    if (focused !== null && keyValue === 'Enter' && activatesOn(focused, 'Enter')) {
+      fireClick('click', focused, 0, 0, 0, 0, 0);
+      return true;
+    }
+    if (focused !== null && keyValue === ' ' && activatesOn(focused, ' ')) return true;
+    scrollKey(keyValue, bits, focused ?? pointerState.origin);
+    return true;
+  };
+
+  // The host's entry points; each reports whether the event's default action
+  // was allowed. `click` serves the legacy `Command::Click` (an untrusted
+  // click event at a given element).
+  const report = allowed => call('inputResult', 0, allowed);
+  Object.defineProperty(globalThis, Symbol.for('aero.input'), {value: Object.freeze({
+    pointer(...args) { report(pointer(...args)); },
+    wheel(...args) { report(wheel(...args)); },
+    key(...args) { report(key(...args)); },
+    paste(text) { report(paste(text)); },
+    click(handle, x, y) {
+      const event = new MouseEvent('click', {bubbles: true, cancelable: true, composed: true,
+        view: globalThis, detail: 1, clientX: x, clientY: y, screenX: x, screenY: y});
+      report(wrap(handle).dispatchEvent(event));
+    },
+  })});

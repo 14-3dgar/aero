@@ -20,7 +20,8 @@ Use the pinned Rust toolchain through the wrapper, which also handles editor env
 ```sh
 bash scripts/cargo.sh test --workspace
 bash scripts/cargo.sh run -p aero -- render fixtures/html/styled-article.html --diagnostics
-bash scripts/cargo.sh run -p aero --features desktop -- open fixtures/html/styled-article.html
+# Day-to-day: always use this exact profile and feature set so cargo reuses its cache.
+bash scripts/cargo.sh run --profile fast -p aero --features "desktop script" --bin aero -- open fixtures/html/styled-article.html --scripts
 bash scripts/cargo.sh run -p aero --features script --bin aero-js-spike
 bash scripts/cargo.sh run -p aero --features script --bin aero-script -- fixtures/script/dom.html --eval fixtures/script/dom.js
 bash scripts/cargo.sh run -p aero --features script --bin aero-script -- fixtures/script/parser.html --output artifacts/parser-script.png

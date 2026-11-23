@@ -244,6 +244,28 @@ fn filters(v: &[FilterFn<f32>], color: Rgba) -> String {
         .join(" ")
 }
 
+/// The longhands whose resolved value `value` takes from box metrics (used
+/// sizes, margins and paddings; transforms resolved against the border box).
+/// Every other longhand resolves from the computed style alone.
+pub(super) fn uses_metrics(id: LonghandId) -> bool {
+    use LonghandId as L;
+    matches!(
+        id,
+        L::Width
+            | L::Height
+            | L::MarginTop
+            | L::MarginRight
+            | L::MarginBottom
+            | L::MarginLeft
+            | L::PaddingTop
+            | L::PaddingRight
+            | L::PaddingBottom
+            | L::PaddingLeft
+            | L::TransformOrigin
+            | L::Transform
+    )
+}
+
 /// Resolved sizes consume native used metrics, never transformed client rects.
 pub(super) fn value(s: &ComputedStyle, metrics: Option<&BoxMetrics>, id: LonghandId) -> String {
     use LonghandId as L;
@@ -532,28 +554,95 @@ mod tests {
 
     #[test]
     fn mixed_percentage_calculations_remain_valid_css_without_infinite_debug_bounds() {
-        let calc = ComputedLengthPercentage::Calc(ComputedCalc {
-            min: None,
-            value: Linear {
-                px: -5.,
-                percent: 50.,
-            },
-            max: None,
-        });
+        let calc = ComputedLengthPercentage::Calc(
+            ComputedCalc {
+                min: None,
+                value: Linear {
+                    px: -5.,
+                    percent: 50.,
+                },
+                max: None,
+            }
+            .into(),
+        );
         assert_eq!(lp(calc), "calc(50% - 5px)");
         assert!(parse_declaration_str("width", &lp(calc)).is_ok());
-        let bounded = ComputedLengthPercentage::Calc(ComputedCalc {
-            min: Some(Linear {
-                px: 20.,
-                percent: 0.,
-            }),
-            value: Linear {
-                px: 5.,
-                percent: 50.,
-            },
-            max: None,
-        });
+        let bounded = ComputedLengthPercentage::Calc(
+            ComputedCalc {
+                min: Some(Linear {
+                    px: 20.,
+                    percent: 0.,
+                }),
+                value: Linear {
+                    px: 5.,
+                    percent: 50.,
+                },
+                max: None,
+            }
+            .into(),
+        );
         assert_eq!(lp(bounded), "max(20px, calc(50% + 5px))");
         assert!(parse_declaration_str("width", &lp(bounded)).is_ok());
+    }
+
+    /// `uses_metrics` is the fast path's contract (observation.rs
+    /// `layout_independent`): every other longhand must resolve identically
+    /// with and without box metrics.
+    #[test]
+    fn longhands_outside_uses_metrics_ignore_box_metrics() {
+        let document = crate::parser::parse(
+            br#"<!doctype html><style>#box{
+            position:absolute;top:10%;left:calc(20% + 3px);right:1em;bottom:auto;
+            width:50%;height:30%;min-width:10%;max-height:calc(80% - 2px);
+            margin:5% 1em;padding:2% 3px;border:3px solid red;border-radius:10% 20px;
+            inset-inline-start:4%;transform:translate(50%,5px) rotate(10deg);
+            transform-origin:30% 70%;translate:10% 2em;rotate:30deg;scale:2 3;
+            background-position:25% 75%;object-position:40% 60%;
+            clip-path:inset(1em 10%);flex-basis:30%;text-indent:5%;
+            line-height:1.5;font-size:20px;vertical-align:10%;
+        }</style><div id=box></div><span id=inline style="padding:1%;width:40%"></span>"#,
+        )
+        .unwrap();
+        let styled = crate::style::style_document(
+            &document,
+            Device {
+                viewport_width: 640.,
+                viewport_height: 320.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (name, inline) in [("box", false), ("inline", true)] {
+            let node = document.get_element_by_id(name).unwrap();
+            let style =
+                &styled.tree.styles[&crate::style::DomElement::new(&document, node).unwrap()];
+            let metrics = BoxMetrics {
+                node,
+                pseudo: None,
+                border_box: crate::render::Rect {
+                    x: 13.,
+                    y: 17.,
+                    width: 123.,
+                    height: 77.,
+                },
+                content_size: (101., 59.),
+                padding: [2., 4., 6., 8.],
+                border: [3., 3., 3., 3.],
+                margin: [9., 11., 13., 15.],
+                inline,
+            };
+            for id in LonghandId::ALL
+                .iter()
+                .copied()
+                .filter(|id| *id != LonghandId::Custom && !uses_metrics(*id))
+            {
+                assert_eq!(
+                    value(style, None, id),
+                    value(style, Some(&metrics), id),
+                    "{name}: {}",
+                    id.name()
+                );
+            }
+        }
     }
 }

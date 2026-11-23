@@ -30,6 +30,7 @@ tr, td, th { vertical-align: inherit; }
 input, select, button, textarea { display: inline-block; }
 img, video, canvas, iframe, embed, object, svg { display: inline; }
 ruby { display: ruby; }
+slot { display: contents; }
 
 html { color: black; }
 body { margin: 8px; }

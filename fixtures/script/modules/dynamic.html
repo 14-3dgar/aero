@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+<script type="importmap">
+{"imports": {"mapped": "./dynamic-target.js", "pkg/": "./"}}
+</script>
+<script>
+  globalThis.trace = [];
+  document.addEventListener('DOMContentLoaded', () => trace.push('dcl'));
+  // A classic script resolves dynamic imports against the document base URL.
+  import('./dynamic-target.js').then(module => {
+    trace.push('classic-import:' + module.value);
+    document.documentElement.setAttribute('data-classic', module.value + ' ' + module.url);
+  });
+  import('./missing-dynamic.js').catch(error => document.documentElement.setAttribute('data-dynamic-error', error.name));
+  import('nowhere').catch(error => document.documentElement.setAttribute('data-bare-error', error.constructor.name));
+</script>
+<script type="module" src="tla.js"></script>
+<script type="module">
+  trace.push('after-tla');
+  import { value } from 'mapped';
+  import { left } from 'pkg/diamond-left.js';
+  document.documentElement.setAttribute('data-mapped', value + ' ' + left + ' ' + import.meta.resolve('mapped'));
+</script>
+</head>
+<body></body>
+</html>

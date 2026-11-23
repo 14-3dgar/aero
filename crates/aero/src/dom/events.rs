@@ -1,6 +1,6 @@
 //! Immutable event paths use actual slot/host edges, never public JS getters.
 //! Related/touch targets and activation require their own event interfaces.
-use super::{Document, NodeId, NodeKind, shadow::ShadowMode};
+use super::{Document, NodeId, shadow::ShadowMode};
 
 #[derive(Debug)]
 pub(crate) struct PathEntry {
@@ -54,7 +54,9 @@ impl Document {
             } else if let Some(parent) = self.node(node).parent {
                 node = parent;
             } else {
-                if matches!(self.node(node).kind, NodeKind::Document) && kind != "load" {
+                // Only the arena's root document has a browsing context (a
+                // Window); DOMParser-style documents end the path.
+                if node == self.root && kind != "load" {
                     entries.push(PathEntry {
                         invocation: None,
                         target,

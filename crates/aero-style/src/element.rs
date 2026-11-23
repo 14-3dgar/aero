@@ -69,7 +69,52 @@ pub trait Element: Copy + Eq + std::hash::Hash {
     fn style_attribute(&self) -> Option<&str> {
         self.attr("style")
     }
+
+    // Shadow trees (CSS Scoping 1). Hosts without shadow DOM keep the defaults:
+    // every element is in the document tree and the flat tree is the tree.
+
+    /// The style scope of the tree the element is in: [`DOCUMENT_SCOPE`] for the
+    /// document tree, else the scope the host gave the sheets of its shadow root.
+    fn tree_scope(&self) -> u32 {
+        DOCUMENT_SCOPE
+    }
+
+    /// For a shadow host, the style scope of its shadow root.
+    fn shadow_scope(&self) -> Option<u32> {
+        None
+    }
+
+    /// The shadow host, for an element whose parent is a shadow root. Selectors
+    /// of the shadow tree see the host as that element's (featureless) parent.
+    fn shadow_host(&self) -> Option<Self> {
+        None
+    }
+
+    /// The slot the element is assigned to (`::slotted()`).
+    fn assigned_slot(&self) -> Option<Self> {
+        None
+    }
+
+    /// First child in the flat tree, which styling walks (inheritance follows it).
+    fn style_first_child(&self) -> Option<Self> {
+        self.first_child_element()
+    }
+
+    /// Next sibling in the flat tree.
+    fn style_next_sibling(&self) -> Option<Self> {
+        self.next_sibling_element()
+    }
+
+    /// Parent in the flat tree: the slot for slotted elements, the host for the
+    /// top-level elements of a shadow tree.
+    fn style_parent(&self) -> Option<Self> {
+        self.parent_element()
+    }
 }
+
+/// The [`Element::tree_scope`] of the document tree. User-agent and user rules
+/// apply in every tree; author sheets apply to the tree of their scope.
+pub const DOCUMENT_SCOPE: u32 = 0;
 
 /// Whether the whitespace-separated `list` (a `class` attribute) contains `name`.
 /// A byte scan that compares only tokens of `name`'s length: selector matching calls

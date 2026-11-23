@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 const MAX_VIEW_RESOURCES: usize = 512;
 pub(super) const MAX_VIEW_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScriptViewport {
     pub width: u32,
     pub height: u32,
@@ -106,6 +106,18 @@ fn validate_resources(resources: &[Resource]) -> Result<usize> {
 pub(super) struct ViewState {
     pub inputs: ScriptView,
     pub generation: u64,
+    /// Bumped when the URL or the resources change (not the viewport): kept
+    /// layout results stay valid across scrolling.
+    pub resource_generation: u64,
+    /// The base URL an about:blank or about:srcdoc child document inherits
+    /// from its creator (subresources resolve against it, not the URL).
+    pub fallback_base: Option<String>,
+    /// The inputs of the last stylesheet pass (document version, resource
+    /// generation, viewport) and whether a parser stylesheet blocked then.
+    style_sync: Option<((u64, u64, u32, u32), bool)>,
+    /// The URL each stylesheet link fired `load`/`error` for (a link fires
+    /// again when its URL changes).
+    link_events: std::collections::HashMap<crate::dom::NodeId, String>,
     url_locked: bool,
     resource_bytes: usize,
 }
@@ -122,7 +134,17 @@ impl ViewState {
                 .sum(),
             inputs,
             generation: 0,
+            resource_generation: 0,
+            fallback_base: None,
+            style_sync: None,
+            link_events: std::collections::HashMap::new(),
         })
+    }
+
+    /// The URL the document's subresources resolve against (before any
+    /// `<base href>`).
+    pub fn resource_url(&self) -> Option<&str> {
+        self.fallback_base.as_deref().or(self.inputs.url.as_deref())
     }
 
     // Validate prospective count/bytes before touching the live resource set.
@@ -161,18 +183,18 @@ impl ViewState {
         }
         self.resource_bytes = total;
         self.generation = self.generation.saturating_add(1);
+        self.resource_generation = self.resource_generation.saturating_add(1);
         Ok(())
     }
 
+    /// Layouts do not depend on the scroll offset (frames and hit tests
+    /// apply it), so scrolling alone keeps the view's generation.
     pub fn viewport(&mut self, viewport: ScriptViewport) -> Result<()> {
         viewport.validate()?;
-        if viewport.width != self.inputs.width
-            || viewport.height != self.inputs.height
-            || viewport.scroll_y != self.inputs.scroll_y
-        {
+        self.inputs.scroll_y = viewport.scroll_y;
+        if viewport.width != self.inputs.width || viewport.height != self.inputs.height {
             self.inputs.width = viewport.width;
             self.inputs.height = viewport.height;
-            self.inputs.scroll_y = viewport.scroll_y;
             self.generation = self.generation.saturating_add(1);
         }
         Ok(())
@@ -202,16 +224,19 @@ impl ViewState {
             }
         }
         next.validate()?;
-        let changed = next.url != self.inputs.url
-            || next.width != self.inputs.width
-            || next.height != self.inputs.height
-            || next.scroll_y != self.inputs.scroll_y
+        let content = next.url != self.inputs.url
             || next.resources.len() != self.inputs.resources.len()
             || next
                 .resources
                 .iter()
                 .zip(&self.inputs.resources)
                 .any(|(a, b)| a.url != b.url || a.bytes != b.bytes);
+        self.inputs.scroll_y = next.scroll_y;
+        let changed =
+            content || next.width != self.inputs.width || next.height != self.inputs.height;
+        if content {
+            self.resource_generation = self.resource_generation.saturating_add(1);
+        }
         if changed {
             self.resource_bytes = next
                 .resources
@@ -234,47 +259,97 @@ pub(super) fn missing_styles(
     let document = document.borrow();
     let view = view.borrow();
     let mut resources =
-        crate::subresource::Subresources::new(view.inputs.url.as_deref(), &view.inputs.resources);
+        crate::subresource::Subresources::new(view.resource_url(), &view.inputs.resources);
     crate::style::discover_stylesheet_resources(&document, view.inputs.device(), &mut resources);
     resources.into_missing()
 }
 
+/// Supplies `realm`'s completed stylesheets to its view, starts the ones its
+/// document now depends on (cancelling those it no longer does) unless
+/// `start` is false (the host supplies them as render inputs), and queues
+/// the `load`/`error` events of links whose sheets are in. True while a
+/// parser-inserted stylesheet blocks scripts.
 pub(super) fn synchronize_async_styles(
     scheduler: &mut super::scheduling::Scheduler<'_>,
+    realm: usize,
+    start: bool,
     document: &std::rc::Rc<std::cell::RefCell<crate::dom::Document>>,
     view: &std::rc::Rc<std::cell::RefCell<ViewState>>,
 ) -> Result<bool> {
-    while let Some(resource) = scheduler.take_style() {
+    while let Some(resource) = scheduler.take_style(realm) {
         view.borrow_mut().supply(resource)?;
     }
-    // Drain owned completions after interruption too. Newly inserted post-load
-    // links stay frame-cache-owned until the complete resource lifecycle exists.
-    if !super::host::is_loading() {
-        return Ok(scheduler.styles_pending());
+    // Nothing that decides the sheets changed: no DOM mutation, resource or
+    // viewport change since the last pass.
+    let key = {
+        let view = view.borrow();
+        (
+            document.borrow().version(),
+            view.generation,
+            view.inputs.width,
+            view.inputs.height,
+        )
+    };
+    if let Some((last, blocking)) = view.borrow().style_sync
+        && last == key
+    {
+        return Ok(blocking);
     }
-    let (active, blocking) = {
+    let (active, blocking, events) = {
         let document = document.borrow();
         let view = view.borrow();
-        let mut resources = crate::subresource::Subresources::new(
-            view.inputs.url.as_deref(),
-            &view.inputs.resources,
-        );
+        let mut resources =
+            crate::subresource::Subresources::new(view.resource_url(), &view.inputs.resources);
         let mut active = std::collections::HashSet::new();
         let mut blocking = false;
+        let mut events = Vec::new();
         for (node, urls) in
             crate::style::stylesheet_dependencies(&document, view.inputs.device(), &mut resources)
         {
-            if let crate::dom::NodeKind::Element(element) = &document.node(node).kind {
-                blocking |= element.parser_stylesheet && !urls.is_empty();
+            let crate::dom::NodeKind::Element(element) = &document.node(node).kind else {
+                continue;
+            };
+            blocking |= element.parser_stylesheet && !urls.is_empty();
+            if urls.is_empty()
+                && &*element.name.local == "link"
+                && let Some(url) = element
+                    .attr("href")
+                    .and_then(|href| resources.resolve(href, None))
+            {
+                // The sheet and its imports are in: `load`, or `error` when
+                // the link's own fetch failed.
+                let loaded = if url.scheme() == "data" {
+                    crate::subresource::decode_data_url(url.as_str()).is_some()
+                } else {
+                    view.inputs
+                        .resources
+                        .iter()
+                        .any(|r| r.url == url.as_str() && r.bytes.is_some())
+                };
+                events.push((node, url.to_string(), loaded));
             }
             active.extend(urls);
         }
-        (active, blocking)
+        (active, blocking, events)
     };
-    scheduler.retain_styles(&active);
+    {
+        let mut view = view.borrow_mut();
+        let fired = std::mem::take(&mut view.link_events);
+        for (node, url, loaded) in events {
+            if fired.get(&node) != Some(&url) {
+                scheduler.queue_style_event(realm, node, loaded);
+            }
+            view.link_events.insert(node, url);
+        }
+        view.style_sync = Some((key, blocking));
+    }
+    if !start {
+        return Ok(blocking);
+    }
+    scheduler.retain_styles(realm, &active);
     let mut urls: Vec<_> = active.into_iter().collect();
     urls.sort();
-    scheduler.start_styles(urls)?;
+    scheduler.start_styles(realm, urls)?;
     Ok(blocking)
 }
 
@@ -471,10 +546,9 @@ mod tests {
         let styled =
             crate::style::style_document_with(&document, view.inputs.device(), &mut resources)
                 .unwrap();
-        let element = crate::style::DomElement {
-            doc: &document,
-            id: document.get_element_by_id("box").unwrap(),
-        };
+        let element =
+            crate::style::DomElement::new(&document, document.get_element_by_id("box").unwrap())
+                .unwrap();
         assert_eq!(
             styled.tree.styles[&element].serialize(aero_style::LonghandId::Width),
             "123px"

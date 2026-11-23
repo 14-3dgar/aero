@@ -5,7 +5,16 @@ use mozjs::{
     context::{JSContext, RawJSContext},
     glue, jsapi, rooted,
 };
-use std::{cell::Cell, ptr::NonNull, time::Instant};
+use std::{
+    cell::Cell,
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 thread_local! {
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -68,6 +77,11 @@ unsafe extern "C" fn drain(raw: *mut RawJSContext) {
                 return;
             }
         }
+        // The end of a microtask checkpoint clears the targets WeakRefs kept
+        // alive during the job (https://html.spec.whatwg.org/#perform-a-microtask-checkpoint).
+        if !HasRegularMicroTasks(&cx) {
+            ClearKeptObjects(&cx);
+        }
     }
 }
 
@@ -89,17 +103,24 @@ impl QueueGuard {
             let queue = glue::CreateJobQueue(&traps);
             anyhow::ensure!(!queue.is_null(), "create host microtask queue");
             SetJobQueue(cx, queue.cast());
-            let guard = Self {
+            Ok(Self {
                 cx: cx.raw_cx(),
                 queue,
-            };
-            anyhow::ensure!(
-                JS_AddInterruptCallback(cx, Some(interrupt)),
-                "install interrupt callback"
-            );
-            Ok(guard)
+            })
         }
     }
+}
+
+/// Adds the budget interrupt callback, once per runtime (the callback list
+/// grows with every call).
+pub(super) fn install_interrupt(runtime: &mut mozjs::rust::Runtime) -> anyhow::Result<()> {
+    unsafe {
+        anyhow::ensure!(
+            JS_AddInterruptCallback(runtime.cx(), Some(interrupt)),
+            "install interrupt callback"
+        );
+    }
+    Ok(())
 }
 impl Drop for QueueGuard {
     fn drop(&mut self) {
@@ -115,4 +136,105 @@ impl Drop for QueueGuard {
 /// A deadline covers script execution only; idle renderer IPC carries no deadline.
 pub(super) fn set_deadline(deadline: Option<Instant>) {
     DEADLINE.with(|d| d.set(deadline));
+}
+
+/// One watchdog thread per runtime. Arming stores an absolute deadline in an
+/// atomic; the thread sleeps until the stored deadline and then requests the
+/// VM interrupt callback, which compares the thread-local `DEADLINE`, so a late
+/// or spurious request never stops script that is still within its budget.
+/// Re-arming with a later deadline (the usual case: each task arms "now plus
+/// the remaining budget") needs no wake-up; the thread re-reads on waking.
+pub(super) struct Watchdog {
+    shared: Arc<WatchdogState>,
+    thread: Option<JoinHandle<()>>,
+}
+struct WatchdogState {
+    epoch: Instant,
+    /// Nanoseconds after `epoch`.
+    deadline: AtomicU64,
+    armed: AtomicBool,
+    /// When the thread will next wake on its own (u64::MAX: parked).
+    wake: AtomicU64,
+    stop: AtomicBool,
+}
+thread_local! {
+    static WATCHDOG: std::cell::RefCell<Option<(Arc<WatchdogState>, std::thread::Thread)>> =
+        const { std::cell::RefCell::new(None) };
+}
+impl Watchdog {
+    /// Caller must drop the watchdog before the runtime it interrupts.
+    pub(super) fn install(runtime: &mozjs::rust::Runtime) -> Self {
+        let shared = Arc::new(WatchdogState {
+            epoch: Instant::now(),
+            deadline: AtomicU64::new(0),
+            armed: AtomicBool::new(false),
+            wake: AtomicU64::new(u64::MAX),
+            stop: AtomicBool::new(false),
+        });
+        let state = Arc::clone(&shared);
+        let context = runtime.thread_safe_js_context();
+        let thread = std::thread::Builder::new()
+            .name("aero-script-watchdog".into())
+            .spawn(move || {
+                while !state.stop.load(Ordering::SeqCst) {
+                    let deadline = state.deadline.load(Ordering::SeqCst);
+                    let now = state.epoch.elapsed().as_nanos() as u64;
+                    if now < deadline {
+                        state.wake.store(deadline, Ordering::SeqCst);
+                        std::thread::park_timeout(Duration::from_nanos(deadline - now));
+                        continue;
+                    }
+                    // Fires once per stored deadline; re-arming stores a new one.
+                    if state.armed.load(Ordering::SeqCst) {
+                        context.request_interrupt_callback();
+                    }
+                    state.wake.store(u64::MAX, Ordering::SeqCst);
+                    // A deadline stored after the load above unparks this thread.
+                    if state.deadline.load(Ordering::SeqCst) == deadline {
+                        std::thread::park();
+                    }
+                }
+            })
+            .expect("spawn script watchdog");
+        WATCHDOG
+            .with(|slot| *slot.borrow_mut() = Some((Arc::clone(&shared), thread.thread().clone())));
+        Self {
+            shared,
+            thread: Some(thread),
+        }
+    }
+}
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        WATCHDOG.with(|slot| slot.borrow_mut().take());
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Arms the interrupt for `deadline` (and the thread-local check), or disarms.
+pub(super) fn arm(deadline: Option<Instant>) {
+    set_deadline(deadline);
+    WATCHDOG.with(|slot| {
+        let slot = slot.borrow();
+        let Some((state, thread)) = slot.as_ref() else {
+            return;
+        };
+        let Some(deadline) = deadline else {
+            state.armed.store(false, Ordering::SeqCst);
+            return;
+        };
+        let nanos = deadline
+            .saturating_duration_since(state.epoch)
+            .as_nanos()
+            .max(1) as u64;
+        state.deadline.store(nanos, Ordering::SeqCst);
+        state.armed.store(true, Ordering::SeqCst);
+        if nanos < state.wake.load(Ordering::SeqCst) {
+            thread.unpark();
+        }
+    });
 }

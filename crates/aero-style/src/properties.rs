@@ -186,6 +186,17 @@ pub enum FlexBasis {
 
 keyword_enum!(OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" });
 keyword_enum!(WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word" });
+keyword_enum!(Cursor {
+    Auto = "auto", Default = "default", None = "none", ContextMenu = "context-menu", Help = "help",
+    Pointer = "pointer", Progress = "progress", Wait = "wait", Cell = "cell", Crosshair = "crosshair",
+    Text = "text", VerticalText = "vertical-text", Alias = "alias", Copy = "copy", Move = "move",
+    NoDrop = "no-drop", NotAllowed = "not-allowed", Grab = "grab", Grabbing = "grabbing",
+    EResize = "e-resize", NResize = "n-resize", NeResize = "ne-resize", NwResize = "nw-resize",
+    SResize = "s-resize", SeResize = "se-resize", SwResize = "sw-resize", WResize = "w-resize",
+    EwResize = "ew-resize", NsResize = "ns-resize", NeswResize = "nesw-resize", NwseResize = "nwse-resize",
+    ColResize = "col-resize", RowResize = "row-resize", AllScroll = "all-scroll", ZoomIn = "zoom-in",
+    ZoomOut = "zoom-out",
+});
 keyword_enum!(ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" });
 keyword_enum!(TextOverflow { Clip = "clip", Ellipsis = "ellipsis" });
 keyword_enum!(BorderCollapse { Separate = "separate", Collapse = "collapse" });
@@ -518,6 +529,7 @@ longhands! {
     RotateProperty = "rotate", inherited: false;
     ScaleProperty = "scale", inherited: false;
     WordBreak = "word-break", inherited: true;
+    Cursor = "cursor", inherited: true;
     Fill = "fill", inherited: true;
     Stroke = "stroke", inherited: true;
     StrokeWidth = "stroke-width", inherited: true;
@@ -602,6 +614,7 @@ pub enum Value {
     BackgroundSize(BackgroundSize),
     OverflowWrap(OverflowWrap),
     WordBreak(WordBreak),
+    Cursor(Cursor),
     Paint(Paint),
     TrackList(Box<crate::grid::SpecifiedTrackList>),
     AutoTracks(Vec<crate::grid::TrackSize<LengthPercentage>>),
@@ -1694,6 +1707,23 @@ pub fn parse_longhand<'i>(id: LonghandId, input: &mut Parser<'i>) -> ParseResult
             Value::Alignment(value)
         }
         L::WordBreak => Value::WordBreak(WordBreak::parse(input)?),
+        L::Cursor => {
+            // `[<url> [<x> <y>]?,]* <keyword>`: custom images are not drawn, so
+            // the keyword fallback is the cursor.
+            while input
+                .try_parse(|i| {
+                    i.expect_url_or_string()?;
+                    let _ = i.try_parse(|i| -> ParseResult<()> {
+                        i.expect_number()?;
+                        i.expect_number()?;
+                        Ok(())
+                    });
+                    i.expect_comma()
+                })
+                .is_ok()
+            {}
+            Value::Cursor(Cursor::parse(input)?)
+        }
         L::Fill | L::Stroke => Value::Paint(Paint::parse(input)?),
         L::StrokeWidth => Value::LengthPercentage(LengthPercentage::parse(input, false)?),
         L::FillOpacity | L::StrokeOpacity => Value::Opacity(parse_opacity(input)?),
@@ -1762,7 +1792,6 @@ const KNOWN_UNSUPPORTED: &[&str] = &[
     "animation-composition",
     "animation-timeline",
     "background-attachment",
-    "cursor",
     "font-stretch",
     "quotes",
     "resize",

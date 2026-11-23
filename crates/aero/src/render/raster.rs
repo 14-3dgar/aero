@@ -89,7 +89,7 @@ impl Canvas {
         Self {
             width,
             height,
-            layers: vec![(vec![[1., 1., 1., 1.]; width * height], 1., None)],
+            layers: vec![(layer_buffer(width * height, [1.; 4]), 1., None)],
             filters: vec![None],
             bounds: vec![Bounds([0, 0, width, height])],
         }
@@ -127,6 +127,13 @@ impl Canvas {
         let keep = 1. - a;
         let width = self.width;
         let layer = &mut self.layers.last_mut().expect("base layer").0;
+        if color[3] == 255 {
+            // Opaque: the result is the color itself.
+            for y in y0..y1 {
+                layer[y * width + x0..y * width + x1].fill([src[0], src[1], src[2], 1.]);
+            }
+            return;
+        }
         for y in y0..y1 {
             for dst in &mut layer[y * width + x0..y * width + x1] {
                 for i in 0..3 {
@@ -138,22 +145,28 @@ impl Canvas {
     }
 
     fn push_layer(&mut self, opacity: f32) {
-        self.layers
-            .push((vec![[0.; 4]; self.width * self.height], opacity, None));
+        self.layers.push((
+            layer_buffer(self.width * self.height, [0.; 4]),
+            opacity,
+            None,
+        ));
         self.filters.push(None);
         self.bounds.push(Bounds::EMPTY);
     }
 
     fn push_transform(&mut self, matrix: [f32; 6]) {
-        self.layers
-            .push((vec![[0.; 4]; self.width * self.height], 1., Some(matrix)));
+        self.layers.push((
+            layer_buffer(self.width * self.height, [0.; 4]),
+            1.,
+            Some(matrix),
+        ));
         self.filters.push(None);
         self.bounds.push(Bounds::EMPTY);
     }
 
     fn push_filter(&mut self, filters: Vec<super::FilterOp>) {
         self.layers
-            .push((vec![[0.; 4]; self.width * self.height], 1., None));
+            .push((layer_buffer(self.width * self.height, [0.; 4]), 1., None));
         self.filters.push(Some(filters));
         self.bounds.push(Bounds::EMPTY);
     }
@@ -164,10 +177,22 @@ impl Canvas {
         }
         let (mut layer, opacity, matrix) = self.layers.pop().expect("checked length");
         let filters = self.filters.pop().flatten();
-        let mut bounds = self.bounds.pop().expect("checked length");
-        if bounds.is_empty() {
-            return;
+        let bounds = self.bounds.pop().expect("checked length");
+        if !bounds.is_empty() {
+            self.composite(&mut layer, opacity, matrix, filters, bounds);
         }
+        recycle_layer(layer);
+    }
+
+    /// Composites a popped layer, painted within `bounds`, onto the one below.
+    fn composite(
+        &mut self,
+        layer: &mut [Pixel],
+        opacity: f32,
+        matrix: Option<[f32; 6]>,
+        filters: Option<Vec<super::FilterOp>>,
+        mut bounds: Bounds,
+    ) {
         let w = self.width;
         if let Some(filters) = filters {
             // Filter only the painted area plus how far the filters can spread it.
@@ -184,7 +209,7 @@ impl Canvas {
             }
         }
         if let Some(m) = matrix {
-            self.composite_transformed(&layer, bounds, m);
+            self.composite_transformed(layer, bounds, m);
             return;
         }
         let [x0, y0, x1, y1] = bounds.0;
@@ -317,18 +342,43 @@ impl Canvas {
         }
         let base = &self.layers[0].0;
         let mut image = RgbaImage::new(self.width as u32, self.height as u32);
-        for (i, px) in image.pixels_mut().enumerate() {
-            let p = base[i];
-            // The base layer starts opaque, so premultiplied equals straight color.
-            *px = Rgba([
-                (p[0].clamp(0., 1.) * 255. + 0.5) as u8,
-                (p[1].clamp(0., 1.) * 255. + 0.5) as u8,
-                (p[2].clamp(0., 1.) * 255. + 0.5) as u8,
-                255,
-            ]);
+        // The base layer starts opaque, so premultiplied equals straight color.
+        // (Converting through i32 lets the loop vectorize; values are in 0..=255.)
+        let channel = |v: f32| (v.clamp(0., 1.) * 255. + 0.5) as i32 as u8;
+        for (px, p) in image.chunks_exact_mut(4).zip(base) {
+            px.copy_from_slice(&[channel(p[0]), channel(p[1]), channel(p[2]), 255]);
+        }
+        if let Some((base, ..)) = self.layers.pop() {
+            recycle_layer(base);
         }
         image
     }
+}
+
+thread_local! {
+    /// Layer buffers of finished rasterizations on this thread, reused by the
+    /// next ones: a fresh viewport-sized buffer costs page faults and zeroing
+    /// on every frame.
+    static LAYER_BUFFERS: std::cell::RefCell<Vec<Vec<Pixel>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A layer of `len` pixels set to `fill`.
+fn layer_buffer(len: usize, fill: Pixel) -> Vec<Pixel> {
+    let mut buffer = LAYER_BUFFERS
+        .with_borrow_mut(|buffers| buffers.pop())
+        .unwrap_or_default();
+    buffer.clear();
+    buffer.resize(len, fill);
+    buffer
+}
+
+/// Returns a layer's buffer for reuse (a few are kept).
+fn recycle_layer(buffer: Vec<Pixel>) {
+    LAYER_BUFFERS.with_borrow_mut(|buffers| {
+        if buffers.len() < 4 {
+            buffers.push(buffer);
+        }
+    });
 }
 
 /// Pixel bounds of `r` intersected with `clip`.
@@ -555,14 +605,55 @@ fn rrect_coverage(px: f32, py: f32, r: Rect, radii: &[(f32, f32); 4]) -> f32 {
     coverage
 }
 
+/// The pixels `[start, end)` of row `y` that `rrect_coverage` covers fully:
+/// inside the edges by half a pixel and outside the corner ellipses' boxes.
+/// Painting skips the coverage computation there.
+fn full_span(y: usize, r: Rect, radii: &[(f32, f32); 4]) -> (usize, usize) {
+    let py = y as f32 + 0.5;
+    let (left, top, right, bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
+    if py - top < 0.5 || bottom - py < 0.5 {
+        return (0, 0);
+    }
+    let corner = |(rx, ry): (f32, f32), inside: bool| {
+        if inside && rx > 0. && ry > 0. { rx } else { 0. }
+    };
+    let inset_left =
+        corner(radii[0], py < top + radii[0].1).max(corner(radii[3], py > bottom - radii[3].1));
+    let inset_right =
+        corner(radii[1], py < top + radii[1].1).max(corner(radii[2], py > bottom - radii[2].1));
+    let start = left.ceil().max((left + inset_left - 0.5).ceil()).max(0.);
+    let end = right
+        .floor()
+        .min((right - inset_right - 0.5).floor() + 1.)
+        .max(0.);
+    (start as usize, end as usize)
+}
+
+/// `full_span` limited to the columns `[x0, x1)`; empty spans start at `x1`.
+fn full_span_within(
+    y: usize,
+    r: Rect,
+    radii: &[(f32, f32); 4],
+    x0: usize,
+    x1: usize,
+) -> (usize, usize) {
+    let x0 = x0.min(x1);
+    let (start, end) = full_span(y, r, radii);
+    let (start, end) = (start.clamp(x0, x1), end.clamp(x0, x1));
+    if start < end { (start, end) } else { (x1, x1) }
+}
+
 fn fill_rrect(canvas: &mut Canvas, r: Rect, radii: [(f32, f32); 4], color: [u8; 4], clip: Rect) {
     let radii = fit_radii(r, radii);
     let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    let x1 = x1.min(canvas.width);
     for y in y0..y1.min(canvas.height) {
-        for x in x0..x1.min(canvas.width) {
+        let (start, end) = full_span_within(y, r, &radii, x0, x1);
+        for x in (x0..start).chain(end..x1) {
             let c = rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, r, &radii);
             canvas.blend(x, y, color, c);
         }
+        canvas.fill_rect(start, y, end, y + 1, color);
     }
 }
 
@@ -578,8 +669,11 @@ fn fill_ring(
     let outer_radii = fit_radii(outer, outer_radii);
     let inner_radii = fit_radii(inner, inner_radii);
     let (x0, y0, x1, y1) = pixel_bounds(outer, clip);
+    let x1 = x1.min(canvas.width);
     for y in y0..y1.min(canvas.height) {
-        for x in x0..x1.min(canvas.width) {
+        // Where the inner shape covers fully, the ring covers nothing.
+        let (start, end) = full_span_within(y, inner, &inner_radii, x0, x1);
+        for x in (x0..start).chain(end..x1) {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
             let c = rrect_coverage(px, py, outer, &outer_radii)
                 - rrect_coverage(px, py, inner, &inner_radii);
@@ -704,17 +798,24 @@ fn box_shadow(
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    // Build the mask with a margin so blurring sees content outside the clip.
-    let m = margin as usize;
-    let (mx0, my0) = (x0.saturating_sub(m), y0.saturating_sub(m));
-    let (mw, mh) = (x1 + m - mx0, y1 + m - my0);
+    // Build the mask with a margin so blurring sees content outside the clip
+    // (and outside the canvas: its origin may be negative).
+    let m = margin as isize;
+    let (mx0, my0) = (x0 as isize - m, y0 as isize - m);
+    let (mw, mh) = (
+        (x1 as isize + m - mx0) as usize,
+        (y1 as isize + m - my0) as usize,
+    );
     if mw * mh > 16_000_000 {
         return;
     }
     let mut mask = vec![0f32; mw * mh];
     for y in 0..mh {
         for x in 0..mw {
-            let (px, py) = ((mx0 + x) as f32 + 0.5, (my0 + y) as f32 + 0.5);
+            let (px, py) = (
+                (mx0 + x as isize) as f32 + 0.5,
+                (my0 + y as isize) as f32 + 0.5,
+            );
             let c = rrect_coverage(px, py, shape, &shape_radii);
             mask[y * mw + x] = if inset { 1. - c } else { c };
         }
@@ -726,7 +827,8 @@ fn box_shadow(
             let inside_box = rrect_coverage(px, py, border_box, &box_radii);
             // Outer shadows show only outside the border box; inset ones only inside.
             let visible = if inset { inside_box } else { 1. - inside_box };
-            let c = mask[(y - my0) * mw + (x - mx0)] * visible;
+            let index = (y as isize - my0) as usize * mw + (x as isize - mx0) as usize;
+            let c = mask[index] * visible;
             canvas.blend(x, y, color, c);
         }
     }
@@ -784,12 +886,18 @@ fn linear_gradient(
     let length = (r.width * direction.0).abs() + (r.height * direction.1).abs();
     let (cx, cy) = (r.x + r.width / 2., r.y + r.height / 2.);
     let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    let x1 = x1.min(canvas.width);
     // Axis-aligned gradients repeat `t` along rows or columns; reuse the last color.
     let mut last: Option<(u32, [u8; 4])> = None;
     for y in y0..y1.min(canvas.height) {
-        for x in x0..x1.min(canvas.width) {
+        let (start, end) = full_span_within(y, r, &radii, x0, x1);
+        for x in x0..x1 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let coverage = rrect_coverage(px, py, r, &radii);
+            let coverage = if (start..end).contains(&x) {
+                1.
+            } else {
+                rrect_coverage(px, py, r, &radii)
+            };
             if coverage <= 0. {
                 continue;
             }
@@ -1031,7 +1139,72 @@ fn painted_pixels(list: &DisplayList, index: usize, clip: Rect, rect: Rect) -> O
     list.images.get(index)?.pixels()
 }
 
+/// The content shifts open at a point of a display list (sticky and fixed
+/// groups, scroll containers), summed into a scroll position.
+pub(super) struct Shifts {
+    page_scroll: f32,
+    stack: Vec<(f32, f32)>,
+    total: (f32, f32),
+}
+
+impl Shifts {
+    pub fn new(page_scroll: f32) -> Self {
+        Self {
+            page_scroll,
+            stack: Vec::new(),
+            total: (0., 0.),
+        }
+    }
+
+    /// Moves following content by (`dx`, `dy`) until the matching `pop`.
+    pub fn push(&mut self, (dx, dy): (f32, f32)) {
+        self.stack.push((dx, dy));
+        self.total = (self.total.0 + dx, self.total.1 + dy);
+    }
+
+    /// Opens the content of scroll container `node`.
+    pub fn push_scroll(&mut self, node: NodeId, offsets: &ScrollOffsets) {
+        let (x, y) = offsets.get(&node).copied().unwrap_or_default();
+        self.push((-x, -y));
+    }
+
+    pub fn pop(&mut self) {
+        if let Some((dx, dy)) = self.stack.pop() {
+            self.total = if self.stack.is_empty() {
+                (0., 0.)
+            } else {
+                (self.total.0 - dx, self.total.1 - dy)
+            };
+        }
+    }
+
+    /// How far document coordinates are scrolled out of the viewport here.
+    pub fn scroll(&self) -> (f32, f32) {
+        (-self.total.0, self.page_scroll - self.total.1)
+    }
+}
+
+/// A transform `matrix` (document coordinates) in viewport coordinates when
+/// content is scrolled by (`x`, `y`): T(-x, -y) · M · T(x, y).
+pub(super) fn to_viewport(matrix: [f32; 6], x: f32, y: f32) -> [f32; 6] {
+    let [a, b, c, d, e, f] = matrix;
+    [a, b, c, d, e + a * x + c * y - x, f + b * x + d * y - y]
+}
+
+/// Rasterizes `list` with the viewport scrolled by `page_scroll` and no scroll
+/// container scrolled.
 pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::Result<RgbaImage> {
+    rasterize_scrolled(list, height, page_scroll, &ScrollOffsets::default())
+}
+
+/// Rasterizes `list` with the viewport scrolled by `page_scroll` and its scroll
+/// containers by `offsets`.
+pub fn rasterize_scrolled(
+    list: &DisplayList,
+    height: u32,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+) -> anyhow::Result<RgbaImage> {
     anyhow::ensure!(
         (1..=4096).contains(&height),
         "viewport height must be 1..4096"
@@ -1044,20 +1217,94 @@ pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::R
         page_scroll.is_finite() && page_scroll >= 0.,
         "invalid scroll offset"
     );
-    let mut canvas = Canvas::new(list.width as usize, height as usize);
-    let viewport = Rect {
+    let bands = band_count(list, height);
+    Ok(rasterize_in_bands(
+        list,
+        height,
+        page_scroll,
+        offsets,
+        bands,
+    ))
+}
+
+/// Rasterizes in `bands` horizontal bands on all cores, each through the
+/// whole list with its own canvas, then stacks them.
+fn rasterize_in_bands(
+    list: &DisplayList,
+    height: u32,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+    bands: usize,
+) -> RgbaImage {
+    if bands <= 1 {
+        return rasterize_band(list, height, page_scroll, offsets, 0, height);
+    }
+    let band = height.div_ceil(bands as u32);
+    let tops: Vec<u32> = (0..height).step_by(band as usize).collect();
+    let parts = super::parallel_map(&tops, |&top| {
+        rasterize_band(
+            list,
+            height,
+            page_scroll,
+            offsets,
+            top,
+            band.min(height - top),
+        )
+    });
+    let mut image = RgbaImage::new(list.width, height);
+    let band_bytes = list.width as usize * 4 * band as usize;
+    for (rows, part) in image.chunks_mut(band_bytes).zip(&parts) {
+        rows.copy_from_slice(part.as_raw());
+    }
+    image
+}
+
+/// How many horizontal bands rasterizing `list` may use: one when an item
+/// reads pixels painted outside its own band (a transformed layer samples
+/// its untransformed content, a blur or drop shadow filter spreads it).
+fn band_count(list: &DisplayList, height: u32) -> usize {
+    const MIN_BAND_HEIGHT: u32 = 64;
+    let local = list.items.iter().all(|item| match item {
+        DisplayItem::PushTransform { .. } => false,
+        DisplayItem::PushFilter { filters } => !filters.iter().any(|filter| {
+            matches!(
+                filter,
+                super::FilterOp::Blur(_) | super::FilterOp::DropShadow { .. }
+            )
+        }),
+        _ => true,
+    });
+    if !local {
+        return 1;
+    }
+    super::cores().min((height / MIN_BAND_HEIGHT).max(1) as usize)
+}
+
+/// Rasterizes the rows `[top, top + rows)` of the viewport (`height` tall).
+fn rasterize_band(
+    list: &DisplayList,
+    height: u32,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+    top: u32,
+    rows: u32,
+) -> RgbaImage {
+    let mut canvas = Canvas::new(list.width as usize, rows as usize);
+    let band = Rect {
         x: 0.,
         y: 0.,
         width: list.width as f32,
-        height: height as f32,
+        height: rows as f32,
     };
-    let mut clips = vec![viewport];
-    // Vertical shifts of the open `position: sticky` groups.
-    let mut sticky: Vec<f32> = Vec::new();
+    let mut clips = vec![band];
+    let mut shifts = Shifts::new(page_scroll);
     for item in &list.items {
         let clip = *clips.last().expect("clip stack never empties");
-        let scroll_y = page_scroll - sticky.iter().sum::<f32>();
+        let (scroll_x, scroll_y) = shifts.scroll();
+        // Band coordinates: the viewport's, moved up by the band's top.
+        let scroll_y = scroll_y + top as f32;
         let scrolled = |r: &Rect| Rect {
+            x: r.x - scroll_x,
             y: r.y - scroll_y,
             ..*r
         };
@@ -1067,18 +1314,15 @@ pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::R
                 container,
                 top,
                 bottom,
-            } => sticky.push(sticky_shift(
-                *rect,
-                *container,
-                *top,
-                *bottom,
-                page_scroll,
-                viewport.height,
+            } => shifts.push((
+                0.,
+                sticky_shift(*rect, *container, *top, *bottom, page_scroll, height as f32),
             )),
-            DisplayItem::PushFixed => sticky.push(page_scroll),
-            DisplayItem::PopSticky => {
-                sticky.pop();
-            }
+            DisplayItem::PushFixed => shifts.push((0., page_scroll)),
+            DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
+            // Layout flattens groups before returning a display list.
+            DisplayItem::Group { .. } => debug_assert!(false, "unflattened display group"),
+            DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
             DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
             DisplayItem::PopClip => {
                 if clips.len() > 1 {
@@ -1094,9 +1338,7 @@ pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::R
             }
             DisplayItem::PushFilter { filters } => canvas.push_filter(filters.clone()),
             DisplayItem::PushTransform { matrix } => {
-                // Convert to viewport coordinates: T(0, -scroll) · M · T(0, scroll).
-                let [a, b, c, d, e, f] = *matrix;
-                canvas.push_transform([a, b, c, d, e + c * scroll_y, f + d * scroll_y - scroll_y]);
+                canvas.push_transform(to_viewport(*matrix, scroll_x, scroll_y));
             }
             DisplayItem::Rect { rect, color } => {
                 let r = clip.intersect(scrolled(rect));
@@ -1153,7 +1395,7 @@ pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::R
                 color,
             } => {
                 if let Some(image) = painted_pixels(list, *image, clip, scrolled(rect)) {
-                    let origin = (origin.0, origin.1 - scroll_y);
+                    let origin = (origin.0 - scroll_x, origin.1 - scroll_y);
                     draw_masked(
                         &mut canvas,
                         scrolled(rect),
@@ -1175,7 +1417,7 @@ pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::R
                 repeat,
             } => {
                 if let Some(image) = painted_pixels(list, *image, clip, scrolled(rect)) {
-                    let origin = (origin.0, origin.1 - scroll_y);
+                    let origin = (origin.0 - scroll_x, origin.1 - scroll_y);
                     draw_background(
                         &mut canvas,
                         scrolled(rect),
@@ -1231,7 +1473,7 @@ pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::R
                 let shaped = super::text::shape(text, *face, *size);
                 for (i, glyph) in shaped.glyphs.iter().enumerate() {
                     let bitmap = super::text::glyph(glyph.font, glyph.id, *size);
-                    let pen = x + glyph.x + letter_spacing * i as f32;
+                    let pen = x - scroll_x + glyph.x + letter_spacing * i as f32;
                     let left = pen.round() as i32 + bitmap.left;
                     let top = (baseline - scroll_y - glyph.y).round() as i32 + bitmap.top;
                     for row in 0..bitmap.height {
@@ -1254,7 +1496,7 @@ pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::R
             }
         }
     }
-    Ok(canvas.into_image())
+    canvas.into_image()
 }
 
 #[cfg(test)]
@@ -1300,6 +1542,101 @@ mod tests {
         assert_eq!(out.get_pixel(1, 1).0, [255, 0, 0, 255]);
         assert!(display.images[0].is_decoded());
         assert!(!display.images[1].is_decoded());
+    }
+
+    /// Banded rasterization paints exactly what one pass does, also for
+    /// shapes, gradients and blurred shadows that cross band edges or the
+    /// canvas edges, and with the page scrolled.
+    #[test]
+    fn bands_match_a_single_pass() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let shadow = |r, blur, inset| DisplayItem::BoxShadow {
+            rect: r,
+            radii: [(6., 6.); 4],
+            offset: (2., 3.),
+            blur,
+            spread: 1.,
+            color: [0, 0, 0, 120],
+            inset,
+        };
+        let mut display = list(vec![
+            DisplayItem::Rect {
+                rect: rect(5., 7., 60., 31.),
+                color: [200, 30, 30, 140],
+            },
+            DisplayItem::RoundedRect {
+                rect: rect(-10., 20.5, 80.3, 47.2),
+                radii: [(12., 9.), (3., 3.), (20., 20.), (0., 0.)],
+                color: [20, 120, 220, 255],
+            },
+            DisplayItem::LinearGradient {
+                rect: rect(40.2, 50., 70., 60.),
+                radii: [(8., 8.); 4],
+                direction: (0.6, 0.8),
+                stops: vec![(0., [255, 200, 0, 255]), (1., [0, 80, 40, 180])],
+                repeating: false,
+            },
+            shadow(rect(0., 0., 100., 90.), 20., true),
+            shadow(rect(30., 60., 40., 40.), 12., false),
+        ]);
+        display.content_height = 300.;
+        let offsets = ScrollOffsets::default();
+        for scroll in [0., 13.5] {
+            let one = rasterize_in_bands(&display, 97, scroll, &offsets, 1);
+            for bands in [2, 5, 13] {
+                let banded = rasterize_in_bands(&display, 97, scroll, &offsets, bands);
+                assert!(one == banded, "{bands} bands at scroll {scroll}");
+            }
+        }
+    }
+
+    /// The spans painted without computing coverage are exactly fully covered.
+    #[test]
+    fn full_spans_are_fully_covered() {
+        let shapes = [
+            (
+                Rect {
+                    x: 3.3,
+                    y: 2.7,
+                    width: 40.2,
+                    height: 30.9,
+                },
+                [(10., 7.), (0., 0.), (15.5, 15.5), (2., 9.)],
+            ),
+            (
+                Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 50.,
+                    height: 50.,
+                },
+                [(25., 25.); 4],
+            ),
+            (
+                Rect {
+                    x: 1.5,
+                    y: 1.5,
+                    width: 20.,
+                    height: 3.,
+                },
+                [(0., 0.); 4],
+            ),
+        ];
+        for (r, radii) in shapes {
+            let radii = fit_radii(r, radii);
+            for y in 0..60 {
+                let (start, end) = full_span(y, r, &radii);
+                for x in start..end {
+                    let c = rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, r, &radii);
+                    assert!(c >= 1., "{r:?} ({x}, {y}) coverage {c}");
+                }
+            }
+        }
     }
 
     #[test]

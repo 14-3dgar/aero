@@ -116,6 +116,9 @@ struct Layout<'a> {
     intrinsic_cache: std::cell::RefCell<aero_style::FxHashMap<BoxRef<'a>, (f32, f32)>>,
     /// `is_empty_through` results (the check walks whole subtrees).
     empty_cache: std::cell::RefCell<aero_style::FxHashMap<BoxRef<'a>, bool>>,
+    /// `effective_top_margin` by box and containing block width (it depends on
+    /// styles and the box tree only, and parents ask before children lay out).
+    top_margin_cache: std::cell::RefCell<aero_style::FxHashMap<(BoxRef<'a>, u32), Collapse>>,
     /// Images referenced by `DisplayItem::Image`.
     image_list: ImageList,
     /// Next `DisplayItem::Anchor` id.
@@ -135,11 +138,90 @@ struct Layout<'a> {
     caching: bool,
     /// Laid-out formatting roots by box and constraints (see `block_cached`).
     block_cache: aero_style::FxHashMap<BlockKey<'a>, std::rc::Rc<CachedBlock<'a>>>,
+    /// The next `block_cached` call lays out a flex item that the flex item
+    /// cache stores, so it skips the block cache (set and consumed in pairs).
+    skip_block_cache: bool,
+    /// The previous layout of this document, whose formatting-root results are
+    /// replayed for subtrees that did not change since (see `LayoutMemo`).
+    memo: Option<std::sync::Arc<LayoutMemo>>,
+    /// Where `memo.images` start in `image_list`, once a recalled result needed them.
+    memo_images: std::cell::Cell<Option<usize>>,
+    /// `subtree_clean` results by node.
+    clean: std::cell::RefCell<aero_style::FxHashMap<NodeId, bool>>,
+    /// `light_tree_clean` results by shadow host.
+    light_clean: std::cell::RefCell<aero_style::FxHashMap<NodeId, bool>>,
+}
+
+/// The formatting-root results of one layout of a document, kept so its next
+/// layout replays the ones whose subtrees did not change: a script that
+/// mutates one part of a page and then reads geometry pays for that part.
+///
+/// A result is reused when its key (box and constraints) matches and nothing
+/// in the box's flat subtree changed: no node was mutably accessed since
+/// `version` (`Document::touched`), every computed style (including
+/// `::before`/`::after`) and generated counter text is equal, there is no
+/// canvas, and for boxes in shadow trees the hosts' light trees are unchanged
+/// (slot assignment). Changes no node shows (`Document::flat_epoch`), and the
+/// layout inputs outside the document (viewport, resources, fonts) are checked
+/// by the caller, which drops the memo when they differ.
+pub(crate) struct LayoutMemo {
+    version: u64,
+    styles: aero_style::FxHashMap<(NodeId, Option<PseudoElement>), std::sync::Arc<ComputedStyle>>,
+    counters: super::counters::CounterTexts,
+    blocks: aero_style::FxHashMap<MemoKey, MemoBlock>,
+    flex: aero_style::FxHashMap<MemoKey, MemoFlex>,
+    /// The image list the kept items index.
+    images: Vec<std::sync::Arc<super::images::ImageData>>,
+}
+
+/// A `BlockKey` or `FlexItemKey` by node, plus the direction of the box's
+/// container (read from outside the subtree).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MemoKey {
+    id: NodeId,
+    pseudo: Option<PseudoElement>,
+    flex: bool,
+    rtl: bool,
+    cb_width: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+    cb_height: Option<u32>,
+    content_offset: u32,
+    flex_cb_height: Option<u32>,
+}
+
+/// A kept `CachedBlock` (only those without positioned boxes handed outward).
+struct MemoBlock {
+    items: std::sync::Arc<[DisplayItem]>,
+    out: BlockOut,
+    x: f32,
+    y: f32,
+    order: u32,
+    anchor: u32,
+    order_delta: u32,
+    anchor_delta: u32,
+    chunks: Vec<(i32, u32, u32, std::sync::Arc<[DisplayItem]>)>,
+}
+
+/// A kept `FlexItemLayout`.
+struct MemoFlex {
+    items: std::sync::Arc<[DisplayItem]>,
+    height: f32,
+    baseline: Option<f32>,
+    order_delta: u32,
+    anchor_delta: u32,
+    anchor: u32,
 }
 
 thread_local! {
     /// Layout result caching; tests turn it off to compare against uncached layout.
     static LAYOUT_CACHING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Results recalled from a `LayoutMemo`.
+    static RECALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The constraints a formatting root's layout depends on (see `Layout::block_cached`).
@@ -157,7 +239,7 @@ struct BlockKey<'a> {
 /// A formatting root laid out at (`x`, `y`) when the tree-order and anchor counters
 /// were `order` and `anchor`; replays translate and renumber it.
 struct CachedBlock<'a> {
-    items: Vec<DisplayItem>,
+    items: std::sync::Arc<[DisplayItem]>,
     out: BlockOut,
     x: f32,
     y: f32,
@@ -191,11 +273,13 @@ struct FlexItemKey<'a> {
 /// A cached flex item layout, with how far it advanced the tree-order and anchor
 /// counters so that a replay leaves later boxes numbered as a fresh layout would.
 struct FlexItemLayout {
-    items: Vec<DisplayItem>,
+    items: std::sync::Arc<[DisplayItem]>,
     height: f32,
     baseline: Option<f32>,
     order_delta: u32,
     anchor_delta: u32,
+    /// The anchor counter when the item was laid out.
+    anchor: u32,
 }
 
 /// Images referenced by `DisplayItem::Image`-like items, shared with inline formatters.
@@ -483,9 +567,13 @@ impl<'a> Layout<'a> {
             .map(BoxRef::new)
     }
 
-    /// Style for a text node: its parent element's style.
+    /// Style for a text node: its parent element's style (in the flat tree: a
+    /// slotted node's slot, a shadow root child's host).
     fn text_style(&self, id: NodeId) -> Option<&'a ComputedStyle> {
-        let parent = self.doc.node(id).parent?;
+        let mut parent = self.doc.node(id).parent?;
+        if self.doc.has_shadow_trees() {
+            parent = self.doc.flat_parent(id).unwrap_or(parent);
+        }
         self.styled.tree.get(DomElement::new(self.doc, parent)?)
     }
 
@@ -565,7 +653,18 @@ impl<'a> Layout<'a> {
         if let Some(before) = self.pseudo_box(b.element, PseudoElement::Before) {
             push_box(before, out);
         }
-        for child in self.doc.children(b.id) {
+        // The flat tree (CSS Scoping §2.2): a host renders its shadow tree, and a
+        // slot the nodes assigned to it (else its fallback content).
+        let flat: Vec<NodeId>;
+        let children: &mut dyn Iterator<Item = NodeId> = match self.doc.shadow_root(b.id) {
+            Some(root) => &mut self.doc.children(root),
+            None if self.doc.has_shadow_trees() && self.doc.is_slot(b.id) => {
+                flat = self.doc.flat_children(b.id);
+                &mut flat.iter().copied()
+            }
+            None => &mut self.doc.children(b.id),
+        };
+        for child in children {
             match &self.doc.node(child).kind {
                 NodeKind::Text(_) => out.push(Flow::Text(child)),
                 NodeKind::Element(_) => {
@@ -641,6 +740,21 @@ impl<'a> Layout<'a> {
 
     /// The top margin of `e` after collapsing with its first in-flow child.
     fn effective_top_margin(&self, e: BoxRef<'a>, cb_width: f32, depth: usize) -> Collapse {
+        let key = (e, cb_width.to_bits());
+        if let Some(&cached) = self.top_margin_cache.borrow().get(&key) {
+            return cached;
+        }
+        let margin = self.effective_top_margin_uncached(e, cb_width, depth);
+        self.top_margin_cache.borrow_mut().insert(key, margin);
+        margin
+    }
+
+    fn effective_top_margin_uncached(
+        &self,
+        e: BoxRef<'a>,
+        cb_width: f32,
+        depth: usize,
+    ) -> Collapse {
         let s = self.style(e);
         let own = Collapse::of(s.margin[TOP].resolve(cb_width).unwrap_or(0.));
         if depth >= MAX_DEPTH
@@ -975,7 +1089,14 @@ impl<'a> Layout<'a> {
                         if i > 0 {
                             acc.hard_break();
                         }
-                        let w = measure(line);
+                        // The pieces inline layout places (and shapes, so the
+                        // shape cache serves both passes).
+                        let line = preserved_line(line);
+                        let w = if nowrap {
+                            measure(&line)
+                        } else {
+                            line.split_inclusive(' ').map(measure).sum()
+                        };
                         acc.line += w;
                         acc.word += w;
                         if !nowrap {
@@ -1084,10 +1205,20 @@ impl<'a> Layout<'a> {
         cb_height: Option<f32>,
         forced_width: Option<f32>,
     ) -> Option<(f32, f32)> {
-        if e.pseudo.is_some() || !matches!(e.local_name(), "img" | "video" | "svg") {
+        if e.pseudo.is_some() || !matches!(e.local_name(), "img" | "video" | "svg" | "canvas") {
             return None;
         }
+        // A canvas's natural size is its bitmap's: the `width` and `height`
+        // attributes, 300x150 by default (HTML §4.12.5).
+        let canvas = e.local_name() == "canvas";
         let (iw, ih) = match self.images.get(e.id) {
+            _ if canvas => {
+                let (w, h) = super::canvas::attribute_size(
+                    e.element.attr("width"),
+                    e.element.attr("height"),
+                );
+                (w as f32, h as f32)
+            }
             Some(image) => (image.width() as f32, image.height() as f32),
             None => self.images.svg_size(e.id)?,
         };
@@ -1118,7 +1249,7 @@ impl<'a> Layout<'a> {
             (Some(w), None) => (w, if ratio > 0. { w / ratio } else { ih }),
             (None, Some(h)) => (h * ratio, h),
             // An SVG with only a viewBox fills the available width (margins aside).
-            (None, None) if cb_width > 0. && !self.images.svg_natural_width(e.id) => {
+            (None, None) if cb_width > 0. && !canvas && !self.images.svg_natural_width(e.id) => {
                 let margins = s.margin[LEFT].resolve(cb_width).unwrap_or(0.)
                     + s.margin[RIGHT].resolve(cb_width).unwrap_or(0.);
                 let w = (cb_width - fh - margins).max(0.);
@@ -1204,8 +1335,12 @@ impl<'a> Layout<'a> {
         sizing: Sizing,
         depth: usize,
     ) -> anyhow::Result<BlockOut> {
+        let skip = std::mem::take(&mut self.skip_block_cache);
+        // In-flow blocks qualify too when no float is around them: their result
+        // then depends on the key alone unless a float inside escapes into the
+        // enclosing formatting context (checked below).
         let cacheable = self.caching
-            && sizing.formatting_root
+            && !skip
             && self.floats().is_empty()
             && self.link.is_none()
             && self.abs_cb_order.is_none();
@@ -1224,19 +1359,40 @@ impl<'a> Layout<'a> {
         if let Some(hit) = self.block_cache.get(&key).cloned() {
             return Ok(self.replay_block(&hit, x, y));
         }
+        if let Some(hit) = self.recall_block(&key) {
+            self.block_cache.insert(key, hit.clone());
+            return Ok(self.replay_block(&hit, x, y));
+        }
         let (order, anchor, start) = (self.order, self.next_anchor, self.items.len());
         let deferred: Vec<usize> = self.positioned.iter().map(Vec::len).collect();
         let chunks: Vec<usize> = self.stacking.iter().map(Vec::len).collect();
         let out = self.block_impl(e, cb_width, x, y, sizing, depth)?;
-        if let Some(escaped) = self.escaped_effects(&deferred, &chunks, order)
+        // Chunks this layout handed to the enclosing stacking context are kept with
+        // it: share their items instead of copying them.
+        if let (Some(frame), Some(&before)) = (self.stacking.last_mut(), chunks.last()) {
+            for chunk in frame.iter_mut().skip(before) {
+                if chunk.items.len() > 1 {
+                    let items: std::sync::Arc<[DisplayItem]> =
+                        std::mem::take(&mut chunk.items).into();
+                    chunk.items.push(group(items, 0., 0., 0));
+                }
+            }
+        }
+        if self.floats().is_empty()
+            && let Some(escaped) = self.escaped_effects(&deferred, &chunks, order)
             && self.items.len() >= start
             && self.link.is_none()
             && self.abs_cb_order.is_none()
         {
+            // The items move into a shared group that stays in place here.
+            let items: std::sync::Arc<[DisplayItem]> = self.items.drain(start..).collect();
+            if !items.is_empty() {
+                self.items.push(group(items.clone(), 0., 0., 0));
+            }
             self.block_cache.insert(
                 key,
                 std::rc::Rc::new(CachedBlock {
-                    items: self.items[start..].to_vec(),
+                    items,
                     out,
                     x,
                     y,
@@ -1299,19 +1455,27 @@ impl<'a> Layout<'a> {
     /// paint order and static positions resolve exactly as without the cache.
     fn replay_block(&mut self, hit: &CachedBlock<'a>, x: f32, y: f32) -> BlockOut {
         let (dx, dy) = (x - hit.x, y - hit.y);
-        let order_shift = self.order - hit.order;
-        let anchor_shift = self.next_anchor - hit.anchor;
+        // Shifts wrap: a result kept from an earlier layout may have been laid
+        // out at higher counters than this layout has reached.
+        let order_shift = self.order.wrapping_sub(hit.order);
+        let anchor_shift = self.next_anchor.wrapping_sub(hit.anchor);
         let place = |item: &mut DisplayItem| {
             if dx != 0. || dy != 0. {
                 translate(item, dx, dy);
             }
-            if let DisplayItem::Anchor { id, .. } = item {
-                *id += anchor_shift;
+            match item {
+                DisplayItem::Anchor { id, .. } => *id = id.wrapping_add(anchor_shift),
+                DisplayItem::Group {
+                    anchor_shift: shift,
+                    ..
+                } => *shift = shift.wrapping_add(anchor_shift),
+                _ => {}
             }
         };
-        let start = self.items.len();
-        self.items.extend(hit.items.iter().cloned());
-        self.items[start..].iter_mut().for_each(place);
+        if !hit.items.is_empty() {
+            self.items
+                .push(group(hit.items.clone(), dx, dy, anchor_shift));
+        }
         for &(first, d) in &hit.escaped.deferred {
             let frame = if first {
                 self.positioned.first_mut()
@@ -1320,7 +1484,7 @@ impl<'a> Layout<'a> {
             };
             if let Some(frame) = frame {
                 frame.push(Deferred {
-                    anchor: d.anchor + anchor_shift,
+                    anchor: d.anchor.wrapping_add(anchor_shift),
                     static_x: d.static_x + dx,
                     static_y: d.static_y + dy,
                     ..d
@@ -1330,9 +1494,9 @@ impl<'a> Layout<'a> {
         if let Some(frame) = self.stacking.last_mut() {
             for chunk in &hit.escaped.chunks {
                 let mut chunk = chunk.clone();
-                chunk.order += order_shift;
+                chunk.order = chunk.order.wrapping_add(order_shift);
                 if chunk.cb_order != 0 {
-                    chunk.cb_order += order_shift;
+                    chunk.cb_order = chunk.cb_order.wrapping_add(order_shift);
                 }
                 chunk.items.iter_mut().for_each(place);
                 frame.push(chunk);
@@ -1347,6 +1511,343 @@ impl<'a> Layout<'a> {
             margin_bottom: out.margin_bottom,
             first_baseline: out.first_baseline.map(|b| b + dy),
             last_baseline: out.last_baseline.map(|b| b + dy),
+        }
+    }
+
+    fn memo_key(&self, item: BoxRef<'a>, flex: bool) -> MemoKey {
+        MemoKey {
+            id: item.id,
+            pseudo: item.pseudo,
+            flex,
+            rtl: self.container_rtl(item),
+            cb_width: 0,
+            width: None,
+            height: None,
+            cb_height: None,
+            content_offset: 0,
+            flex_cb_height: None,
+        }
+    }
+
+    fn block_memo_key(&self, key: &BlockKey<'a>) -> MemoKey {
+        MemoKey {
+            cb_width: key.cb_width,
+            width: key.width,
+            height: key.height,
+            cb_height: key.cb_height,
+            content_offset: key.content_offset,
+            flex_cb_height: key.flex_cb_height,
+            ..self.memo_key(key.item, false)
+        }
+    }
+
+    fn flex_memo_key(&self, key: &FlexItemKey<'a>) -> MemoKey {
+        MemoKey {
+            cb_width: key.cb_width,
+            width: Some(key.width),
+            height: key.height,
+            flex_cb_height: key.flex_cb_height,
+            ..self.memo_key(key.item, true)
+        }
+    }
+
+    /// Where the previous layout's images start in this layout's image list
+    /// (appended on first use, so kept items keep their indices plus this).
+    fn memo_image_base(&self, memo: &LayoutMemo) -> usize {
+        if let Some(base) = self.memo_images.get() {
+            return base;
+        }
+        let mut list = self.image_list.borrow_mut();
+        let base = list.len();
+        list.extend(memo.images.iter().cloned());
+        self.memo_images.set(Some(base));
+        base
+    }
+
+    /// The previous layout's result for `key`, as a cache entry of this layout,
+    /// if the box's subtree did not change since.
+    fn recall_block(&self, key: &BlockKey<'a>) -> Option<std::rc::Rc<CachedBlock<'a>>> {
+        let memo = self.memo.as_ref()?;
+        let entry = memo.blocks.get(&self.block_memo_key(key))?;
+        if !self.recallable(key.item) {
+            return None;
+        }
+        #[cfg(test)]
+        RECALLS.with(|r| r.set(r.get() + 1));
+        let base = self.memo_image_base(memo);
+        let wrap = |items: &std::sync::Arc<[DisplayItem]>| -> std::sync::Arc<[DisplayItem]> {
+            if items.is_empty() {
+                std::sync::Arc::new([])
+            } else {
+                std::sync::Arc::new([image_group(items.clone(), 0., 0., 0, base)])
+            }
+        };
+        Some(std::rc::Rc::new(CachedBlock {
+            items: wrap(&entry.items),
+            out: entry.out,
+            x: entry.x,
+            y: entry.y,
+            order: entry.order,
+            anchor: entry.anchor,
+            order_delta: entry.order_delta,
+            anchor_delta: entry.anchor_delta,
+            escaped: Escaped {
+                deferred: Vec::new(),
+                chunks: entry
+                    .chunks
+                    .iter()
+                    .map(|(z, order, cb_order, items)| Chunk {
+                        z: *z,
+                        order: *order,
+                        cb_order: *cb_order,
+                        items: wrap(items).to_vec(),
+                    })
+                    .collect(),
+            },
+        }))
+    }
+
+    /// As `recall_block`, for the flex item cache.
+    fn recall_flex(&mut self, key: FlexItemKey<'a>) -> Option<std::rc::Rc<FlexItemLayout>> {
+        let memo = self.memo.clone()?;
+        let entry = memo.flex.get(&self.flex_memo_key(&key))?;
+        if !self.recallable(key.item) {
+            return None;
+        }
+        #[cfg(test)]
+        RECALLS.with(|r| r.set(r.get() + 1));
+        let base = self.memo_image_base(&memo);
+        let layout = std::rc::Rc::new(FlexItemLayout {
+            items: if entry.items.is_empty() {
+                std::sync::Arc::new([])
+            } else {
+                std::sync::Arc::new([image_group(entry.items.clone(), 0., 0., 0, base)])
+            },
+            height: entry.height,
+            baseline: entry.baseline,
+            order_delta: entry.order_delta,
+            anchor_delta: entry.anchor_delta,
+            anchor: entry.anchor,
+        });
+        self.flex_item_cache.insert(key, layout.clone());
+        Some(layout)
+    }
+
+    /// Whether the previous layout of `b` still holds (see `LayoutMemo`).
+    fn recallable(&self, b: BoxRef<'a>) -> bool {
+        let Some(memo) = &self.memo else {
+            return false;
+        };
+        // A numbered list item's marker depends on its earlier siblings.
+        let s = self.style(b);
+        if s.display == Display::ListItem
+            && !matches!(
+                s.list_style_type,
+                ListStyleType::None
+                    | ListStyleType::Disc
+                    | ListStyleType::Circle
+                    | ListStyleType::Square
+                    | ListStyleType::DisclosureOpen
+                    | ListStyleType::DisclosureClosed
+            )
+        {
+            return false;
+        }
+        let mut current = b.id;
+        while let Some(root) = self.doc.tree_root(current)
+            && let Some(data) = self.doc.shadow_data(root)
+        {
+            if !self.light_tree_clean(data.host, memo.version) {
+                return false;
+            }
+            current = data.host;
+        }
+        self.subtree_clean(b.id, memo)
+    }
+
+    /// No node of `host`'s light tree changed since `version`: its shadow
+    /// tree's slot assignments are as they were.
+    fn light_tree_clean(&self, host: NodeId, version: u64) -> bool {
+        if let Some(&clean) = self.light_clean.borrow().get(&host) {
+            return clean;
+        }
+        let mut clean = true;
+        let mut pending = vec![host];
+        while let Some(id) = pending.pop() {
+            if self.doc.touched(id) > version {
+                clean = false;
+                break;
+            }
+            pending.extend(self.doc.children(id));
+        }
+        self.light_clean.borrow_mut().insert(host, clean);
+        clean
+    }
+
+    /// The node itself is as the memo's layout saw it (see `LayoutMemo`).
+    fn node_clean(&self, id: NodeId, memo: &LayoutMemo) -> bool {
+        if self.doc.touched(id) > memo.version {
+            return false;
+        }
+        let Some(e) = DomElement::new(self.doc, id) else {
+            return true;
+        };
+        // Drawing changes a canvas without touching its node.
+        if e.local_name() == "canvas" {
+            return false;
+        }
+        if let Some(root) = self.doc.shadow_root(id)
+            && (self.doc.touched(root) > memo.version || !self.light_tree_clean(id, memo.version))
+        {
+            return false;
+        }
+        let same = |new: Option<&std::sync::Arc<ComputedStyle>>,
+                    old: Option<&std::sync::Arc<ComputedStyle>>| match (new, old)
+        {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || **a == **b,
+            (None, None) => true,
+            _ => false,
+        };
+        let tree = &self.styled.tree;
+        same(tree.styles.get(&e), memo.styles.get(&(id, None)))
+            && [PseudoElement::Before, PseudoElement::After]
+                .iter()
+                .all(|&p| {
+                    same(
+                        tree.pseudo_styles.get(&(e, p)),
+                        memo.styles.get(&(id, Some(p))),
+                    )
+                })
+            && [
+                PseudoElement::Before,
+                PseudoElement::After,
+                PseudoElement::Marker,
+            ]
+            .iter()
+            .all(|&p| self.counter_texts.get(&(id, p)) == memo.counters.get(&(id, p)))
+    }
+
+    fn flat_children_of(&self, id: NodeId) -> Vec<NodeId> {
+        if self.doc.has_shadow_trees() {
+            self.doc.flat_children(id)
+        } else {
+            self.doc.children(id).collect()
+        }
+    }
+
+    /// No node of `root`'s flat subtree changed (`node_clean`), memoized per node.
+    fn subtree_clean(&self, root: NodeId, memo: &LayoutMemo) -> bool {
+        // The cascade left the subtree out: no node in it changed and every
+        // style object is the prior one, which this memo's layout used (both
+        // were kept by the same layout). Counters depend on earlier elements
+        // and canvases change without their node, so those documents walk.
+        if self.styled.unchanged.contains(root)
+            && self.counter_texts.is_empty()
+            && memo.counters.is_empty()
+            && !self.doc.has_canvas_elements()
+        {
+            return true;
+        }
+        if let Some(&clean) = self.clean.borrow().get(&root) {
+            return clean;
+        }
+        let set = |id: NodeId, clean: bool| {
+            self.clean.borrow_mut().insert(id, clean);
+        };
+        if !self.node_clean(root, memo) {
+            set(root, false);
+            return false;
+        }
+        // Post-order walk: a node is clean once all its children are.
+        let mut stack = vec![(root, self.flat_children_of(root), 0usize)];
+        let mut last = true;
+        while let Some((id, children, next)) = stack.last_mut() {
+            let id = *id;
+            if !last || *next == children.len() {
+                set(id, last);
+                stack.pop();
+                continue;
+            }
+            let child = children[*next];
+            *next += 1;
+            let known = self.clean.borrow().get(&child).copied();
+            last = match known {
+                Some(clean) => clean,
+                None if !self.node_clean(child, memo) => {
+                    set(child, false);
+                    false
+                }
+                None => {
+                    let grandchildren = self.flat_children_of(child);
+                    stack.push((child, grandchildren, 0));
+                    true
+                }
+            };
+        }
+        last
+    }
+
+    /// This layout's results, for the next layout of the same document.
+    // The cache keys hash a `Document` by address, not through its cells.
+    #[allow(clippy::mutable_key_type)]
+    fn take_memo(&mut self) -> LayoutMemo {
+        let blocks = std::mem::take(&mut self.block_cache);
+        let flex = std::mem::take(&mut self.flex_item_cache);
+        let tree = &self.styled.tree;
+        let mut styles = aero_style::FxHashMap::default();
+        styles.reserve(tree.styles.len() + tree.pseudo_styles.len());
+        styles.extend(tree.styles.iter().map(|(e, s)| ((e.id, None), s.clone())));
+        styles.extend(
+            tree.pseudo_styles
+                .iter()
+                .map(|((e, p), s)| ((e.id, Some(*p)), s.clone())),
+        );
+        LayoutMemo {
+            version: self.doc.version(),
+            styles,
+            counters: std::mem::take(&mut self.counter_texts),
+            blocks: blocks
+                .into_iter()
+                .filter(|(_, entry)| entry.escaped.deferred.is_empty())
+                .map(|(key, entry)| {
+                    (
+                        self.block_memo_key(&key),
+                        MemoBlock {
+                            items: entry.items.clone(),
+                            out: entry.out,
+                            x: entry.x,
+                            y: entry.y,
+                            order: entry.order,
+                            anchor: entry.anchor,
+                            order_delta: entry.order_delta,
+                            anchor_delta: entry.anchor_delta,
+                            chunks: entry
+                                .escaped
+                                .chunks
+                                .iter()
+                                .map(|c| (c.z, c.order, c.cb_order, c.items.as_slice().into()))
+                                .collect(),
+                        },
+                    )
+                })
+                .collect(),
+            flex: flex
+                .into_iter()
+                .map(|(key, entry)| {
+                    (
+                        self.flex_memo_key(&key),
+                        MemoFlex {
+                            items: entry.items.clone(),
+                            height: entry.height,
+                            baseline: entry.baseline,
+                            order_delta: entry.order_delta,
+                            anchor_delta: entry.anchor_delta,
+                            anchor: entry.anchor,
+                        },
+                    )
+                })
+                .collect(),
+            images: self.image_list.borrow().clone(),
         }
     }
 
@@ -1543,7 +2044,7 @@ impl<'a> Layout<'a> {
             if !matches!(widget, widgets::Widget::Check { .. }) {
                 // Controls align on their text baseline (first line for textareas).
                 let (ascent, descent) = Face::for_style(s).metrics(s.font_size);
-                let line = if matches!(widget, widgets::Widget::TextArea(_)) {
+                let line = if matches!(widget, widgets::Widget::TextArea { .. }) {
                     line_height(s)
                 } else {
                     height
@@ -1555,6 +2056,8 @@ impl<'a> Layout<'a> {
         }
         if let Some((_, image_height)) = replaced {
             let image = match self.images.get(e.id) {
+                // A canvas paints its bitmap, once a rendering context drew it.
+                _ if e.local_name() == "canvas" => super::canvas::snapshot(e.id),
                 Some(image) => Some(image.clone()),
                 None => self.images.svg_bitmap(e.id, h.content_width, image_height),
             };
@@ -1834,6 +2337,10 @@ impl<'a> Layout<'a> {
                 height: border_box.height - h.border[TOP] - h.border[BOTTOM],
             };
             under.push(DisplayItem::PushClip { rect: padding_box });
+            if scrolls(e, s) {
+                under.push(DisplayItem::PushScroll { node: e.id });
+                self.items.push(DisplayItem::PopScroll);
+            }
             self.items.push(DisplayItem::PopClip);
         }
         if s.opacity < 1. {
@@ -1930,7 +2437,7 @@ impl<'a> Layout<'a> {
             },
         );
         if !stacking_context {
-            self.clip_descendant_chunks(s, border_box, h.border, my_order);
+            self.clip_descendant_chunks(e, s, border_box, h.border, my_order);
         }
         if positioned
             && !e.is_document_element()
@@ -1995,6 +2502,7 @@ impl<'a> Layout<'a> {
     #[inline(never)]
     fn clip_descendant_chunks(
         &mut self,
+        e: BoxRef<'a>,
         s: &ComputedStyle,
         border_box: Rect,
         border: [f32; 4],
@@ -2013,10 +2521,15 @@ impl<'a> Layout<'a> {
         let (Some(rect), Some(chunks)) = (clip, self.stacking.last_mut()) else {
             return;
         };
+        let scroller = scrolls(e, s).then_some(e.id);
         for chunk in chunks
             .iter_mut()
             .filter(|c| c.order > my_order && c.cb_order >= my_order)
         {
+            if let Some(node) = scroller {
+                chunk.items.insert(0, DisplayItem::PushScroll { node });
+                chunk.items.push(DisplayItem::PopScroll);
+            }
             chunk.items.insert(0, DisplayItem::PushClip { rect });
             chunk.items.push(DisplayItem::PopClip);
         }
@@ -2051,6 +2564,12 @@ impl<'a> Layout<'a> {
         border_box: Rect,
         content_box: Rect,
     ) {
+        expand_open_sticky(&mut self.items, start);
+        if let Some(chunks) = self.stacking.last_mut() {
+            for chunk in chunks.iter_mut().filter(|c| c.order > my_order) {
+                expand_open_sticky(&mut chunk.items, 0);
+            }
+        }
         let pending_chunks = self
             .stacking
             .last_mut()
@@ -2241,20 +2760,20 @@ impl<'a> Layout<'a> {
         let mut found: Vec<Option<(f32, f32)>> = vec![None; deferred.len()];
         let mut missing = deferred.len();
         let chunks = self.stacking.iter().flatten().flat_map(|c| &c.items);
-        for item in self.items[from.min(self.items.len())..]
-            .iter()
-            .chain(chunks)
-        {
-            let DisplayItem::Anchor { id, x, y } = *item else {
-                continue;
-            };
+        let mut visit = |id: u32, x: f32, y: f32| {
             for (d, slot) in deferred.iter().zip(&mut found) {
                 if d.anchor == id && slot.is_none() {
                     *slot = Some((x, y));
                     missing -= 1;
                 }
             }
-            if missing == 0 {
+            missing == 0
+        };
+        for item in self.items[from.min(self.items.len())..]
+            .iter()
+            .chain(chunks)
+        {
+            if visit_anchors(std::slice::from_ref(item), 0., 0., 0, &mut visit) {
                 break;
             }
         }
@@ -2369,7 +2888,8 @@ impl<'a> Layout<'a> {
             && (s.width.resolve(cb_width).is_some()
                 || s.height.resolve(0.).is_some()
                 || self.images.get(e.id).is_some()
-                || self.images.svg_size(e.id).is_some());
+                || self.images.svg_size(e.id).is_some()
+                || e.local_name() == "canvas");
         if !(inline_block || sized_replaced) {
             return Ok(None);
         }
@@ -2481,7 +3001,7 @@ impl<'a> Layout<'a> {
             node: e.id,
             x,
             baseline,
-            text,
+            text: text.into(),
             size: s.font_size,
             face,
             color: rgba(s.color),
@@ -2875,13 +3395,17 @@ struct InlineOut {
 /// runs at or above each level, from the highest down to 1, are mirrored in place.
 /// Glyph order inside a fragment comes from shaping.
 fn reorder_bidi<'s>(line: &mut Vec<LineItem<'s>>, rtl: bool) {
+    // Every R and AL character is at or above U+0590, whose UTF-8 lead byte is
+    // 0xD6, so text with no such byte (all of Latin, Greek, Cyrillic) is skipped
+    // without a table lookup per character.
     let has_rtl = |t: &str| {
-        t.chars().any(|c| {
-            matches!(
-                unicode_bidi::bidi_class(c),
-                unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
-            )
-        })
+        t.bytes().any(|b| b >= 0xD6)
+            && t.chars().any(|c| {
+                matches!(
+                    unicode_bidi::bidi_class(c),
+                    unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+                )
+            })
     };
     if !rtl && !line.iter().any(|i| has_rtl(&i.text)) {
         return;
@@ -2952,9 +3476,14 @@ fn reorder_bidi<'s>(line: &mut Vec<LineItem<'s>>, rtl: bool) {
         if level % 2 == 1 && c != Class::Rtl && item.atomic.is_none() {
             // A neutral run shown right-to-left also reverses its characters.
             item.text = if c == Class::Neutral {
-                item.text.chars().rev().map(mirrored).collect()
+                item.text
+                    .chars()
+                    .rev()
+                    .map(mirrored)
+                    .collect::<String>()
+                    .into()
             } else {
-                item.text.chars().map(mirrored).collect()
+                item.text.chars().map(mirrored).collect::<String>().into()
             };
         }
     }
@@ -3062,7 +3591,7 @@ fn split_neutral_edges<'s>(line: &mut Vec<LineItem<'s>>) {
                 node: item.node,
                 break_before: item.break_before && k == 0,
                 space_before: if k == 0 { item.space_before } else { 0. },
-                text: part.to_owned(),
+                text: part.into(),
                 x,
                 width,
                 face: item.face,
@@ -3190,6 +3719,16 @@ fn line_height(s: &ComputedStyle) -> f32 {
 }
 
 /// Whether a box is a target for pointer hit testing (CSS UI 4 §8.1).
+/// Whether `e` is a scroll container whose content moves with its scroll
+/// position: `overflow` is `hidden`, `scroll` or `auto` (`clip` does not
+/// scroll). The root's overflow belongs to the viewport, which scrolls the page.
+fn scrolls(e: BoxRef<'_>, s: &ComputedStyle) -> bool {
+    let scrollable = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+    !e.is_document_element()
+        && e.pseudo.is_none()
+        && (scrollable(s.overflow_x) || scrollable(s.overflow_y))
+}
+
 fn hit_testable(s: &ComputedStyle) -> bool {
     s.visibility == Visibility::Visible && s.pointer_events != aero_style::PointerEvents::None
 }
@@ -3211,6 +3750,233 @@ fn transform_matrix(s: &ComputedStyle, b: Rect) -> [f32; 6] {
         multiply([1., 0., 0., 1., ox, oy], m),
         [1., 0., 0., 1., -ox, -oy],
     )
+}
+
+/// A `DisplayItem::Group` of `items` placed (`dx`, `dy`) away with anchor ids
+/// shifted by `anchor_shift`.
+fn group(items: std::sync::Arc<[DisplayItem]>, dx: f32, dy: f32, anchor_shift: u32) -> DisplayItem {
+    image_group(items, dx, dy, anchor_shift, 0)
+}
+
+/// As `group`, for items whose image indices are `image_shift` lower than in
+/// this layout's image list.
+fn image_group(
+    items: std::sync::Arc<[DisplayItem]>,
+    dx: f32,
+    dy: f32,
+    anchor_shift: u32,
+    image_shift: usize,
+) -> DisplayItem {
+    // A group of a single group composes with it instead of nesting: kept
+    // layouts are recalled and replayed as groups on every layout, and nested
+    // wrappers would deepen by a level each time.
+    if let [
+        DisplayItem::Group {
+            items: inner,
+            dx: gx,
+            dy: gy,
+            anchor_shift: shift,
+            image_shift: images,
+            open_sticky,
+        },
+    ] = &*items
+    {
+        return DisplayItem::Group {
+            items: inner.clone(),
+            dx: dx + gx,
+            dy: dy + gy,
+            anchor_shift: anchor_shift.wrapping_add(*shift),
+            image_shift: image_shift + images,
+            open_sticky: *open_sticky,
+        };
+    }
+    let open_sticky = items.iter().any(|item| {
+        matches!(
+            item,
+            DisplayItem::PushSticky {
+                container: None,
+                ..
+            } | DisplayItem::Group {
+                open_sticky: true,
+                ..
+            }
+        )
+    });
+    DisplayItem::Group {
+        items,
+        dx,
+        dy,
+        anchor_shift,
+        image_shift,
+        open_sticky,
+    }
+}
+
+/// The box fragments of a kept group (offset by `dx`, `dy`), with the
+/// effects its items open and close; its paint items are not copied.
+fn group_boxes(boxes: &mut super::geometry::BoxCollector, items: &[DisplayItem], dx: f32, dy: f32) {
+    for item in items {
+        match item {
+            DisplayItem::Group {
+                items,
+                dx: gx,
+                dy: gy,
+                ..
+            } => group_boxes(boxes, items, dx + gx, dy + gy),
+            DisplayItem::BoxFragment { .. }
+            | DisplayItem::PushTransform { .. }
+            | DisplayItem::PushSticky { .. }
+            | DisplayItem::PushFixed
+            | DisplayItem::PopSticky
+            | DisplayItem::PopTransform => {
+                let mut item = item.clone();
+                if dx != 0. || dy != 0. {
+                    translate(&mut item, dx, dy);
+                }
+                boxes.keep(&item);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The paint items of a layout kept for the next one (see
+/// `layout_document_memo`): its groups expanded, anchors and box fragments
+/// dropped.
+#[cfg_attr(not(feature = "script"), allow(dead_code))]
+pub(crate) fn flatten_kept_items(items: &[DisplayItem]) -> Vec<DisplayItem> {
+    let mut boxes = super::geometry::BoxCollector::new();
+    let mut out = Vec::with_capacity(items.len());
+    finish_group(&mut out, &mut boxes, items, 0., 0., 0);
+    out
+}
+
+/// The final items of a kept group: translated by its offset (and those of
+/// the groups around it), image indices shifted, anchors dropped and box
+/// fragments taken by `boxes`.
+fn finish_group(
+    out: &mut Vec<DisplayItem>,
+    boxes: &mut super::geometry::BoxCollector,
+    items: &[DisplayItem],
+    dx: f32,
+    dy: f32,
+    images: usize,
+) {
+    for item in items {
+        match item {
+            DisplayItem::Group {
+                items,
+                dx: gx,
+                dy: gy,
+                image_shift,
+                ..
+            } => finish_group(out, boxes, items, dx + gx, dy + gy, images + image_shift),
+            DisplayItem::Anchor { .. } => {}
+            item => {
+                let mut item = item.clone();
+                if dx != 0. || dy != 0. {
+                    translate(&mut item, dx, dy);
+                }
+                if let DisplayItem::Image { image, .. }
+                | DisplayItem::MaskedColor { image, .. }
+                | DisplayItem::BackgroundImage { image, .. } = &mut item
+                {
+                    *image += images;
+                }
+                if boxes.keep(&item) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+}
+
+/// Expands the groups in `items[start..]` that hold a sticky box still waiting
+/// for its container, so `finish_sticky` can set it.
+fn expand_open_sticky(items: &mut Vec<DisplayItem>, start: usize) {
+    let open = |i: &DisplayItem| {
+        matches!(
+            i,
+            DisplayItem::Group {
+                open_sticky: true,
+                ..
+            }
+        )
+    };
+    let start = start.min(items.len());
+    if !items[start..].iter().any(open) {
+        return;
+    }
+    // Open only the groups on the way to the waiting sticky boxes; the others
+    // stay shared.
+    let mut tail = items.split_off(start);
+    while tail.iter().any(open) {
+        let mut next = Vec::with_capacity(tail.len());
+        for item in tail {
+            match item {
+                DisplayItem::Group {
+                    items: inner,
+                    dx,
+                    dy,
+                    anchor_shift,
+                    image_shift,
+                    open_sticky: true,
+                } => next.extend(inner.iter().map(|item| {
+                    let mut item = item.clone();
+                    if dx != 0. || dy != 0. {
+                        translate(&mut item, dx, dy);
+                    }
+                    match &mut item {
+                        DisplayItem::Anchor { id, .. } => *id = id.wrapping_add(anchor_shift),
+                        DisplayItem::Group {
+                            anchor_shift: a,
+                            image_shift: i,
+                            ..
+                        } => {
+                            *a = a.wrapping_add(anchor_shift);
+                            *i += image_shift;
+                        }
+                        DisplayItem::Image { image, .. }
+                        | DisplayItem::MaskedColor { image, .. }
+                        | DisplayItem::BackgroundImage { image, .. } => *image += image_shift,
+                        _ => {}
+                    }
+                    item
+                })),
+                other => next.push(other),
+            }
+        }
+        tail = next;
+    }
+    items.append(&mut tail);
+}
+
+/// Calls `visit(id, x, y)` for each anchor in `items` (groups included, placed
+/// by `dx`, `dy` and `shift`) until it returns true; returns whether it did.
+fn visit_anchors(
+    items: &[DisplayItem],
+    dx: f32,
+    dy: f32,
+    shift: u32,
+    visit: &mut impl FnMut(u32, f32, f32) -> bool,
+) -> bool {
+    items.iter().any(|item| match *item {
+        DisplayItem::Anchor { id, x, y } => visit(id.wrapping_add(shift), x + dx, y + dy),
+        DisplayItem::Group {
+            ref items,
+            dx: gx,
+            dy: gy,
+            anchor_shift,
+            ..
+        } => visit_anchors(
+            items,
+            dx + gx,
+            dy + gy,
+            shift.wrapping_add(anchor_shift),
+            visit,
+        ),
+        _ => false,
+    })
 }
 
 fn translate(item: &mut DisplayItem, dx: f32, dy: f32) {
@@ -3265,6 +4031,10 @@ fn translate(item: &mut DisplayItem, dx: f32, dy: f32) {
                 f + dy - (b * dx + d * dy),
             ];
         }
+        DisplayItem::Group { dx: gx, dy: gy, .. } => {
+            *gx += dx;
+            *gy += dy;
+        }
         DisplayItem::PopClip
         | DisplayItem::PushOpacity { .. }
         | DisplayItem::PopOpacity
@@ -3272,7 +4042,9 @@ fn translate(item: &mut DisplayItem, dx: f32, dy: f32) {
         | DisplayItem::PushFilter { .. }
         | DisplayItem::PopFilter
         | DisplayItem::PopSticky
-        | DisplayItem::PushFixed => {}
+        | DisplayItem::PushFixed
+        | DisplayItem::PushScroll { .. }
+        | DisplayItem::PopScroll => {}
     }
 }
 
@@ -3958,13 +4730,13 @@ struct LineItem<'s> {
     break_before: bool,
     /// Width of the collapsed space preceding this item on its line.
     space_before: f32,
-    text: String,
+    text: std::sync::Arc<str>,
     x: f32,
     width: f32,
     face: Face,
     size: f32,
     color: [u8; 4],
-    href: Option<String>,
+    href: Option<std::sync::Arc<str>>,
     line_height: f32,
     decorations: std::sync::Arc<[aero_style::TextDecoration]>,
     shadows: std::sync::Arc<[aero_style::ComputedShadow]>,
@@ -4362,16 +5134,18 @@ impl InlineFormatter<'_> {
             let x = item.x + shift + item.offset.0;
             let baseline = baseline - item.raise + item.offset.1;
             let text =
-                |x: f32, baseline: f32, color: [u8; 4], href: Option<String>| DisplayItem::Text {
-                    node: item.node,
-                    x,
-                    baseline,
-                    text: item.text.clone(),
-                    size: item.size,
-                    face: item.face,
-                    color,
-                    href,
-                    letter_spacing: item.letter_spacing,
+                |x: f32, baseline: f32, color: [u8; 4], href: Option<std::sync::Arc<str>>| {
+                    DisplayItem::Text {
+                        node: item.node,
+                        x,
+                        baseline,
+                        text: item.text.clone(),
+                        size: item.size,
+                        face: item.face,
+                        color,
+                        href,
+                        letter_spacing: item.letter_spacing,
+                    }
                 };
             // The first shadow is painted on top (CSS Text Decoration §4).
             for shadow in item.shadows.iter().rev() {
@@ -4497,7 +5271,7 @@ impl InlineFormatter<'_> {
                     kept = candidate;
                 }
                 item.width = text_width(&kept, item.face, item.size);
-                item.text = kept;
+                item.text = kept.into();
                 break;
             }
             self.line.pop();
@@ -4712,13 +5486,13 @@ impl InlineFormatter<'_> {
             geometry,
             node,
             space_before,
-            text: word.to_owned(),
+            text: word.into(),
             x: self.x,
             width,
             face,
             size: s.font_size * self.caps_scale,
             color: rgba(text_fill(s)),
-            href: href.map(str::to_owned),
+            href: href.map(Into::into),
             line_height: line_height(s),
             decorations: s.text_decorations_in_effect.clone(),
             shadows: s.text_shadow.clone(),
@@ -4777,17 +5551,8 @@ impl InlineFormatter<'_> {
                 if i > 0 {
                     self.force_break(s);
                 }
-                let line = line.strip_suffix('\r').unwrap_or(line);
-                if !line.is_empty() {
-                    let mut expanded = String::new();
-                    for c in line.chars() {
-                        if c == '\t' {
-                            let spaces = 8 - expanded.chars().count() % 8;
-                            expanded.extend(std::iter::repeat_n(' ', spaces));
-                        } else {
-                            expanded.push(c);
-                        }
-                    }
+                let expanded = preserved_line(line);
+                if !expanded.is_empty() {
                     if wrap {
                         // pre-wrap: break opportunities after each space run; spaces stay visible.
                         for piece in expanded.split_inclusive(' ') {
@@ -4955,6 +5720,26 @@ pub fn layout_document_with_styles<'a>(
     height: u32,
     images: &super::ImageCache,
 ) -> anyhow::Result<(DisplayList, Option<StyledDocument<'a>>)> {
+    layout_document_memo(document, styled, width, height, images, None, false)
+        .map(|(list, styles, _)| (list, styles))
+}
+
+/// `layout_document_with_styles` that replays the unchanged parts of `memo`,
+/// the same document's previous layout under the same viewport, resources and
+/// fonts (the caller checks those), and returns this layout's memo if `keep`.
+/// Documents with `@container` rules neither use nor keep one.
+pub(crate) fn layout_document_memo<'a>(
+    document: &'a Document,
+    styled: &StyledDocument<'a>,
+    width: u32,
+    height: u32,
+    images: &super::ImageCache,
+    memo: Option<std::sync::Arc<LayoutMemo>>,
+    keep: bool,
+) -> anyhow::Result<(DisplayList, Option<StyledDocument<'a>>, Option<LayoutMemo>)> {
+    let caching = LAYOUT_CACHING.with(std::cell::Cell::get);
+    let memoize = caching && !styled.has_container_rules;
+    let memo = memo.filter(|m| memoize && document.flat_epoch() <= m.version);
     let root =
         BoxRef::new(document_element(document).expect("styled documents have a root element"));
     let viewport = Rect {
@@ -4976,6 +5761,7 @@ pub fn layout_document_with_styles<'a>(
         images,
         intrinsic_cache: Default::default(),
         empty_cache: Default::default(),
+        top_margin_cache: Default::default(),
         image_list: Default::default(),
         next_anchor: 0,
         link: None,
@@ -4983,8 +5769,13 @@ pub fn layout_document_with_styles<'a>(
         abs_cb_order: None,
         container_sizes: Default::default(),
         flex_item_cache: Default::default(),
-        caching: LAYOUT_CACHING.with(std::cell::Cell::get),
+        caching,
         block_cache: Default::default(),
+        skip_block_cache: false,
+        memo,
+        memo_images: Default::default(),
+        clean: Default::default(),
+        light_clean: Default::default(),
     };
     let root_style = layout.style(root);
     let mut content_height = 0.;
@@ -5021,11 +5812,9 @@ pub fn layout_document_with_styles<'a>(
     {
         let (list, final_styles) =
             layout_document_with_styles(document, &restyled, width, height, images)?;
-        return Ok((list, Some(final_styles.unwrap_or(restyled))));
+        return Ok((list, Some(final_styles.unwrap_or(restyled)), None));
     }
-    layout
-        .items
-        .retain(|item| !matches!(item, DisplayItem::Anchor { .. }));
+    let kept = (keep && memoize).then(|| layout.take_memo());
     // Canvas background: the root's, else the body's (HTML §15.3.2).
     let body_background = document
         .find_element("body")
@@ -5039,21 +5828,58 @@ pub fn layout_document_with_styles<'a>(
             .filter(|c| c.a > 0)
             .unwrap_or(aero_style::Rgba::WHITE)
     };
+    let mut items = Vec::with_capacity(layout.items.len() + 1);
     if canvas != aero_style::Rgba::WHITE {
-        layout.items.insert(
-            0,
-            DisplayItem::Rect {
-                rect: Rect {
-                    x: 0.,
-                    y: 0.,
-                    width: width as f32,
-                    height: content_height.max(height as f32) + 4096.,
-                },
-                color: rgba(canvas),
+        items.push(DisplayItem::Rect {
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: width as f32,
+                height: content_height.max(height as f32) + 4096.,
             },
-        );
+            color: rgba(canvas),
+        });
     }
-    let boxes = super::geometry::take_boxes(&mut layout.items);
+    // One pass drops anchors and takes box fragments. Kept groups are
+    // expanded, except for a layout kept for the next one (`keep`, script
+    // observations): its groups stay, their boxes are taken without copying
+    // their paint items, and `flatten_kept_items` expands them when painting
+    // or hit testing needs them.
+    let mut boxes = super::geometry::BoxCollector::new();
+    for item in std::mem::take(&mut layout.items) {
+        match item {
+            DisplayItem::Group {
+                items: inner,
+                dx,
+                dy,
+                image_shift,
+                anchor_shift,
+                open_sticky,
+            } => {
+                if keep {
+                    group_boxes(&mut boxes, &inner, dx, dy);
+                    items.push(DisplayItem::Group {
+                        items: inner,
+                        dx,
+                        dy,
+                        image_shift,
+                        anchor_shift,
+                        open_sticky,
+                    });
+                } else {
+                    finish_group(&mut items, &mut boxes, &inner, dx, dy, image_shift);
+                }
+            }
+            DisplayItem::Anchor { .. } => {}
+            item => {
+                if boxes.keep(&item) {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    layout.items = items;
+    let boxes = boxes.boxes;
     Ok((
         DisplayList {
             items: layout.items,
@@ -5063,7 +5889,30 @@ pub fn layout_document_with_styles<'a>(
             images: layout.image_list.take(),
         },
         None,
+        kept,
     ))
+}
+
+/// A line of preserved white space as inline layout lays it out: without a
+/// trailing carriage return, tabs expanded to the next multiple of 8 columns.
+fn preserved_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if !line.contains('\t') {
+        return line.into();
+    }
+    let mut expanded = String::new();
+    let mut columns = 0;
+    for c in line.chars() {
+        if c == '\t' {
+            let spaces = 8 - columns % 8;
+            expanded.extend(std::iter::repeat_n(' ', spaces));
+            columns += spaces;
+        } else {
+            expanded.push(c);
+            columns += 1;
+        }
+    }
+    expanded.into()
 }
 
 #[cfg(test)]
@@ -5108,5 +5957,115 @@ mod cache_tests {
         let (cached, uncached) = (run(true), run(false));
         assert!(cached.len() > 1000);
         assert_eq!(cached, uncached);
+    }
+
+    /// Lays `document` out with `memo` and returns (items, boxes, recalls, memo).
+    fn memo_layout(
+        document: &Document,
+        memo: Option<std::sync::Arc<LayoutMemo>>,
+    ) -> (String, String, usize, std::sync::Arc<LayoutMemo>) {
+        let device = Device {
+            viewport_width: 400.,
+            viewport_height: 300.,
+            ..Device::default()
+        };
+        let styled = style_document(document, device).unwrap();
+        let images = super::super::ImageCache::default();
+        RECALLS.with(|r| r.set(0));
+        let (list, _, kept) =
+            layout_document_memo(document, &styled, 400, 300, &images, memo, true).unwrap();
+        let boxes: Vec<String> = list
+            .boxes
+            .iter()
+            .map(|b| format!("{:?}", b.metrics))
+            .collect();
+        (
+            // A kept layout leaves its groups for observers to expand.
+            serde_json::to_string(&flatten_kept_items(&list.items)).unwrap(),
+            boxes.join("\n"),
+            RECALLS.with(std::cell::Cell::get),
+            std::sync::Arc::new(kept.expect("memo kept")),
+        )
+    }
+
+    #[test]
+    fn layout_memo_replays_unchanged_subtrees_and_matches_fresh_layout() {
+        let html = r#"<style>
+            body { margin: 0; font: 12px sans-serif }
+            .row { display: flex; gap: 4px } .col { display: flex; flex-direction: column }
+            .grow { flex: 1 } .rel { position: relative } .z { position: relative; z-index: 2 }
+            .abs { position: absolute; right: 0; top: 2px; width: 10px; height: 10px; background: red }
+            .grid { display: grid; grid-template-columns: 1fr auto }
+            .big { font-size: 20px } .hide { display: none } .wide { width: 300px }
+            li::before { content: counter(list-item) ". " }
+        </style>
+        <div class="row"><div class="col grow" id=a>
+            <div class="row"><div class="grow rel" id=t>alpha <span class="abs"></span></div><div>beta beta</div></div>
+            <p id=p>plain block <b>text</b> in flow</p>
+            <div class="grid"><div class="rel" id=g>g1 <i class="abs"></i></div><div>g2</div></div>
+          </div><div class="col" id=side><div class="z">side</div><ol id=list><li>one</li><li>two</li></ol></div></div>
+        <section id=s><div>static one</div><div class="row"><div>static</div><div>two</div></div></section>"#;
+        let mut document = crate::parser::parse(html.as_bytes()).unwrap();
+        let fresh = |document: &Document| {
+            let list = layout_viewport(document, 400, 300).unwrap();
+            (
+                serde_json::to_string(&list.items).unwrap(),
+                list.boxes
+                    .iter()
+                    .map(|b| format!("{:?}", b.metrics))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        let (items, boxes, recalls, mut memo) = memo_layout(&document, None);
+        assert_eq!(recalls, 0);
+        assert_eq!((items, boxes), fresh(&document));
+        // Nothing changed: the top-level results replay.
+        let (items, boxes, recalls, next) = memo_layout(&document, Some(memo));
+        assert!(recalls > 0);
+        assert_eq!((items, boxes), fresh(&document));
+        memo = next;
+        let id = |document: &Document, name: &str| document.get_element_by_id(name).unwrap();
+        type Mutation = fn(&mut Document, &dyn Fn(&Document, &str) -> NodeId);
+        let mutations: [(&str, Mutation); 7] = [
+            ("text", |d, id| {
+                d.set_text_content(
+                    id(d, "p"),
+                    "changed text that wraps a lot more than before so the block grows taller",
+                )
+                .unwrap()
+            }),
+            ("class", |d, id| {
+                d.set_attribute(id(d, "t"), "class", "grow rel big")
+                    .unwrap()
+            }),
+            ("hide", |d, id| {
+                d.set_attribute(id(d, "g"), "class", "rel hide").unwrap()
+            }),
+            ("width", |d, id| {
+                d.set_attribute(id(d, "side"), "class", "col wide").unwrap()
+            }),
+            ("insert li", |d, id| {
+                let list = id(d, "list");
+                let li = d.create_element(html5ever::QualName::new(
+                    None,
+                    html5ever::ns!(html),
+                    html5ever::local_name!("li"),
+                ));
+                let first = d.node(list).first_child;
+                d.insert_before(list, li, first).unwrap();
+            }),
+            ("remove", |d, id| d.detach(id(d, "s")).unwrap()),
+            ("style attr", |d, id| {
+                d.set_attribute(id(d, "a"), "style", "padding: 7px")
+                    .unwrap()
+            }),
+        ];
+        for (name, mutate) in mutations {
+            mutate(&mut document, &id);
+            let (items, boxes, _, next) = memo_layout(&document, Some(memo));
+            assert_eq!((items, boxes), fresh(&document), "after {name}");
+            memo = next;
+        }
     }
 }

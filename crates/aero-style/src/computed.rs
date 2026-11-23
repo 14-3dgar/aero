@@ -12,6 +12,50 @@ const AUTO_TRACK: TrackSize<ComputedLengthPercentage> = TrackSize {
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+/// An element's custom properties. Most elements share their parent's map, and
+/// pages declare hundreds of variables on the root, so equality first compares
+/// pointers and remembers the result for each pair of distinct maps it compared
+/// in full (comparing two cascades of a page then compares each map once).
+#[derive(Clone, Debug, Default)]
+pub struct CustomProperties(pub Option<Arc<CustomMap>>);
+
+impl std::ops::Deref for CustomProperties {
+    type Target = Option<Arc<CustomMap>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for CustomProperties {
+    fn eq(&self, other: &Self) -> bool {
+        type Seen = crate::FxHashMap<(usize, usize), (Arc<CustomMap>, Arc<CustomMap>, bool)>;
+        thread_local! {
+            /// Results by map addresses; entries hold both maps, so neither
+            /// address can be reused while it is cached.
+            static SEEN: std::cell::RefCell<Seen> = Default::default();
+        }
+        let (a, b) = match (&self.0, &other.0) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return true,
+            (Some(a), Some(b)) => (a, b),
+            _ => return false,
+        };
+        let key = (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+        if let Some(equal) = SEEN.with(|s| s.borrow().get(&key).map(|e| e.2)) {
+            return equal;
+        }
+        let equal = **a == **b;
+        SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() >= 4096 {
+                s.clear();
+            }
+            s.insert(key, (a.clone(), b.clone(), equal));
+        });
+        equal
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ComputedLineHeight {
     Normal,
@@ -127,7 +171,7 @@ pub struct ComputedStyle {
     pub row_gap: Option<ComputedLengthPercentage>,
     pub column_gap: Option<ComputedLengthPercentage>,
     /// Inherited custom properties with `var()` resolved.
-    pub custom_properties: Option<Arc<CustomMap>>,
+    pub custom_properties: CustomProperties,
     pub text_transform: TextTransform,
     /// Extra px after each character; `normal` is 0.
     pub letter_spacing: f32,
@@ -150,6 +194,7 @@ pub struct ComputedStyle {
     pub background_size: ComputedBackgroundSize,
     pub overflow_wrap: OverflowWrap,
     pub word_break: WordBreak,
+    pub cursor: Cursor,
     /// SVG painting (only used by inline SVG content).
     pub fill: Paint,
     pub stroke: Paint,
@@ -350,7 +395,7 @@ impl ComputedStyle {
             order: 0,
             row_gap: None,
             column_gap: None,
-            custom_properties: None,
+            custom_properties: CustomProperties(None),
             text_transform: TextTransform::None,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -374,6 +419,7 @@ impl ComputedStyle {
             background_size: ComputedBackgroundSize::Explicit(None, None),
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
+            cursor: Cursor::Auto,
             fill: Paint::Color(Color::Rgba(Rgba::BLACK)),
             stroke: Paint::None,
             stroke_width: ComputedLengthPercentage::Px(1.0),
@@ -461,6 +507,7 @@ impl ComputedStyle {
             caption_side: self.caption_side,
             overflow_wrap: self.overflow_wrap,
             word_break: self.word_break,
+            cursor: self.cursor,
             fill: self.fill.clone(),
             stroke: self.stroke.clone(),
             stroke_width: self.stroke_width,
@@ -788,6 +835,7 @@ impl ComputedStyle {
             L::MaskPosition => format!("{} {}", self.mask_position.0, self.mask_position.1),
             L::MaskSize => format!("{:?}", self.mask_size),
             L::WordBreak => self.word_break.as_str().into(),
+            L::Cursor => self.cursor.as_str().into(),
             L::Fill => self.fill.to_string(),
             L::Stroke => self.stroke.to_string(),
             L::StrokeWidth => self.stroke_width.to_string(),
@@ -915,7 +963,7 @@ pub fn compute(
             };
             declared.insert(name.clone(), value);
         }
-        style.custom_properties = apply_custom_declarations(inherited, &declared);
+        style.custom_properties = CustomProperties(apply_custom_declarations(inherited, &declared));
     }
     // Values with var(): substitute, then parse as the declared property.
     let mut substituted: Vec<(LonghandId, DeclValue)> = Vec::new();
@@ -1249,6 +1297,7 @@ fn copy_property(style: &mut ComputedStyle, from: &ComputedStyle, id: LonghandId
         L::MaskPosition => style.mask_position = from.mask_position,
         L::MaskSize => style.mask_size = from.mask_size,
         L::WordBreak => style.word_break = from.word_break,
+        L::Cursor => style.cursor = from.cursor,
         L::Fill => style.fill = from.fill.clone(),
         L::Stroke => style.stroke = from.stroke.clone(),
         L::StrokeWidth => style.stroke_width = from.stroke_width,
@@ -1580,6 +1629,7 @@ fn apply_value(
         (L::JustifyItems, Value::Alignment(v)) => style.justify_items = *v,
         (L::JustifySelf, Value::Alignment(v)) => style.justify_self = *v,
         (L::WordBreak, Value::WordBreak(v)) => style.word_break = *v,
+        (L::Cursor, Value::Cursor(v)) => style.cursor = *v,
         (L::Fill, Value::Paint(p)) => style.fill = p.clone(),
         (L::Stroke, Value::Paint(p)) => style.stroke = p.clone(),
         (L::StrokeWidth, Value::LengthPercentage(lp)) => style.stroke_width = lp.compute(cx),

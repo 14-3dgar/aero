@@ -1,6 +1,8 @@
-// Ordinary-tree collections. Live views read the native tree on every access;
-// querySelectorAll stores handles once and retains its snapshot across mutations.
-const collectionSlots = new WeakMap(), childLists = new WeakMap(), elementLists = new WeakMap();
+// Ordinary-tree collections. Live views keep the native tree's member list until
+// the document's version changes (any node mutation), so indexed loops stay
+// linear; querySelectorAll stores handles once and retains its snapshot across
+// mutations. Snapshots are shared and never modified.
+const collectionSlots = K.table('collections'), childLists = K.table('childLists'), elementLists = K.table('elementLists');
 const collectionString = String, collectionNumber = Number;
 const collectionApply = Reflect.apply;
 const collectionState = (object, html) => {
@@ -16,6 +18,15 @@ const collectionUnsigned = value => {
 const collectionName = value => {
   if (typeof value === 'symbol') throw new TypeError('cannot convert Symbol to DOMString');
   return collectionString(value);
+};
+// `handle` names the arena whose version guards the snapshot.
+const liveRead = (handle, read) => {
+  let version = 0, snapshot = null;
+  return () => {
+    const current = N.version(handle);
+    if (snapshot === null || current !== version) { snapshot = read(); version = current; }
+    return snapshot;
+  };
 };
 const collectionIterator = (object, html, kind) => {
   const state = collectionState(object, html);
@@ -72,8 +83,10 @@ class HTMLCollection {
   [Symbol.iterator]() { return collectionIterator(this, true, 'values'); }
 }
 Object.defineProperty(HTMLCollection.prototype, Symbol.toStringTag, {value:'HTMLCollection', configurable:true});
-const makeCollection = (read, names = null) => {
-  const target = Object.create(names ? HTMLCollection.prototype : NodeList.prototype);
+// `prototype` replaces the default (HTMLCollection or NodeList) for
+// subclasses such as HTMLOptionsCollection.
+const makeCollection = (read, names = null, prototype = null) => {
+  const target = Object.create(prototype ?? (names ? HTMLCollection.prototype : NodeList.prototype));
   const state = {read, names, html: names !== null};
   const named = key => typeof key === 'string' && names && !Reflect.has(target, key)
     ? names().find(([name]) => name === key)?.[1] : undefined;
@@ -104,24 +117,28 @@ const makeCollection = (read, names = null) => {
   return proxy;
 };
 const childNodesFor = node => {
-  if (!childLists.has(node)) { const handle = id(node); childLists.set(node, makeCollection(() => call('children', handle))); }
+  if (!childLists.has(node)) { const handle = id(node); childLists.set(node, makeCollection(liveRead(handle, () => N.childNodes(handle)))); }
   return childLists.get(node);
 };
 const liveElements = (handle, mode, query) => makeCollection(
-  () => call('collection', handle, mode, query),
-  () => call('collectionNames', handle, mode, query)
+  liveRead(handle, mode === 'children' ? () => N.children(handle) : () => N.collection(handle, mode, query)),
+  liveRead(handle, () => call('collectionNames', handle, mode, query))
 );
 const childrenFor = node => {
   if (!elementLists.has(node)) elementLists.set(node, liveElements(id(node), 'children', ''));
   return elementLists.get(node);
 };
 const queryNodes = (node, selector) => {
-  const handle = id(node), text = collectionName(selector), handles = call('query', handle, text);
+  const handle = id(node), text = collectionName(selector), handles = N.queryAll(handle, text);
   return makeCollection(() => handles);
+};
+const queryFirst = (node, selector) => {
+  const handle = id(node);
+  return wrap(N.query(handle, collectionName(selector)));
 };
 const descendantElements = (node, mode, query) => liveElements(id(node), mode, collectionName(query));
 const namedNodes = (node, query) => {
   const handle = id(node), name = collectionName(query);
-  return makeCollection(() => call('collection', handle, 'name', name));
+  return makeCollection(liveRead(handle, () => N.collection(handle, 'name', name)));
 };
 Object.assign(globalThis, {NodeList, HTMLCollection});

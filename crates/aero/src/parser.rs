@@ -3,7 +3,14 @@ use crate::dom::{Document, Element, NodeId, NodeKind};
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, QualName, parse_document};
-use std::{borrow::Cow, cell::RefCell, rc::Rc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+#[cfg(feature = "script")]
+mod fast;
 
 pub const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_NODES: usize = 100_000;
@@ -37,14 +44,48 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<Document> {
 }
 
 pub fn parse_chunked(bytes: &[u8], chunk_size: usize) -> anyhow::Result<Document> {
+    parse_with(bytes, chunk_size, true, Default::default())
+}
+
+/// Parses a document created for script (DOMParser, createHTMLDocument):
+/// scripting disabled, so `<noscript>` content is markup, and declarative
+/// shadow roots not allowed, so their templates stay ordinary templates.
+#[cfg(feature = "script")]
+pub(crate) fn parse_inert(bytes: &[u8]) -> anyhow::Result<Document> {
+    if bytes.len() <= MAX_HTML_BYTES
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && let Some(document) = fast::parse_document(text)
+    {
+        return Ok(document);
+    }
+    parse_inert_html5ever(bytes)
+}
+
+#[cfg(feature = "script")]
+fn parse_inert_html5ever(bytes: &[u8]) -> anyhow::Result<Document> {
+    let mut options = html5ever::ParseOpts::default();
+    options.tree_builder.scripting_enabled = false;
+    parse_with(bytes, 4096, false, options)
+}
+
+fn parse_with(
+    bytes: &[u8],
+    chunk_size: usize,
+    declarative_shadow: bool,
+    options: html5ever::ParseOpts,
+) -> anyhow::Result<Document> {
     anyhow::ensure!(
         bytes.len() <= MAX_HTML_BYTES,
         "HTML exceeds {MAX_HTML_BYTES} byte limit"
     );
     anyhow::ensure!(chunk_size > 0, "chunk size must be positive");
     let mut parser = parse_document(
-        Sink(Rc::new(RefCell::new(Document::new())), true),
-        Default::default(),
+        Sink(
+            Rc::new(RefCell::new(Document::new())),
+            declarative_shadow,
+            Cell::new(1),
+        ),
+        options,
     )
     .from_utf8();
     for chunk in bytes.chunks(chunk_size.min(4096)) {
@@ -67,7 +108,7 @@ pub fn parse_chunked(bytes: &[u8], chunk_size: usize) -> anyhow::Result<Document
 /// Parse into a separate arena so rejected fragment mutations leave the live
 /// document untouched. Context namespace, attributes, quirks and form ancestry
 /// feed the HTML5 fragment algorithm; scripts are parsed without execution.
-#[cfg(feature = "script")]
+#[cfg(all(test, feature = "script"))]
 pub(crate) fn parse_fragment(
     document: &Document,
     context: NodeId,
@@ -90,6 +131,71 @@ pub(crate) fn parse_fragment_context(
     let context = document
         .shadow_data(context)
         .map_or(context, |data| data.host);
+    if let Some(plan) = fast_fragment_plan(document, context, text, body_context) {
+        let mut parsed = Document::new();
+        parsed.quirks = document.quirks;
+        let fragment = parsed.create(NodeKind::Fragment);
+        fast::build(&mut parsed, fragment, plan).map_err(anyhow::Error::msg)?;
+        return Ok((parsed, fragment));
+    }
+    html5ever_fragment(document, context, text, body_context)
+}
+
+/// The fast path's nodes for `parse_fragment_context` (see `fast`), or `None`
+/// when only the full algorithm applies.
+#[cfg(feature = "script")]
+pub(crate) fn fast_fragment_plan(
+    document: &Document,
+    context: NodeId,
+    text: &str,
+    body_context: bool,
+) -> Option<fast::Plan> {
+    if text.len() > MAX_HTML_BYTES {
+        return None;
+    }
+    let context = document
+        .shadow_data(context)
+        .map_or(context, |data| data.host);
+    let allowed = match &document.node(context).kind {
+        NodeKind::Element(element) if !body_context => {
+            element.name.ns == html5ever::ns!(html) && fast::context_allowed(&element.name.local)
+        }
+        NodeKind::Element(_) | NodeKind::Fragment => true,
+        _ => false,
+    };
+    // The fast path has no form element pointer.
+    let in_form = || {
+        std::iter::successors(Some(context), |&node| document.node(node).parent).any(|node| {
+            matches!(&document.node(node).kind, NodeKind::Element(element)
+                if element.name.ns == html5ever::ns!(html) && &*element.name.local == "form")
+        })
+    };
+    if !allowed || in_form() {
+        return None;
+    }
+    fast::fragment_plan(text)
+}
+
+/// The fast path's nodes for `parse_inert` of `text`: the children of the
+/// `body` of [`fast_document_shell`].
+#[cfg(feature = "script")]
+pub(crate) fn fast_document_plan(text: &str) -> Option<fast::Plan> {
+    (text.len() <= MAX_HTML_BYTES)
+        .then(|| fast::document_plan(text))
+        .flatten()
+}
+
+#[cfg(feature = "script")]
+pub(crate) use fast::{build as fast_build, build_into as fast_build_into, document_shell as fast_document_shell};
+
+/// `parse_fragment_context` through html5ever (`context` is not a shadow root).
+#[cfg(feature = "script")]
+fn html5ever_fragment(
+    document: &Document,
+    context: NodeId,
+    text: &str,
+    body_context: bool,
+) -> anyhow::Result<(Document, NodeId)> {
     let (name, attrs) = match &document.node(context).kind {
         NodeKind::Element(element) if !body_context => {
             (element.name.clone(), element.attrs.clone())
@@ -100,7 +206,7 @@ pub(crate) fn parse_fragment_context(
         ),
         _ => anyhow::bail!("invalid fragment context"),
     };
-    let sink = Sink(Rc::new(RefCell::new(Document::new())), false);
+    let sink = Sink(Rc::new(RefCell::new(Document::new())), false, Cell::new(1));
     sink.0.borrow_mut().quirks = document.quirks;
     let context_element = html5ever::interface::create_element(&sink, name, attrs);
     let mut ancestor = Some(context);
@@ -159,10 +265,15 @@ pub(crate) struct ScriptParser {
     parser: html5ever::driver::Parser<Sink>,
     chunks: std::vec::IntoIter<StrTendril>,
     ended: bool,
+    max_nodes: usize,
 }
 #[cfg(feature = "script")]
 impl ScriptParser {
-    pub fn new(bytes: &[u8], document: Rc<RefCell<Document>>) -> anyhow::Result<Self> {
+    pub fn new(
+        bytes: &[u8],
+        document: Rc<RefCell<Document>>,
+        max_nodes: usize,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(bytes.len() <= MAX_HTML_BYTES, "HTML exceeds byte limit");
         let text = String::from_utf8_lossy(bytes);
         // Tendril slicing respects UTF-8 boundaries. Bounded chunks let us check
@@ -178,9 +289,10 @@ impl ScriptParser {
             start = end;
         }
         Ok(Self {
-            parser: parse_document(Sink(document, true), Default::default()),
+            parser: parse_document(Sink(document, true, Cell::new(1)), Default::default()),
             chunks: chunks.into_iter(),
             ended: false,
+            max_nodes,
         })
     }
     pub fn next_script(&mut self) -> anyhow::Result<Option<NodeId>> {
@@ -191,7 +303,7 @@ impl ScriptParser {
         loop {
             let result = self.parser.tokenizer.feed(&self.parser.input_buffer);
             anyhow::ensure!(
-                self.parser.tokenizer.sink.sink.0.borrow().len() <= MAX_NODES,
+                self.parser.tokenizer.sink.sink.0.borrow().len() <= self.max_nodes,
                 "HTML exceeds node limit"
             );
             match result {
@@ -204,7 +316,7 @@ impl ScriptParser {
                         self.parser.tokenizer.end();
                         self.ended = true;
                         anyhow::ensure!(
-                            self.parser.tokenizer.sink.sink.0.borrow().len() <= MAX_NODES,
+                            self.parser.tokenizer.sink.sink.0.borrow().len() <= self.max_nodes,
                             "HTML exceeds node limit"
                         );
                         return Ok(None);
@@ -245,7 +357,8 @@ fn parser_stylesheet(name: &QualName, attrs: &[Attribute]) -> bool {
     }
 }
 
-struct Sink(Rc<RefCell<Document>>, bool);
+/// Document arena, parser-stylesheet eligibility, and the tokenizer's current line.
+struct Sink(Rc<RefCell<Document>>, bool, Cell<u64>);
 #[derive(Debug)]
 struct OwnedName(QualName);
 impl html5ever::interface::ElemName for OwnedName {
@@ -305,6 +418,9 @@ impl TreeSink for Sink {
     fn same_node(&self, x: &NodeId, y: &NodeId) -> bool {
         x == y
     }
+    fn set_current_line(&self, line: u64) {
+        self.2.set(line);
+    }
     fn set_quirks_mode(&self, mode: QuirksMode) {
         self.0.borrow_mut().quirks = mode;
     }
@@ -315,7 +431,9 @@ impl TreeSink for Sink {
             #[cfg(feature = "script")]
             inline_style: None,
             #[cfg(feature = "script")]
-            script: crate::script::loading::ScriptFlags::parser(),
+            script: crate::script::loading::ScriptFlags::parser(
+                u32::try_from(self.2.get()).unwrap_or(u32::MAX),
+            ),
             #[cfg(feature = "script")]
             parser_stylesheet: self.1 && parser_stylesheet(&name, &attrs),
             #[cfg(feature = "script")]
@@ -324,6 +442,7 @@ impl TreeSink for Sink {
             attrs,
             template,
             mathml_integration: flags.mathml_annotation_xml_integration_point,
+            control: None,
         }))
     }
     #[cfg(feature = "script")]

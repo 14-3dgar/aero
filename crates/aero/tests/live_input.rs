@@ -1,0 +1,502 @@
+#![cfg(feature = "script")]
+//! Trusted user input (`Command::Input`): pointer, wheel and key events,
+//! their default actions, page-owned scrolling and navigation requests.
+use aero::script::{
+    ScriptView, ScriptViewport,
+    client::ScriptClient,
+    process::{InputEvent, Modifiers},
+    resources::ThreadedResources,
+};
+use std::path::Path;
+
+const PAGE: &str = r##"<!doctype html><title>  Input
+  test </title><style>
+body { margin: 0; height: 3000px }
+#box { position: absolute; left: 10px; top: 10px; width: 100px; height: 50px; background: rgb(0, 0, 200) }
+#box:hover { background: rgb(0, 200, 0) }
+#field { position: absolute; left: 10px; top: 100px; width: 150px; height: 24px }
+#other { position: absolute; left: 200px; top: 100px; width: 80px; height: 24px }
+#pick { position: absolute; left: 300px; top: 100px; width: 80px; height: 24px }
+#link { position: absolute; left: 10px; top: 150px; width: 80px; height: 20px; display: block }
+#jump { position: absolute; left: 100px; top: 150px; width: 80px; height: 20px; display: block }
+#script { position: absolute; left: 200px; top: 150px; width: 80px; height: 20px; display: block }
+#target { position: absolute; left: 0; top: 1200px; height: 10px; width: 10px }
+#grab { position: absolute; left: 300px; top: 10px; width: 50px; height: 50px; cursor: url(hand.png) 4 4, grab }
+</style>
+<div id=box></div>
+<form id=form action="next.html"><input id=field><input id=other>
+<select id=pick><option>one<option disabled>two<option>three</select></form>
+<a id=link href="next.html?x=1">Next</a><a id=jump href="#target">Jump</a>
+<a id=script href="javascript:window.ran = (window.ran || 0) + 1">Run</a>
+<div id=target></div><div id=grab><b>drag</b></div>
+<!-- Prefetch hints are ignored (they once failed the whole session). -->
+<script type=speculationrules>{"prefetch": [{"source": "list", "urls": ["next.html"]}]}</script>
+<script>
+  window.log = [];
+  const record = e => log.push(e.type + ':' + (e.target.id || e.target.nodeName) + (e.isTrusted ? '' : ':untrusted'));
+  for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove', 'pointerout',
+    'pointerleave', 'mouseout', 'mouseleave', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick',
+    'focus', 'blur', 'keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'change', 'wheel'])
+    document.getElementById('box').addEventListener(type, record);
+  const field = document.getElementById('field');
+  for (const type of ['focus', 'blur', 'keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'change'])
+    field.addEventListener(type, record);
+  window.submits = 0;
+  document.getElementById('form').addEventListener('submit', e => { submits++; e.preventDefault(); });
+  window.scrolls = 0;
+  addEventListener('scroll', () => scrolls++);
+</script>"##;
+
+fn view() -> ScriptViewport {
+    ScriptViewport {
+        width: 400,
+        height: 300,
+        scroll_y: 0.,
+    }
+}
+
+fn open() -> ScriptClient {
+    open_page(PAGE)
+}
+
+fn open_page(page: &str) -> ScriptClient {
+    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let errors = client
+        .open_progressive_with_loader(
+            page.as_bytes().to_vec(),
+            2000,
+            ScriptView {
+                width: 400,
+                height: 300,
+                url: Some("https://example.test/dir/index.html".into()),
+                ..Default::default()
+            },
+            Box::new(ThreadedResources::new(|_| None)),
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    while client.is_loading() {
+        advance(&mut client);
+    }
+    client
+}
+
+/// Runs due tasks with the page's own scroll offset.
+fn advance(client: &mut ScriptClient) {
+    let viewport = ScriptViewport {
+        scroll_y: client.scroll_y(),
+        ..view()
+    };
+    let errors = client.advance_with_viewport(0., Some(viewport)).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn send(client: &mut ScriptClient, event: InputEvent) -> aero::script::client::InputOutcome {
+    let outcome = client.input(event).unwrap();
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    outcome
+}
+
+fn check(client: &mut ScriptClient, condition: &str) {
+    let errors = client
+        .evaluate(format!(
+            "if (!({condition})) throw Error('failed: ' + {condition:?} + ' log=' + JSON.stringify(log))"
+        ))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+const NONE: Modifiers = Modifiers {
+    shift: false,
+    control: false,
+    alt: false,
+    meta: false,
+};
+
+fn click(client: &mut ScriptClient, x: f32, y: f32) {
+    for down in [true, false] {
+        let (button, clicks, modifiers) = (0, 1, NONE);
+        send(
+            client,
+            if down {
+                InputEvent::PointerDown {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    modifiers,
+                }
+            } else {
+                InputEvent::PointerUp {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    modifiers,
+                }
+            },
+        );
+    }
+}
+
+fn key(client: &mut ScriptClient, key: &str, text: Option<&str>, modifiers: Modifiers) {
+    send(
+        client,
+        InputEvent::KeyDown {
+            key: key.into(),
+            code: String::new(),
+            text: text.map(str::to_owned),
+            repeat: false,
+            modifiers,
+        },
+    );
+    send(
+        client,
+        InputEvent::KeyUp {
+            key: key.into(),
+            code: String::new(),
+            modifiers,
+        },
+    );
+}
+
+fn pixel(client: &mut ScriptClient, x: u32, y: u32) -> [u8; 3] {
+    let frame = client.paint(view()).unwrap();
+    let i = ((y * frame.width + x) * 4) as usize;
+    [frame.pixels[i], frame.pixels[i + 1], frame.pixels[i + 2]]
+}
+
+#[test]
+fn pointer_input_hovers_clicks_and_focuses() {
+    let mut client = open();
+    assert_eq!(pixel(&mut client, 50, 30), [0, 0, 200]);
+    let outcome = send(
+        &mut client,
+        InputEvent::PointerMove {
+            x: 50.,
+            y: 30.,
+            modifiers: NONE,
+        },
+    );
+    assert_eq!(outcome.cursor, "default");
+    check(
+        &mut client,
+        "log.join() === 'pointerover:box,pointerenter:box,mouseover:box,mouseenter:box,pointermove:box,mousemove:box'",
+    );
+    assert_eq!(pixel(&mut client, 50, 30), [0, 200, 0], ":hover applies");
+    check(&mut client, "(log.length = 0, true)");
+    click(&mut client, 50., 30.);
+    check(
+        &mut client,
+        "log.join() === 'pointerdown:box,mousedown:box,pointerup:box,mouseup:box,click:box'",
+    );
+    check(&mut client, "(log.length = 0, true)");
+    // Leaving the box ends its hover.
+    send(
+        &mut client,
+        InputEvent::PointerMove {
+            x: 300.,
+            y: 250.,
+            modifiers: NONE,
+        },
+    );
+    check(
+        &mut client,
+        "log.join() === 'pointerout:box,pointerleave:box,mouseout:box,mouseleave:box'",
+    );
+    assert_eq!(pixel(&mut client, 50, 30), [0, 0, 200]);
+    // CSS `cursor` (inherited; a custom image falls back to its keyword).
+    for (x, y) in [(305., 15.), (340., 50.)] {
+        let over = send(
+            &mut client,
+            InputEvent::PointerMove {
+                x,
+                y,
+                modifiers: NONE,
+            },
+        );
+        assert_eq!(over.cursor, "grab");
+    }
+    check(
+        &mut client,
+        "getComputedStyle(document.getElementById('grab')).cursor === 'grab'",
+    );
+    // Links report the pointer cursor; clicking one asks the host to
+    // navigate to its absolute URL.
+    let over_link = send(
+        &mut client,
+        InputEvent::PointerMove {
+            x: 20.,
+            y: 160.,
+            modifiers: NONE,
+        },
+    );
+    assert_eq!(over_link.cursor, "pointer");
+    click(&mut client, 20., 160.);
+    assert_eq!(
+        client.take_navigation().as_deref(),
+        Some("https://example.test/dir/next.html?x=1")
+    );
+    // Reloading asks the host to navigate to the document's own URL.
+    check(&mut client, "(location.reload(), true)");
+    assert_eq!(
+        client.take_navigation().as_deref(),
+        Some("https://example.test/dir/index.html")
+    );
+    // A javascript: link runs its script in a task, without navigating.
+    click(&mut client, 210., 160.);
+    advance(&mut client);
+    check(&mut client, "window.ran === 1");
+    assert!(client.take_navigation().is_none());
+    client.close().unwrap();
+}
+
+#[test]
+fn keyboard_input_edits_focused_fields_and_moves_focus() {
+    let mut client = open();
+    click(&mut client, 20., 110.);
+    check(
+        &mut client,
+        "document.activeElement.id === 'field' && log.join() === 'focus:field'",
+    );
+    check(&mut client, "(log.length = 0, true)");
+    key(&mut client, "h", Some("h"), NONE);
+    key(&mut client, "i", Some("i"), NONE);
+    check(&mut client, "field.value === 'hi'");
+    check(
+        &mut client,
+        "log.slice(0, 6).join() === 'keydown:field,keypress:field,beforeinput:field,input:field,keyup:field,keydown:field'",
+    );
+    // The focused field paints a caret after its text.
+    let focused = client.paint(view()).unwrap();
+    key(&mut client, "ArrowLeft", None, NONE);
+    let moved = client.paint(view()).unwrap();
+    assert_ne!(
+        focused.pixels, moved.pixels,
+        "the caret moved with the selection"
+    );
+    key(&mut client, "!", Some("!"), NONE);
+    check(
+        &mut client,
+        "field.value === 'h!i' && field.selectionStart === 2",
+    );
+    key(&mut client, "Backspace", None, NONE);
+    check(&mut client, "field.value === 'hi'");
+    // Control+A selects everything; typing replaces the selection.
+    let control = Modifiers {
+        control: true,
+        ..NONE
+    };
+    key(&mut client, "a", None, control);
+    key(&mut client, "x", Some("x"), NONE);
+    check(&mut client, "field.value === 'x'");
+    // Enter commits the edit (change) and submits the form implicitly.
+    check(&mut client, "(log.length = 0, true)");
+    key(&mut client, "Enter", None, NONE);
+    check(&mut client, "log.includes('change:field') && submits === 1");
+    // Tab moves focus to the next field (selecting its text) and blurs this one.
+    key(&mut client, "Tab", None, NONE);
+    check(
+        &mut client,
+        "document.activeElement.id === 'other' && log.includes('blur:field')",
+    );
+    let shift = Modifiers {
+        shift: true,
+        ..NONE
+    };
+    key(&mut client, "Tab", None, shift);
+    check(&mut client, "document.activeElement.id === 'field'");
+    // Copy and paste go through the host's clipboard.
+    key(&mut client, "a", None, control);
+    let copied = client
+        .input(InputEvent::KeyDown {
+            key: "c".into(),
+            code: "KeyC".into(),
+            text: None,
+            repeat: false,
+            modifiers: control,
+        })
+        .unwrap();
+    assert_eq!(copied.clipboard.as_deref(), Some("x"));
+    key(&mut client, "End", None, NONE);
+    send(
+        &mut client,
+        InputEvent::Paste {
+            text: "y\nz".into(),
+        },
+    );
+    check(&mut client, "field.value === 'xy z'");
+    // Arrow keys in a select skip disabled options.
+    check(
+        &mut client,
+        "(document.getElementById('pick').focus(), document.activeElement.id === 'pick')",
+    );
+    key(&mut client, "ArrowDown", None, NONE);
+    check(
+        &mut client,
+        "document.getElementById('pick').value === 'three'",
+    );
+    check(&mut client, "(field.focus(), true)");
+    // Clicking elsewhere unfocuses; a change fires only after a new edit.
+    check(&mut client, "(log.length = 0, true)");
+    click(&mut client, 300., 250.);
+    check(
+        &mut client,
+        "document.activeElement === document.body && log.join() === 'blur:field'",
+    );
+    client.close().unwrap();
+}
+
+#[test]
+fn pages_scroll_themselves_from_wheel_keys_script_and_fragments() {
+    let mut client = open();
+    let wheel = |client: &mut ScriptClient, dy: f32| {
+        send(
+            client,
+            InputEvent::Wheel {
+                x: 300.,
+                y: 250.,
+                dx: 0.,
+                dy,
+                modifiers: NONE,
+            },
+        )
+    };
+    wheel(&mut client, 120.);
+    assert_eq!(client.scroll_y(), 120.);
+    advance(&mut client);
+    check(&mut client, "scrollY === 120 && scrolls === 1");
+    // Scrolling never leaves the scroll range (3000 - 300).
+    wheel(&mut client, 10_000.);
+    assert_eq!(client.scroll_y(), 2700.);
+    wheel(&mut client, -10_000.);
+    assert_eq!(client.scroll_y(), 0.);
+    // Keyboard scrolling when no field has focus.
+    key(&mut client, "End", None, NONE);
+    assert_eq!(client.scroll_y(), 2700.);
+    key(&mut client, "Home", None, NONE);
+    assert_eq!(client.scroll_y(), 0.);
+    // Script scrolling.
+    check(
+        &mut client,
+        "(scrollTo(0, 400), scrollBy({top: 50}), scrollY === 450)",
+    );
+    advance(&mut client);
+    assert_eq!(client.scroll_y(), 450.);
+    // Frames and hit tests follow the page's offset.
+    let frame = client
+        .paint(ScriptViewport {
+            scroll_y: client.scroll_y(),
+            ..view()
+        })
+        .unwrap();
+    assert_eq!(frame.scroll_y, 450.);
+    assert_eq!(frame.title, "Input test");
+    // A fragment link scrolls to its target without a navigation.
+    check(&mut client, "(scrollTo(0, 0), true)");
+    advance(&mut client);
+    click(&mut client, 110., 160.);
+    assert_eq!(client.scroll_y(), 1200.);
+    assert!(client.take_navigation().is_none());
+    check(&mut client, "location.hash === '#target'");
+    client.close().unwrap();
+}
+
+const SCROLLERS: &str = r##"<!doctype html><style>
+body { margin: 0; height: 3000px }
+#list { position: absolute; left: 0; top: 0; width: 200px; height: 100px; overflow: auto }
+#list div { height: 50px }
+#hidden { position: absolute; left: 250px; top: 0; width: 100px; height: 100px; overflow: hidden }
+#hidden div { height: 300px; background: rgb(200, 0, 0) }
+</style>
+<div id=list><div id=a style="background: rgb(200, 0, 0)"></div><div id=b style="background: rgb(0, 200, 0)"></div>
+<div id=c style="background: rgb(0, 0, 200)"></div><div id=d></div><div id=e></div></div>
+<div id=hidden><div></div><div id=deep style="background: rgb(0, 0, 200)"></div></div>
+<script>
+  window.log = [];
+  window.listScrolls = 0;
+  list.addEventListener('scroll', e => listScrolls += e.isTrusted && !e.bubbles ? 1 : 100);
+  window.scrolls = 0;
+  addEventListener('scroll', () => scrolls++);
+</script>"##;
+
+#[test]
+fn scroll_containers_scroll_paint_and_hit_test_their_content() {
+    let mut client = open_page(SCROLLERS);
+    let wheel = |client: &mut ScriptClient, x: f32, dy: f32| {
+        send(
+            client,
+            InputEvent::Wheel {
+                x,
+                y: 50.,
+                dx: 0.,
+                dy,
+                modifiers: NONE,
+            },
+        )
+    };
+    assert_eq!(pixel(&mut client, 50, 25), [200, 0, 0]);
+    // A thumb at the list's right edge shows it scrolls (overflow: hidden
+    // shows none).
+    assert_ne!(pixel(&mut client, 195, 10), [200, 0, 0]);
+    assert_eq!(pixel(&mut client, 195, 90), [0, 200, 0]);
+    assert_eq!(pixel(&mut client, 345, 10), [200, 0, 0]);
+    // The wheel scrolls the innermost scroll container under the pointer.
+    wheel(&mut client, 50., 60.);
+    assert_eq!(client.scroll_y(), 0.);
+    advance(&mut client);
+    check(
+        &mut client,
+        "list.scrollTop === 60 && listScrolls === 1 && scrolls === 0",
+    );
+    // Its content paints, hit tests and reports geometry moved by the offset.
+    assert_eq!(pixel(&mut client, 50, 25), [0, 200, 0]);
+    check(
+        &mut client,
+        "document.elementFromPoint(50, 25) === b && b.getBoundingClientRect().top === -10",
+    );
+    // At the end of its range the viewport takes the scroll, and back.
+    wheel(&mut client, 50., 1000.);
+    check(&mut client, "list.scrollTop === 150");
+    // The thumb moved to the end of its track.
+    assert_ne!(pixel(&mut client, 195, 90), [255, 255, 255]);
+    assert_eq!(pixel(&mut client, 195, 10), [255, 255, 255]);
+    wheel(&mut client, 50., 30.);
+    assert_eq!(client.scroll_y(), 30.);
+    // (The list is under the pointer again once the page is back at the top.)
+    wheel(&mut client, 50., -30.);
+    check(&mut client, "list.scrollTop === 120 && scrollY === 30");
+    wheel(&mut client, 50., -10_000.);
+    check(&mut client, "list.scrollTop === 0 && scrollY === 30");
+    wheel(&mut client, 50., -10_000.);
+    assert_eq!(client.scroll_y(), 0.);
+    // overflow: hidden scrolls for script only.
+    wheel(&mut client, 300., 50.);
+    check(&mut client, "hidden.scrollTop === 0 && scrollY === 50");
+    check(
+        &mut client,
+        "(scrollTo(0, 0), hidden.scrollTop = 1000, hidden.scrollTop === 500)",
+    );
+    advance(&mut client);
+    check(
+        &mut client,
+        "(hidden.scrollTop = 350, hidden.scrollLeft === 0)",
+    );
+    assert_eq!(pixel(&mut client, 300, 25), [0, 0, 200]);
+    // scrollIntoView scrolls each container around the element.
+    check(
+        &mut client,
+        "(deep.scrollIntoView(), e.scrollIntoView({block: 'end'}), hidden.scrollTop === 300 && list.scrollTop === 150)",
+    );
+    check(
+        &mut client,
+        "(a.scrollIntoView({block: 'nearest'}), list.scrollTop === 0)",
+    );
+    // Scrolling keys move the container last pressed.
+    click(&mut client, 50., 50.);
+    key(&mut client, "ArrowDown", None, NONE);
+    check(&mut client, "list.scrollTop === 40 && scrollY === 0");
+    key(&mut client, "End", None, NONE);
+    check(&mut client, "list.scrollTop === 150 && scrollY === 0");
+    client.close().unwrap();
+}
