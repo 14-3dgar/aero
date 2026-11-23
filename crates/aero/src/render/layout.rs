@@ -4593,29 +4593,50 @@ fn push_decoration_line(
     use aero_style::TextDecorationStyle as S;
     let t = rect.height;
     let (start, end) = (rect.x, rect.x + rect.width);
+    if !(start.is_finite() && end.is_finite() && t.is_finite()) {
+        return;
+    }
+    // Patterns stop after this many pieces; a longer line (wider than any
+    // screen even at 1 px dots) continues solid. Stepping an f32 position by
+    // the period would also stall once it is too large for the step to register.
+    const MAX_PIECES: f32 = 20_000.;
+    let pattern_end = |period: f32| end.min(start + period * MAX_PIECES);
     let mut segments = |on: f32, period: f32, y: f32, height: f32| {
-        if !period.is_finite() {
+        let solid_from = if period.is_finite() && period > 0. {
+            let stop = pattern_end(period);
+            let first = (start / period).floor();
+            for i in 0..MAX_PIECES as u32 + 1 {
+                let x = (first + i as f32) * period;
+                if x >= stop {
+                    break;
+                }
+                let (a, b) = (x.max(start), (x + on).min(stop));
+                if b > a {
+                    out.push(DisplayItem::Rect {
+                        rect: Rect {
+                            x: a,
+                            y,
+                            width: b - a,
+                            height,
+                        },
+                        color,
+                    });
+                }
+            }
+            stop
+        } else {
+            start
+        };
+        if solid_from < end {
             out.push(DisplayItem::Rect {
-                rect: Rect { y, height, ..rect },
+                rect: Rect {
+                    x: solid_from,
+                    y,
+                    width: end - solid_from,
+                    height,
+                },
                 color,
             });
-            return;
-        }
-        let mut x = (start / period).floor() * period;
-        while x < end {
-            let (a, b) = (x.max(start), (x + on).min(end));
-            if b > a {
-                out.push(DisplayItem::Rect {
-                    rect: Rect {
-                        x: a,
-                        y,
-                        width: b - a,
-                        height,
-                    },
-                    color,
-                });
-            }
-            x += period;
         }
     };
     match style {
@@ -4629,8 +4650,13 @@ fn push_decoration_line(
         S::Wavy => {
             // A sine wave sampled every pixel, amplitude and wavelength scaled by thickness.
             let (amplitude, wavelength) = (t, 6. * t.max(1.));
-            let mut x = start.floor();
-            while x < end {
+            let stop = pattern_end(1.);
+            let first = start.floor();
+            for i in 0..MAX_PIECES as u32 + 1 {
+                let x = first + i as f32;
+                if x >= stop {
+                    break;
+                }
                 let phase = x / wavelength * std::f32::consts::TAU;
                 out.push(DisplayItem::Rect {
                     rect: Rect {
@@ -4641,7 +4667,16 @@ fn push_decoration_line(
                     },
                     color,
                 });
-                x += 1.;
+            }
+            if stop < end {
+                out.push(DisplayItem::Rect {
+                    rect: Rect {
+                        x: stop,
+                        width: end - stop,
+                        ..rect
+                    },
+                    color,
+                });
             }
         }
     }

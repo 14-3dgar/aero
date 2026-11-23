@@ -126,6 +126,13 @@ fn expand_tracks(
     (tracks, names)
 }
 
+/// Placement limits beyond those of the computed values (±10000 lines): items
+/// start within the first 20000 tracks and span at most 1000, so a handful of
+/// `span 2000000000` items cannot make placement or track sizing allocate for
+/// billions of tracks.
+const MAX_LINE_INDEX: usize = 2 * aero_style::grid::MAX_GRID_LINES as usize;
+const MAX_SPAN: usize = 1000;
+
 /// Resolves a start/end pair on one axis (§8.3).
 fn resolve_lines(
     start: &GridLine,
@@ -154,10 +161,11 @@ fn resolve_lines(
             GridLine::Ident(name) => area_line(name, is_start),
             _ => None,
         }
+        .map(|index| index.min(MAX_LINE_INDEX))
     };
     let span_of = |l: &GridLine| {
         if let GridLine::Span(n, _) = l {
-            Some(*n as usize)
+            Some((*n as usize).min(MAX_SPAN))
         } else {
             None
         }
@@ -165,11 +173,11 @@ fn resolve_lines(
     match (line(start, true), line(end, false)) {
         (Some(s), Some(e)) if e > s => Placement {
             start: Some(s),
-            span: e - s,
+            span: (e - s).min(MAX_SPAN),
         },
         (Some(s), Some(e)) if e < s => Placement {
             start: Some(e),
-            span: s - e,
+            span: (s - e).min(MAX_SPAN),
         },
         (Some(s), _) => Placement {
             start: Some(s),
@@ -189,33 +197,54 @@ fn resolve_lines(
     }
 }
 
+/// Placed grid areas: for each major-axis track, the occupied minor-axis tracks
+/// as sorted, disjoint `[start, end)` ranges. Memory and time grow with the
+/// number of items and their major spans, not with how far out they are placed.
 struct Occupancy {
-    cells: Vec<Vec<bool>>,
+    lines: Vec<Vec<(usize, usize)>>,
     columns: usize,
 }
 
 impl Occupancy {
+    /// The end of an occupied range that overlaps the area, if any: no area of
+    /// the same rows starting before it fits.
+    fn blocker(&self, row: usize, col: usize, rows: usize, cols: usize) -> Option<usize> {
+        let end = col + cols;
+        for line in self.lines.iter().skip(row).take(rows) {
+            let i = line.partition_point(|&(_, e)| e <= col);
+            if let Some(&(s, e)) = line.get(i)
+                && s < end
+            {
+                return Some(e);
+            }
+        }
+        None
+    }
     fn free(&self, row: usize, col: usize, rows: usize, cols: usize) -> bool {
-        (row..row + rows).all(|r| {
-            (col..col + cols).all(|c| {
-                !self
-                    .cells
-                    .get(r)
-                    .is_some_and(|line| line.get(c).copied().unwrap_or(false))
-            })
-        })
+        self.blocker(row, col, rows, cols).is_none()
+    }
+    /// The first column at or after `col` where the area fits in `row`.
+    fn first_fit(&self, row: usize, mut col: usize, rows: usize, cols: usize) -> usize {
+        while let Some(end) = self.blocker(row, col, rows, cols) {
+            col = end;
+        }
+        col
     }
     fn mark(&mut self, row: usize, col: usize, rows: usize, cols: usize) {
-        for r in row..row + rows {
-            if self.cells.len() <= r {
-                self.cells.resize(r + 1, Vec::new());
+        if self.lines.len() < row + rows {
+            self.lines.resize(row + rows, Vec::new());
+        }
+        let (mut start, mut end) = (col, col + cols);
+        for line in &mut self.lines[row..row + rows] {
+            // Merge with the ranges it overlaps or touches.
+            let first = line.partition_point(|&(_, e)| e < start);
+            let last = line.partition_point(|&(s, _)| s <= end);
+            if first < last {
+                start = start.min(line[first].0);
+                end = end.max(line[last - 1].1);
             }
-            if self.cells[r].len() < col + cols {
-                self.cells[r].resize(col + cols, false);
-            }
-            for slot in &mut self.cells[r][col..col + cols] {
-                *slot = true;
-            }
+            line.splice(first..last, [(start, end)]);
+            (start, end) = (col, col + cols);
         }
         self.columns = self.columns.max(col + cols);
     }
@@ -562,7 +591,7 @@ impl<'a> Layout<'a> {
         let areas = &s.grid_template_areas;
         let column_flow = s.grid_auto_flow.column;
         let mut occupancy = Occupancy {
-            cells: Vec::new(),
+            lines: Vec::new(),
             columns: cols.explicit,
         };
         let mut items = Vec::new();
@@ -666,12 +695,7 @@ impl<'a> Layout<'a> {
         for (item, major, minor) in pending {
             let width = minor_count(&occupancy).max(minor.span).max(1);
             let (r, c) = match (major.start, minor.start) {
-                (Some(r), None) => {
-                    let c = (0..)
-                        .find(|&c| occupancy.free(r, c, major.span, minor.span))
-                        .unwrap_or(0);
-                    (r, c)
-                }
+                (Some(r), None) => (r, occupancy.first_fit(r, 0, major.span, minor.span)),
                 (None, Some(c)) => {
                     let mut r = if c < cursor_c { cursor_r + 1 } else { cursor_r };
                     if s.grid_auto_flow.dense {
@@ -694,10 +718,10 @@ impl<'a> Layout<'a> {
                             c = 0;
                             continue;
                         }
-                        if occupancy.free(r, c, major.span, minor.span) {
-                            break;
+                        match occupancy.blocker(r, c, major.span, minor.span) {
+                            None => break,
+                            Some(end) => c = end,
                         }
-                        c += 1;
                     }
                     (r, c)
                 }
@@ -707,7 +731,7 @@ impl<'a> Layout<'a> {
             cursor_c = c + minor.span;
             items.push((item, r, c, major.span, minor.span));
         }
-        let major_count = occupancy.cells.len();
+        let major_count = occupancy.lines.len();
         let mut row_count = 0;
         let mut col_count = 0;
         let placed = items

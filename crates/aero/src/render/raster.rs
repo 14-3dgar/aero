@@ -16,7 +16,15 @@ struct Canvas {
     /// Painted area of each layer, parallel to `layers`, so filters and compositing
     /// only touch it instead of the whole viewport.
     bounds: Vec<Bounds>,
+    /// Groups pushed beyond [`MAX_LAYERS`], painted straight into the innermost
+    /// layer (their opacity, transform or filter is dropped).
+    flattened: usize,
 }
+
+/// Most offscreen layers (opacity, transform and filter groups) open at once.
+/// Each is a full-canvas f32 buffer (12.8 MB at 1000×800), so deeper groups
+/// paint directly instead of nesting further.
+const MAX_LAYERS: usize = 16;
 
 /// A pixel rectangle `[x0, y0, x1, y1)`; empty when `x0 >= x1`.
 #[derive(Clone, Copy)]
@@ -92,7 +100,17 @@ impl Canvas {
             layers: vec![(layer_buffer(width * height, [1.; 4]), 1., None)],
             filters: vec![None],
             bounds: vec![Bounds([0, 0, width, height])],
+            flattened: 0,
         }
+    }
+
+    /// Whether another layer may be pushed; otherwise the group is flattened.
+    fn layer_room(&mut self) -> bool {
+        if self.flattened > 0 || self.layers.len() > MAX_LAYERS {
+            self.flattened += 1;
+            return false;
+        }
+        true
     }
 
     /// Source-over with `color` at `coverage` (0..1).
@@ -145,6 +163,9 @@ impl Canvas {
     }
 
     fn push_layer(&mut self, opacity: f32) {
+        if !self.layer_room() {
+            return;
+        }
         self.layers.push((
             layer_buffer(self.width * self.height, [0.; 4]),
             opacity,
@@ -155,6 +176,9 @@ impl Canvas {
     }
 
     fn push_transform(&mut self, matrix: [f32; 6]) {
+        if !self.layer_room() {
+            return;
+        }
         self.layers.push((
             layer_buffer(self.width * self.height, [0.; 4]),
             1.,
@@ -165,6 +189,9 @@ impl Canvas {
     }
 
     fn push_filter(&mut self, filters: Vec<super::FilterOp>) {
+        if !self.layer_room() {
+            return;
+        }
         self.layers
             .push((layer_buffer(self.width * self.height, [0.; 4]), 1., None));
         self.filters.push(Some(filters));
@@ -172,6 +199,10 @@ impl Canvas {
     }
 
     fn pop_layer(&mut self) {
+        if self.flattened > 0 {
+            self.flattened -= 1;
+            return;
+        }
         if self.layers.len() < 2 {
             return;
         }
@@ -1511,6 +1542,48 @@ mod tests {
             width: 100,
             images: Vec::new(),
         }
+    }
+
+    /// Groups nested past `MAX_LAYERS` paint into the innermost layer instead of
+    /// allocating a canvas-sized buffer per level, and pops stay balanced.
+    #[test]
+    fn layer_nesting_is_bounded() {
+        let mut canvas = Canvas::new(8, 8);
+        for i in 0..300 {
+            match i % 3 {
+                0 => canvas.push_layer(0.5),
+                1 => canvas.push_transform([1., 0., 0., 1., 0., 0.]),
+                _ => canvas.push_filter(Vec::new()),
+            }
+            assert!(canvas.layers.len() <= MAX_LAYERS + 1);
+        }
+        canvas.fill_rect(0, 0, 8, 8, [0, 0, 0, 255]);
+        for _ in 0..300 {
+            canvas.pop_layer();
+        }
+        assert_eq!(canvas.layers.len(), 1);
+        assert_eq!(canvas.flattened, 0);
+        // The flattened groups' content still reaches the base layer, faded by
+        // the layers that were kept.
+        let image = canvas.into_image();
+        assert!(image.pixels().all(|p| p.0[0] < 255));
+        let mut items = Vec::new();
+        for _ in 0..100 {
+            items.push(DisplayItem::PushOpacity { opacity: 0.99 });
+        }
+        items.push(DisplayItem::Rect {
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: 10.,
+                height: 10.,
+            },
+            color: [0, 0, 0, 255],
+        });
+        items.extend((0..100).map(|_| DisplayItem::PopOpacity));
+        let image = rasterize(&list(items), 100, 0.).unwrap();
+        assert!(image.get_pixel(5, 5).0[0] < 255);
+        assert_eq!(image.get_pixel(50, 50).0, [255, 255, 255, 255]);
     }
 
     /// Images decode on first paint: one scrolled out of view is never decoded, and

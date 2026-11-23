@@ -1784,4 +1784,87 @@ mod tests {
             assert!((10. ..16.).contains(&top), "{word} at {top}");
         }
     }
+
+    /// Lays out and paints `html` at 800×600, checking that every position in the
+    /// display list is finite (the renderer process sends it as JSON, which has no
+    /// infinities) and that it took well under the time a hang would.
+    fn render_hostile(html: &str) -> DisplayList {
+        let started = std::time::Instant::now();
+        let d = parse(html.as_bytes()).unwrap();
+        let list = layout_viewport(&d, 800, 600).unwrap();
+        let json = serde_json::to_string(&list).unwrap();
+        let back: Result<DisplayList, _> = serde_json::from_str(&json);
+        assert!(back.is_ok(), "non-finite value in display list: {back:?}");
+        rasterize(&list, 600, 0.).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        list
+    }
+    #[test]
+    fn huge_and_infinite_lengths_render_finitely() {
+        let cases = [
+            ".a{width:1e39px;height:1e39px;margin-left:-1e39px;padding:1e39px}",
+            ".a{font-size:1e39px}",
+            ".a{font-size:1e7px;line-height:1e38}",
+            ".a{transform:matrix(1e39,0,0,1e39,0,0)}",
+            ".a{transform:scale(1e30) rotate(1e30deg)}",
+            ".f{display:flex}.f>div{flex:1e39 1e39 0}",
+            ".a{border:1e9px solid red;outline:1e9px solid red;border-radius:1e38px}",
+            ".a{box-shadow:0 0 1e9px 1e9px red;text-shadow:0 0 1e9px red}",
+            ".a{filter:blur(1e9px) drop-shadow(1e9px 1e9px 1e9px red)}",
+            ".a{letter-spacing:1e30px;word-spacing:1e30px;text-indent:1e38px}",
+            ".a{aspect-ratio:1e30/1e-30;width:100px}",
+            ".a{position:absolute;top:1e38px;left:-1e38px;width:calc(1e39px - 1e39px)}",
+            ".a{-webkit-text-stroke:1e9px red;text-decoration:underline;\
+               text-decoration-thickness:1e9px;text-underline-offset:1e9px}",
+            ".a{white-space:pre;tab-size:2000000000}",
+            ".a{column-count:2000000000;column-width:1px;column-gap:1e39px}",
+            ".a{background:linear-gradient(red,blue);background-size:1e-30px 1e-30px;\
+               background-position:1e39px 1e39px}",
+            ".a{background:repeating-linear-gradient(red 0,blue 1e-30px);height:100px}",
+        ];
+        for css in cases {
+            render_hostile(&format!(
+                "<style>{css}</style><div class=f><div class=a>Hello\tworld <u>under</u></div><div>b</div></div>"
+            ));
+        }
+    }
+    #[test]
+    fn dotted_and_wavy_lines_far_out_end() {
+        for style in ["dotted", "dashed", "wavy"] {
+            let list = render_hostile(&format!(
+                "<style>u{{text-decoration:underline {style};letter-spacing:2e7px}}</style><u>Hello world</u>"
+            ));
+            assert!(list.items.len() < 200_000, "{style}: {}", list.items.len());
+        }
+    }
+    #[test]
+    fn huge_grid_lines_and_spans_place_quickly() {
+        render_hostile(
+            "<style>.g{display:grid;grid-template-columns:repeat(2000000000,1px)}\
+             .s{grid-row:span 2000000000;grid-column:span 2000000000}\
+             .l{grid-row:2000000000;grid-column:-2000000000 / 2000000000}</style>\
+             <div class=g><div class=s>a</div><div class=l>b</div><div class=s>c</div><div>d</div></div>",
+        );
+        let items = "<div class=s>x</div>".repeat(200);
+        render_hostile(&format!(
+            "<style>.g{{display:grid;grid-auto-flow:dense}} .s{{grid-row:span 1000;grid-column:span 1000}}</style>\
+             <div class=g>{items}</div>"
+        ));
+    }
+    #[test]
+    fn deeply_nested_effects_render() {
+        for css in [
+            "div{opacity:.9}",
+            "div{transform:translateX(1px)}",
+            "div{filter:blur(1px)}",
+        ] {
+            let html = format!(
+                "<style>{css}</style>{}x{}",
+                "<div>".repeat(200),
+                "</div>".repeat(200)
+            );
+            render_hostile(&html);
+        }
+    }
 }
