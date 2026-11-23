@@ -422,6 +422,7 @@ fn commit(document: &mut Document, plan: Vec<Entry>) -> Result<(NodeId, Pairs)> 
                 unreachable!("template owner is an element");
             };
             element.template = Some(cloned);
+            document.mark_template_content(cloned);
         }
         if let Some((owner, data)) = entry.shadow_owner {
             document

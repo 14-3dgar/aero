@@ -192,7 +192,7 @@ impl Browser {
         if let Some(mut current) = self.document_url() {
             current.set_fragment(None);
             if current == without_fragment && target.fragment().is_some() {
-                self.status = "In-page anchors need scripts (aero open --scripts)".into();
+                self.status = "In-page anchors need scripts (run without --no-scripts)".into();
                 return;
             }
         }

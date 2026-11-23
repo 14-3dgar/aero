@@ -21,12 +21,12 @@ Use the pinned Rust toolchain through the wrapper, which also handles editor env
 bash scripts/cargo.sh test --workspace
 bash scripts/cargo.sh run -p aero -- render fixtures/html/styled-article.html --diagnostics
 # Day-to-day: always use this exact profile and feature set so cargo reuses its cache.
-bash scripts/cargo.sh run --profile fast -p aero --features "desktop script" --bin aero -- open fixtures/html/styled-article.html --scripts
+bash scripts/cargo.sh run --profile fast -p aero --features "desktop script" --bin aero -- open fixtures/html/styled-article.html
 bash scripts/cargo.sh run -p aero --features script --bin aero-js-spike
 bash scripts/cargo.sh run -p aero --features script --bin aero-script -- fixtures/script/dom.html --eval fixtures/script/dom.js
 bash scripts/cargo.sh run -p aero --features script --bin aero-script -- fixtures/script/parser.html --output artifacts/parser-script.png
-bash scripts/cargo.sh run -p aero --features "desktop script" --bin aero -- open fixtures/script/interactive.html --scripts
-bash scripts/cargo.sh run -p aero --features "desktop script" --bin aero -- open fixtures/script/external.html --scripts
+bash scripts/cargo.sh run -p aero --features "desktop script" --bin aero -- open fixtures/script/interactive.html
+bash scripts/cargo.sh run -p aero --features "desktop script" --bin aero -- open fixtures/script/external.html
 bash scripts/cargo.sh run -p aero --features script --bin aero-script -- fixtures/script/tree.html --output artifacts/tree-script.png
 bash scripts/cargo.sh run -p aero --features script --bin aero-script -- fixtures/script/observers.html --output artifacts/observers-script.png
 bash scripts/cargo.sh run -p aero --features script --bin aero-script -- fixtures/script/cssom.html --output artifacts/cssom-script.png

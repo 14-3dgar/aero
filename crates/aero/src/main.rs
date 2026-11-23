@@ -27,10 +27,14 @@ enum Action {
     #[cfg(feature = "desktop")]
     Open {
         input: PathBuf,
-        /// Enable experimental retained JavaScript sessions (requires the script feature).
+        /// Run pages without JavaScript (scripts run by default in builds with
+        /// the script feature).
         #[arg(long)]
+        no_scripts: bool,
+        /// Accepted for compatibility: scripts are on by default.
+        #[arg(long, hide = true)]
         scripts: bool,
-        /// Run scripts with the benchmark limits (implies --scripts), e.g.
+        /// Run scripts with the benchmark limits, e.g.
         /// `aero open --benchmark "speedometer/index.html?startAutomatically"`.
         #[arg(long)]
         benchmark: bool,
@@ -144,9 +148,13 @@ fn main() -> Result<()> {
         #[cfg(feature = "desktop")]
         Action::Open {
             input,
+            no_scripts,
             scripts,
             benchmark,
-        } => desktop::open(input, scripts || benchmark, benchmark)?,
+        } => {
+            let scripts = benchmark || scripts || (cfg!(feature = "script") && !no_scripts);
+            desktop::open(input, scripts, benchmark)?
+        }
         #[cfg(feature = "script")]
         Action::ScriptRenderer => {
             aero::script::process::serve_stdio()?;

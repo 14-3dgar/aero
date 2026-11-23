@@ -175,6 +175,8 @@ pub struct Document {
     /// Detached roots `reclaim_detached` could not free because something
     /// named a node in them (see `kept_roots`).
     kept_detached: Vec<NodeId>,
+    /// Contents fragments of template elements (never reclaimed on their own).
+    template_contents: aero_style::FxHashSet<NodeId>,
     /// Slots freed by `reclaim_detached`, reused by `create`.
     free: Vec<u32>,
     /// Streaming parsers building into this document (they hold open
@@ -765,6 +767,12 @@ impl Document {
                     }
                     NodeKind::Text(_) | NodeKind::Comment(_) => {}
                     NodeKind::Fragment if via_host => {}
+                    // A plain fragment left behind (innerHTML parses into
+                    // one); template contents and shadow roots stay.
+                    NodeKind::Fragment
+                        if id == root
+                            && !self.template_contents.contains(&id)
+                            && self.shadow_data(id).is_none() => {}
                     _ => {
                         if id == root {
                             continue 'roots;
@@ -854,6 +862,12 @@ impl Document {
         }
     }
 
+    /// Records `fragment` as a template's contents (set after creation).
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) fn mark_template_content(&mut self, fragment: NodeId) {
+        self.template_contents.insert(fragment);
+    }
+
     /// Live nodes of the arena (slots minus freed ones), what node budgets
     /// count.
     pub fn live_len(&self) -> usize {
@@ -872,6 +886,7 @@ impl Document {
         }
         self.owners.remove(&id);
         self.scroll_offsets.remove(&id);
+        self.template_contents.remove(&id);
         self.forget_shadow_state(id);
         #[cfg(feature = "script")]
         self.disabled_styles.remove(&id);
@@ -1051,6 +1066,7 @@ impl Document {
             summary_blocks: Vec::new(),
             detached: Vec::new(),
             kept_detached: Vec::new(),
+            template_contents: Default::default(),
             free: Vec::new(),
             parsers: 0,
             render_gen: std::sync::atomic::AtomicU32::new(1),
@@ -1155,6 +1171,10 @@ impl Document {
         #[cfg(feature = "script")]
         let frame = matches!(&kind, NodeKind::Element(element)
             if &*element.name.local == "iframe" && element.name.ns == html5ever::ns!(html));
+        let template_content = match &kind {
+            NodeKind::Element(element) => element.template,
+            _ => None,
+        };
         let reused = self.free.pop();
         let index =
             reused.unwrap_or_else(|| u32::try_from(self.slots.len()).expect("DOM arena exhausted"));
@@ -1213,6 +1233,9 @@ impl Document {
         if frame {
             self.script_state.frames.elements.push(id);
             self.script_state.frames.dirty = true;
+        }
+        if let Some(content) = template_content {
+            self.template_contents.insert(content);
         }
         // A node never inserted anywhere is a detached root too.
         #[cfg(feature = "script")]

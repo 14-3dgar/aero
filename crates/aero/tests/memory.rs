@@ -58,7 +58,7 @@ fn detached_nodes_script_dropped_are_freed() {
           const box = document.createElement('section');
           for (let i = 0; i < 400; i++) {
             const p = document.createElement('p');
-            p.textContent = 'x';
+            p.innerHTML = '<i>x</i>';
             p.expando = i;
             box.appendChild(p);
           }
