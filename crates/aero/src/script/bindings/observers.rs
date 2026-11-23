@@ -107,7 +107,7 @@ unsafe fn numbers(
             }
         }
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 fn handle(args: &CallArgs, index: u32) -> anyhow::Result<Option<u32>> {

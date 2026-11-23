@@ -549,6 +549,10 @@ impl ScriptEngine {
             let mut closed = false;
             let mut reported = 0;
             while stage != LoadStage::Complete && !execution.expired() {
+                anyhow::ensure!(
+                    !host::poisoned(),
+                    "the page session ended after an internal error"
+                );
                 let step = match stage {
                     LoadStage::Parser => next_source(SourcePhase::Parser)?,
                     LoadStage::Parsed => {

@@ -649,7 +649,7 @@ unsafe fn loop_native(
             }
         }
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 macro_rules! loop_native {
@@ -784,7 +784,7 @@ pub(super) unsafe extern "C" fn init(raw: *mut RawJSContext, argc: u32, vp: *mut
         args.rval().set(UndefinedValue());
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// `clone(value)`: a structured clone within this agent (no transfer).
@@ -813,7 +813,7 @@ pub(super) unsafe extern "C" fn structured_clone(
         args.rval().set(clone.get());
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// `origin(url?)`: the serialized origin of the document, or of an absolute
@@ -850,7 +850,7 @@ pub(super) unsafe extern "C" fn origin(raw: *mut RawJSContext, argc: u32, vp: *m
         args.rval().set(StringValue(&*string));
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 #[cfg(test)]

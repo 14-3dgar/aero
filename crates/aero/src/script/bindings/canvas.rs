@@ -209,7 +209,7 @@ unsafe fn run(
             Err(error) => throw(&mut cx, &error, false),
         }
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 macro_rules! canvas_native {

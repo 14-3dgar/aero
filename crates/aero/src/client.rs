@@ -206,6 +206,13 @@ impl RendererKiller {
             let _ = child.kill();
         }
     }
+    /// Whether the renderer process has exited (crashed, ran out of memory,
+    /// was killed). Reaps it when it has.
+    pub fn exited(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|mut child| child.try_wait().is_ok_and(|status| status.is_some()))
+    }
 }
 
 impl<Response> Drop for ProcessClient<Response> {

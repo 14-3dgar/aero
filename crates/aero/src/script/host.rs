@@ -247,6 +247,7 @@ impl AgentGuard {
             // The runtime is shared by the session and borrowed by the driver
             // for the whole run, so a second agent cannot start on this thread.
             debug_assert!(agent.is_none(), "one agent per session thread");
+            POISONED.with(|poisoned| poisoned.set(false));
             *agent = Some(Agent::new(document, view, allow_async, limits));
             Ok(Self)
         })
@@ -255,7 +256,8 @@ impl AgentGuard {
 impl Drop for AgentGuard {
     fn drop(&mut self) {
         AGENT.with(|slot| {
-            if let Some(agent) = slot.borrow_mut().take() {
+            let taken = slot.try_borrow_mut().ok().and_then(|mut slot| slot.take());
+            if let Some(agent) = taken {
                 // Registrations/records belong to the realms, not to the DOM
                 // snapshot returned after their callbacks and wrappers are gone.
                 for entry in agent.docs.iter().flatten() {
@@ -270,8 +272,12 @@ impl Drop for AgentGuard {
 /// Counts one more external script of a realm's document against the limit.
 pub(super) fn reserve_external(realm: usize) -> anyhow::Result<()> {
     AGENT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let agent = slot.as_mut().expect("active script agent");
+        let mut slot = slot
+            .try_borrow_mut()
+            .map_err(|_| anyhow::anyhow!("reentrant DOM borrow"))?;
+        let agent = slot
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no active document"))?;
         let limit = agent.limits.script_resources;
         let entry = agent.entry_mut(realm)?;
         anyhow::ensure!(
@@ -285,7 +291,11 @@ pub(super) fn reserve_external(realm: usize) -> anyhow::Result<()> {
 /// The active agent's limits; the defaults when no agent is installed.
 pub(super) fn limits() -> super::ScriptLimits {
     AGENT
-        .with(|slot| slot.borrow().as_ref().map(|agent| agent.limits))
+        .with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|agent| agent.limits))
+        })
         .unwrap_or_default()
 }
 /// The top-level document URL, used to name inline script sources.
@@ -296,7 +306,7 @@ pub(super) fn document_url() -> String {
 pub(super) fn realm_url(realm: usize) -> String {
     AGENT
         .with(|slot| {
-            let slot = slot.borrow();
+            let slot = slot.try_borrow().ok()?;
             let entry = slot.as_ref()?.docs.get(realm)?.as_ref()?;
             entry.url()
         })
@@ -313,7 +323,7 @@ pub(super) fn is_local_document_url(url: &str) -> bool {
 pub(super) fn origin_url(mut realm: usize) -> String {
     AGENT
         .with(|slot| {
-            let slot = slot.borrow();
+            let slot = slot.try_borrow().ok()?;
             let agent = slot.as_ref()?;
             loop {
                 let entry = agent.docs.get(realm)?.as_ref()?;
@@ -374,7 +384,8 @@ pub(super) fn script_handle(node: NodeId) -> anyhow::Result<u32> {
 /// top-level document's first).
 pub(super) fn take_external() -> Option<super::loading::ExternalRequest> {
     AGENT.with(|slot| {
-        slot.borrow_mut()
+        slot.try_borrow_mut()
+            .ok()?
             .as_mut()?
             .docs
             .iter_mut()
@@ -391,7 +402,9 @@ pub(super) fn node_realm(node: NodeId) -> Option<usize> {
 /// top-level document's.
 pub(super) fn set_current_script(node: Option<NodeId>) {
     AGENT.with(|slot| {
-        let mut slot = slot.borrow_mut();
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return;
+        };
         let Some(agent) = slot.as_mut() else {
             return;
         };
@@ -412,9 +425,12 @@ pub(super) fn set_current_script(node: Option<NodeId>) {
 
 pub(super) fn take_reported_errors() -> Vec<String> {
     AGENT.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .map(|agent| std::mem::take(&mut agent.reported_errors))
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| {
+                slot.as_mut()
+                    .map(|agent| std::mem::take(&mut agent.reported_errors))
+            })
             .unwrap_or_default()
     })
 }
@@ -425,7 +441,9 @@ pub(super) fn update_render_view(
     // Reject malformed frame metadata before changing any retained script state.
     crate::protocol::validate_request(request)?;
     AGENT.with(|slot| {
-        let slot = slot.borrow();
+        let slot = slot
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("reentrant DOM borrow"))?;
         let agent = slot
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
@@ -504,7 +522,9 @@ pub(super) fn hit_test(x: f32, y: f32) -> anyhow::Result<Option<NodeId>> {
 
 pub(super) fn update_viewport(viewport: super::ScriptViewport) -> anyhow::Result<()> {
     AGENT.with(|slot| {
-        let slot = slot.borrow();
+        let slot = slot
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("reentrant DOM borrow"))?;
         let agent = slot
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
@@ -514,7 +534,9 @@ pub(super) fn update_viewport(viewport: super::ScriptViewport) -> anyhow::Result
 
 pub(super) fn mark_parser_progress() {
     AGENT.with(|slot| {
-        if let Some(agent) = slot.borrow_mut().as_mut() {
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(agent) = slot.as_mut()
+        {
             agent.revision = agent.revision.saturating_add(1);
             // The parser attaches declarative shadow roots without a version
             // change (`attach_shadow_fragment`), and the caller does not name
@@ -537,22 +559,28 @@ pub(super) fn mark_parser_progress() {
 
 pub(super) fn revision() -> u64 {
     AGENT.with(|slot| {
-        slot.borrow().as_ref().map_or(0, |agent| {
-            // Approved CSS/viewport inputs can change pixels without a DOM mutation.
-            let views: u64 = agent
-                .docs
-                .iter()
-                .flatten()
-                .map(|entry| entry.view.borrow().generation)
-                .fold(0, u64::saturating_add);
-            agent.revision.saturating_add(views)
-        })
+        slot.try_borrow()
+            .ok()
+            .as_ref()
+            .and_then(|slot| slot.as_ref())
+            .map_or(0, |agent| {
+                // Approved CSS/viewport inputs can change pixels without a DOM mutation.
+                let views: u64 = agent
+                    .docs
+                    .iter()
+                    .flatten()
+                    .map(|entry| entry.view.borrow().generation)
+                    .fold(0, u64::saturating_add);
+                agent.revision.saturating_add(views)
+            })
     })
 }
 
 pub(super) fn input_handle(node: NodeId) -> anyhow::Result<u32> {
     AGENT.with(|slot| {
-        let mut slot = slot.borrow_mut();
+        let mut slot = slot
+            .try_borrow_mut()
+            .map_err(|_| anyhow::anyhow!("reentrant DOM borrow"))?;
         let agent = slot
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
@@ -566,14 +594,16 @@ pub(super) fn input_handle(node: NodeId) -> anyhow::Result<u32> {
 }
 pub(super) fn take_navigation() -> Option<String> {
     AGENT.with(|slot| {
-        slot.borrow_mut()
+        slot.try_borrow_mut()
+            .ok()?
             .as_mut()
             .and_then(|agent| agent.navigation.take())
     })
 }
 pub(super) fn take_clipboard() -> Option<String> {
     AGENT.with(|slot| {
-        slot.borrow_mut()
+        slot.try_borrow_mut()
+            .ok()?
             .as_mut()
             .and_then(|agent| agent.clipboard.take())
     })
@@ -581,16 +611,19 @@ pub(super) fn take_clipboard() -> Option<String> {
 /// The top-level document's scroll offset (0 without a document).
 pub(super) fn scroll_y() -> f32 {
     AGENT.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map_or(0., |agent| agent.top().view.borrow().inputs.scroll_y)
+        slot.try_borrow().ok().map_or(0., |slot| {
+            slot.as_ref()
+                .map_or(0., |agent| agent.top().view.borrow().inputs.scroll_y)
+        })
     })
 }
 /// The top-level document's title: its first `<title>` element's text with
 /// whitespace collapsed.
 pub(super) fn title() -> String {
     AGENT.with(|slot| {
-        let slot = slot.borrow();
+        let Ok(slot) = slot.try_borrow() else {
+            return String::new();
+        };
         let Some(document) = slot
             .as_ref()
             .and_then(|agent| agent.top().document.try_borrow().ok())
@@ -611,7 +644,8 @@ pub(super) fn title() -> String {
 }
 pub(super) fn take_input_result() -> Option<bool> {
     AGENT.with(|slot| {
-        slot.borrow_mut()
+        slot.try_borrow_mut()
+            .ok()?
             .as_mut()
             .and_then(|agent| agent.input_result.take())
     })
@@ -685,8 +719,32 @@ pub(super) fn update_rendering() {
     });
 }
 
+thread_local! {
+    /// Set when Rust code panicked inside a native: the agent's state may be
+    /// half-changed, so no native runs on it any more and the session ends.
+    static POISONED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The `catch_unwind` fallback of every native: marks the session poisoned
+/// and stops the running script (a native returning false with no pending
+/// exception is an uncatchable termination).
+pub(crate) fn native_panicked(_: Box<dyn std::any::Any + Send>) -> bool {
+    POISONED.with(|poisoned| poisoned.set(true));
+    eprintln!("aero: internal error in a script native; ending the page session");
+    false
+}
+
+/// Whether a native panicked in this session (see `native_panicked`).
+pub(crate) fn poisoned() -> bool {
+    POISONED.with(std::cell::Cell::get)
+}
+
 /// Runs `f` with the active agent borrowed mutably.
 pub(super) fn with_agent<T>(f: impl FnOnce(&mut Agent) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        !poisoned(),
+        "the page session ended after an internal error"
+    );
     AGENT.with(|slot| {
         let mut binding = slot
             .try_borrow_mut()
@@ -2494,18 +2552,19 @@ pub(super) unsafe extern "C" fn dispatch(
         }
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// Whether any document has observer or slotchange delivery pending.
 pub(super) fn delivery_pending() -> bool {
     AGENT.with(|slot| {
-        slot.borrow().as_ref().is_some_and(|agent| {
-            agent.docs.iter().flatten().any(|entry| {
-                entry
-                    .document
-                    .try_borrow()
-                    .is_ok_and(|document| document.observers.pending() || document.slots_pending())
+        slot.try_borrow().ok().is_some_and(|slot| {
+            slot.as_ref().is_some_and(|agent| {
+                agent.docs.iter().flatten().any(|entry| {
+                    entry.document.try_borrow().is_ok_and(|document| {
+                        document.observers.pending() || document.slots_pending()
+                    })
+                })
             })
         })
     })
@@ -2565,7 +2624,9 @@ struct DynamicScriptGuard {
 impl Drop for DynamicScriptGuard {
     fn drop(&mut self) {
         AGENT.with(|slot| {
-            if let Some(agent) = slot.borrow_mut().as_mut() {
+            if let Ok(mut slot) = slot.try_borrow_mut()
+                && let Some(agent) = slot.as_mut()
+            {
                 if let Ok(entry) = agent.entry_mut(self.realm) {
                     entry.current_script = self.previous;
                 }
@@ -2582,7 +2643,7 @@ fn execute_inserted_scripts(cx: &mut JSContext, candidates: Vec<NodeId>) {
     use mozjs::rust::CompileOptionsWrapper;
     for node in candidates {
         let source = AGENT.with(|slot| {
-            let mut slot = slot.borrow_mut();
+            let mut slot = slot.try_borrow_mut().ok()?;
             let agent = slot.as_mut()?;
             let realm = agent.doc_index(node).ok()?;
             let limits = agent.limits;
@@ -2761,7 +2822,9 @@ fn execute_inserted_scripts(cx: &mut JSContext, candidates: Vec<NodeId>) {
         drop(guard);
         if let Some(error) = error {
             AGENT.with(|slot| {
-                if let Some(agent) = slot.borrow_mut().as_mut() {
+                if let Ok(mut slot) = slot.try_borrow_mut()
+                    && let Some(agent) = slot.as_mut()
+                {
                     agent.report_error(&error)
                 }
             });
@@ -2865,7 +2928,7 @@ pub(super) unsafe extern "C" fn error_init(
         args.rval().set(UndefinedValue());
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// Calls the current realm's error kernel with `arguments`; true when the
@@ -2956,20 +3019,19 @@ pub(super) unsafe fn report_rejection(
 
 pub(super) fn set_loading(loading: bool) {
     AGENT.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .expect("active script agent")
-            .top_mut()
-            .loading = loading
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(agent) = slot.as_mut()
+        {
+            agent.top_mut().loading = loading;
+        }
     });
 }
 pub(super) fn is_loading() -> bool {
     AGENT.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .expect("active script agent")
-            .top()
-            .loading
+        slot.try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|agent| agent.top().loading))
+            .unwrap_or(false)
     })
 }
 

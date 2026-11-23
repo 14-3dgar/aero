@@ -34,6 +34,9 @@ const LOADING_POLL: Duration = Duration::from_millis(4);
 /// runs longer is stopped (benchmarks get longer turns).
 const BUDGET_MS: u64 = 10_000;
 const BENCHMARK_BUDGET_MS: u64 = 30_000;
+/// While a page is open and idle, how often the driver checks that its
+/// renderer is still alive (a crash is shown without waiting for input).
+const LIVENESS_POLL: Duration = Duration::from_millis(250);
 /// How long the driver may be in one renderer call before leaving its page
 /// (a navigation, closing the window) ends the renderer instead of waiting.
 const UNRESPONSIVE: Duration = Duration::from_millis(500);
@@ -145,7 +148,19 @@ impl LivePage {
         };
         let thread = std::thread::Builder::new()
             .name("aero-live-page".into())
-            .spawn(move || driver.run(receiver))
+            .spawn(move || {
+                let mut driver = driver;
+                // A bug in the driver fails the open page instead of leaving
+                // the window without a driver: the next document starts over.
+                while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    driver.run(&receiver)
+                }))
+                .is_err()
+                {
+                    driver.fail(anyhow::anyhow!("internal error in the page driver"));
+                }
+                driver.close();
+            })
             .expect("spawn live page driver");
         Self {
             commands: Some(commands),
@@ -191,6 +206,22 @@ impl LivePage {
             .map(|shared| shared.title.clone())
             .unwrap_or_default()
     }
+    /// How long the page has kept the driver in one renderer call (a script
+    /// in a long loop), when it is in one.
+    pub fn busy_for(&self) -> Option<Duration> {
+        self.shared
+            .lock()
+            .ok()?
+            .busy
+            .as_ref()
+            .map(|(since, _)| since.elapsed())
+    }
+    /// Ends the page's renderer if the page is busy (the user stopped an
+    /// unresponsive page); the page then fails and the next one gets a fresh
+    /// renderer.
+    pub fn stop(&self) {
+        self.end_busy_renderer(Duration::ZERO);
+    }
     pub fn take_events(&self) -> Vec<LiveEvent> {
         self.shared
             .lock()
@@ -220,8 +251,16 @@ impl Drop for LivePage {
         // Disconnecting the channel ends the driver, which closes its renderer.
         self.end_busy_renderer(Duration::ZERO);
         self.commands.take();
+        // The driver may be waiting on the network for the document; do not
+        // hold the window for it (the thread ends on its own afterwards).
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -352,14 +391,30 @@ impl Driver {
         )
     }
 
-    fn run(mut self, commands: Receiver<Command>) {
+    fn run(&mut self, commands: &Receiver<Command>) {
         let mut wait: Option<Duration> = None;
         loop {
             let idle = Instant::now();
-            let command = match wait {
+            // With a page open, wake up now and then to notice a renderer
+            // that ended on its own.
+            let timeout = match (wait, &self.client) {
+                (wait, Some(_)) if self.session.is_some() => {
+                    Some(wait.map_or(LIVENESS_POLL, |wait| wait.min(LIVENESS_POLL)))
+                }
+                (wait, _) => wait,
+            };
+            let command = match timeout {
                 None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(wait) => commands.recv_timeout(wait),
             };
+            if self.session.is_some()
+                && let Some(client) = &self.client
+                && client.killer().exited()
+            {
+                self.fail(anyhow::anyhow!("renderer exited"));
+                wait = None;
+                continue;
+            }
             self.stats.waited += idle.elapsed();
             self.set_busy(true);
             match command {
@@ -391,6 +446,10 @@ impl Driver {
             };
             self.set_busy(false);
         }
+    }
+
+    /// Closes the open document when the window goes away.
+    fn close(&mut self) {
         if let Some(mut client) = self.client.take()
             && self.session.is_some()
         {
@@ -661,18 +720,35 @@ impl Driver {
     fn fail(&mut self, error: anyhow::Error) {
         let epoch = self.session.as_ref().map_or(0, |session| session.epoch);
         eprintln!("page session failed: {error:#}");
+        self.set_busy(false);
+        let error = describe_failure(&error);
         // The renderer may be in any state after a failure: start a new one
         // for the next document.
         if let Some(mut client) = self.client.take() {
             let _ = client.terminate();
         }
         self.session = None;
-        self.outbox.publish(|shared| {
-            shared.events.push(LiveEvent::Failed {
-                epoch,
-                error: format!("{error:#}"),
-            })
-        });
+        self.outbox
+            .publish(|shared| shared.events.push(LiveEvent::Failed { epoch, error }));
+    }
+}
+
+/// What to tell the user about a failed page: a renderer that went away
+/// (crashed, ran out of memory, or was stopped) reads as such instead of
+/// as the IPC error the driver saw.
+fn describe_failure(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    let ended = [
+        "read IPC",
+        "failed to fill whole buffer",
+        "Broken pipe",
+        "renderer exited",
+        "ended after an internal error",
+    ];
+    if ended.iter().any(|needle| text.contains(needle)) {
+        "The page's renderer process ended: it crashed, ran out of memory or was stopped.".into()
+    } else {
+        text
     }
 }
 

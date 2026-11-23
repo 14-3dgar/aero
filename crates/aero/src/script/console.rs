@@ -129,7 +129,7 @@ pub(super) unsafe extern "C" fn log(raw: *mut RawJSContext, argc: u32, vp: *mut 
         args.rval().set(UndefinedValue());
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 unsafe extern "C" fn track_rejection(

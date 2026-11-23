@@ -789,6 +789,12 @@ fn serve_with(
                 respond(output, id, Ok(reply))?;
             }
             loop {
+                // A native panicked: the session state cannot be trusted, so
+                // the renderer ends (the browser starts a fresh one).
+                anyhow::ensure!(
+                    !super::host::poisoned(),
+                    "renderer ended after an internal error"
+                );
                 if input.fill_buf()?.is_empty() {
                     return Ok(None);
                 }

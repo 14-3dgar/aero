@@ -346,5 +346,5 @@ pub(super) unsafe extern "C" fn create_realm(
             }
         }
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }

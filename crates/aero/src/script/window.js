@@ -212,4 +212,6 @@
       return child;
     },
     gc() { N.gc(); },
+    // Panics inside a native (checks that the session ends cleanly).
+    panic() { N.testPanic(); },
   })});

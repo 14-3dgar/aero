@@ -677,7 +677,7 @@ unsafe extern "C" fn graph_loaded(raw: *mut RawJSContext, host: jsapi::Handle<Va
             true,
         )
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 unsafe extern "C" fn graph_failed(
@@ -714,7 +714,7 @@ unsafe extern "C" fn graph_failed(
         };
         FinishLoadingImportedModuleFailed(&mut cx, payload.handle(), Handle::from_raw(error))
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 fn realm_global(realm: usize) -> *mut JSObject {
@@ -877,7 +877,7 @@ unsafe extern "C" fn evaluation_rejected(
         args.rval().set(UndefinedValue());
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// The URL a request resolves against and its module map: the referrer
@@ -993,7 +993,7 @@ unsafe extern "C" fn load_hook(
         }
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// `import.meta`: `url`, plus `resolve(specifier)` against it.
@@ -1036,7 +1036,7 @@ unsafe extern "C" fn metadata_hook(
         rooted!(&in(cx) let function = ObjectValue(object.get()));
         JS_DefineProperty(cx, meta, c"resolve".as_ptr(), function.handle(), jsapi::JSPROP_ENUMERATE as u32)
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// `import.meta.resolve(specifier)`: the URL string, or a TypeError.
@@ -1093,7 +1093,7 @@ unsafe extern "C" fn meta_resolve(raw: *mut RawJSContext, argc: u32, vp: *mut Va
             }
         }
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// One realm's import map: specifier maps sorted by descending key length,

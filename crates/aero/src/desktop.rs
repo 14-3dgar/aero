@@ -61,6 +61,10 @@ struct Browser {
     /// The web surface's size (CSS px).
     viewport: (u32, u32),
     failed_epoch: Option<u64>,
+    /// Why the current document failed (shown in place of the page).
+    failure: Option<String>,
+    /// Whether the "not responding" banner is shown.
+    hung: bool,
     image: Option<Arc<RenderImage>>,
     /// Replaced frames whose GPU textures are released at the next render.
     retired: Vec<Arc<RenderImage>>,
@@ -147,6 +151,8 @@ impl Browser {
         self.epoch = epoch;
         self.document = document;
         self.failed_epoch = None;
+        self.failure = None;
+        self.hung = false;
         if let Page::Static(page) = &mut self.page {
             page.pending = false;
             page.loading_resources = false;
@@ -306,6 +312,14 @@ impl Browser {
             ("left", false, true, false) => self.traverse(false),
             ("right", false, true, false) => self.traverse(true),
             ("r", true, false, false) | ("f5", false, false, false) => self.reload(),
+            // Escape stops a page stuck in a script.
+            ("escape", false, false, false) if self.hung => {
+                #[cfg(feature = "script")]
+                if let Page::Live(live) = &self.page {
+                    live.page.stop();
+                }
+                self.hung = false;
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -489,6 +503,7 @@ impl Browser {
                 aero::live::LiveEvent::Failed { epoch, error } if epoch == self.epoch => {
                     self.failed_epoch = Some(epoch);
                     self.status = format!("Page failed: {error}");
+                    self.failure = Some(error);
                 }
                 _ => {}
             }
@@ -641,6 +656,7 @@ impl Browser {
                         page.list = None;
                         this.failed_epoch = Some(key.0);
                         this.status = format!("Load failed: {error:#}");
+                        this.failure = Some(format!("{error:#}"));
                         this.retire_image();
                     }
                 }
@@ -687,6 +703,109 @@ impl Browser {
         )
     }
 
+    /// Whether the live page has kept its renderer busy for so long that the
+    /// user should be offered to stop it.
+    fn page_hung(&self) -> bool {
+        const HUNG_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+        match &self.page {
+            #[cfg(feature = "script")]
+            Page::Live(live) => live.page.busy_for().is_some_and(|busy| busy >= HUNG_AFTER),
+            _ => false,
+        }
+    }
+
+    /// Shown in place of a page that failed to load or whose renderer ended.
+    fn failure_panel(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let reason = self.failure.as_ref()?;
+        if self.failed_epoch != Some(self.epoch) {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgb(0xffffff))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px_8()
+                .child(
+                    div()
+                        .text_xl()
+                        .text_color(rgb(0x202934))
+                        .child("This page stopped working"),
+                )
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .text_sm()
+                        .text_color(rgb(0x4a5563))
+                        .child(reason.clone()),
+                )
+                .child(
+                    div()
+                        .id("reload-failed")
+                        .mt_2()
+                        .px_4()
+                        .py_1()
+                        .rounded(px(4.))
+                        .bg(rgb(0x1d4f91))
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .child("Reload")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reload();
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
+    /// Offered while a page's script keeps its renderer busy.
+    fn hang_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.hung {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .bg(rgb(0xfdecc8))
+                .border_b_1()
+                .border_color(rgb(0xd9b25c))
+                .text_sm()
+                .child(div().flex_1().child("This page is not responding."))
+                .child(
+                    div()
+                        .id("stop-hung")
+                        .px_3()
+                        .py_1()
+                        .rounded(px(4.))
+                        .bg(rgb(0x1d4f91))
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .child("Stop page")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            #[cfg(feature = "script")]
+                            if let Page::Live(live) = &this.page {
+                                live.page.stop();
+                            }
+                            this.hung = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     fn web_surface(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let surface = div()
             .id("web-surface")
@@ -702,7 +821,9 @@ impl Browser {
                     .w(px(self.viewport.0 as f32))
                     .h(px(self.viewport.1 as f32))
             }))
-            .children(self.scroll_thumb());
+            .children(self.scroll_thumb())
+            .children(self.failure_panel(cx))
+            .children(self.hang_banner(cx));
         match &self.page {
             Page::Static(_) => surface
                 .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
@@ -992,6 +1113,7 @@ impl Render for Browser {
             (f32::from(bounds.height) - TOOLBAR - STATUS_LINE).clamp(1., 4096.) as u32,
         );
         self.request_frame(cx);
+        self.hung = self.failed_epoch != Some(self.epoch) && self.page_hung();
         for image in self.retired.drain(..) {
             let _ = window.drop_image(image);
         }
@@ -1181,6 +1303,26 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         }
                     })
                     .detach();
+                    // A page stuck in a script sends no frames: check twice a
+                    // second whether to offer stopping it.
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(500))
+                                .await;
+                            let alive = this.update(cx, |this: &mut Browser, cx| {
+                                let hung =
+                                    this.failed_epoch != Some(this.epoch) && this.page_hung();
+                                if hung != this.hung {
+                                    cx.notify();
+                                }
+                            });
+                            if alive.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                     Browser {
                         executable,
                         root,
@@ -1193,6 +1335,8 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         epoch: 1,
                         viewport: (1000, 680),
                         failed_epoch: None,
+                        failure: None,
+                        hung: false,
                         image: None,
                         retired: Vec::new(),
                         status: "Loading…".into(),

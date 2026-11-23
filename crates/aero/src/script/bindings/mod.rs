@@ -630,7 +630,7 @@ unsafe fn run<R: IntoRet>(
             }
         }
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// Declares a JSNative over `run`. `mutating` natives get the post-mutation
@@ -681,7 +681,7 @@ unsafe extern "C" fn take_reactions(raw: *mut RawJSContext, argc: u32, vp: *mut 
             Err(error) => throw(&mut cx, &error, false),
         }
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 
 /// `objectRealm(value)`: the realm index of an object's global (a
@@ -730,6 +730,16 @@ unsafe extern "C" fn gc(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bo
         args.rval().set(UndefinedValue());
         true
     }
+}
+/// `testPanic()` (test hook): a Rust panic inside a native.
+unsafe extern "C" fn test_panic(_raw: *mut RawJSContext, _argc: u32, _vp: *mut Value) -> bool {
+    std::panic::catch_unwind(|| {
+        if super::host::limits().test_hooks() {
+            panic!("test panic in a native");
+        }
+        true
+    })
+    .unwrap_or_else(crate::script::host::native_panicked)
 }
 /// `sweepCollect()`: a full, non-incremental collection for the wrapper
 /// sweep (kernel.js). WeakRef targets kept for the current job are released
@@ -801,6 +811,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"objectRealm", Some(object_realm), 1),
     (c"hardwareConcurrency", Some(hardware_concurrency), 0),
     (c"gc", Some(gc), 0),
+    (c"testPanic", Some(test_panic), 0),
     (c"nodeKind", Some(node::node_kind), 1),
     (c"kind", Some(node::kind), 1),
     (c"parent", Some(node::parent), 1),
