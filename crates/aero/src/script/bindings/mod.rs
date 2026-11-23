@@ -53,6 +53,14 @@ struct Flags([Cell<i32>; 4]);
 thread_local! {
     static FLAGS: &'static Flags = Box::leak(Box::new(Flags(Default::default())));
 }
+/// Bitmap bytes held by live canvas contexts.
+pub(super) fn canvas_bitmap_bytes() -> usize {
+    canvas::bitmap_bytes_live()
+}
+/// Forgets decoded canvas images (a new document starts).
+pub(super) fn reset_canvas_images() {
+    canvas::reset_images();
+}
 pub(super) fn set_mutation_pending(pending: bool) {
     FLAGS.with(|flags| flags.0[0].set(i32::from(pending)));
 }

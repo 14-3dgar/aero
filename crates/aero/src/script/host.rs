@@ -194,9 +194,14 @@ pub(super) struct Agent {
     /// Live nodes over every arena at which the next wrapper sweep runs
     /// (`sweep_due`).
     sweep_at: usize,
+    /// Canvas bitmap bytes at which to sweep: detached canvases keep their
+    /// bitmaps until a sweep lets their wrappers die.
+    sweep_at_bitmaps: usize,
 }
 
 /// Live nodes below which no wrapper sweep runs.
+/// Canvas bitmap growth (bytes) that triggers a wrapper sweep.
+const SWEEP_MIN_BITMAP_BYTES: usize = 256 << 20;
 const SWEEP_MIN_NODES: usize = 20_000;
 
 /// The child browsing context of an iframe element: the realm of its current
@@ -248,6 +253,7 @@ impl AgentGuard {
             // for the whole run, so a second agent cannot start on this thread.
             debug_assert!(agent.is_none(), "one agent per session thread");
             POISONED.with(|poisoned| poisoned.set(false));
+            super::bindings::reset_canvas_images();
             *agent = Some(Agent::new(document, view, allow_async, limits));
             Ok(Self)
         })
@@ -810,6 +816,7 @@ impl Agent {
             free_handles: Vec::new(),
             pinned_handles: Default::default(),
             sweep_at: SWEEP_MIN_NODES,
+            sweep_at_bitmaps: SWEEP_MIN_BITMAP_BYTES,
         }
     }
     fn top(&self) -> &DocEntry {
@@ -1444,6 +1451,7 @@ impl Agent {
         }
         let live = self.live_nodes();
         live >= self.sweep_at.min(self.limits.max_nodes / 2)
+            || super::bindings::canvas_bitmap_bytes() >= self.sweep_at_bitmaps
     }
     /// The wrapper sweep's candidates: for each detached subtree that script
     /// kept (see `Document::kept_roots`), the handles of its nodes, flat as
@@ -1515,6 +1523,10 @@ impl Agent {
         } else {
             (live * 2).max(SWEEP_MIN_NODES.min(self.limits.max_nodes / 2))
         };
+        // Sweep again once canvas bitmaps grew by 256 MiB from what is
+        // alive now.
+        let bitmaps = super::bindings::canvas_bitmap_bytes();
+        self.sweep_at_bitmaps = bitmaps.saturating_add(SWEEP_MIN_BITMAP_BYTES);
     }
     fn optional(&mut self, node: Option<NodeId>) -> Json {
         node.map_or(Json::Null, |n| json!(self.id(n)))

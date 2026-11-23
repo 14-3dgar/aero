@@ -34,6 +34,11 @@ const LOADING_POLL: Duration = Duration::from_millis(4);
 /// runs longer is stopped (benchmarks get longer turns).
 const BUDGET_MS: u64 = 10_000;
 const BENCHMARK_BUDGET_MS: u64 = 30_000;
+/// A renderer serves at most this many documents, or until it holds this
+/// much memory, before the next document gets a fresh one: caches and
+/// allocator growth from earlier pages are given back to the system.
+const RENDERER_DOCUMENTS: u32 = 20;
+const RENDERER_RECYCLE_BYTES: u64 = 768 << 20;
 /// While a page is open and idle, how often the driver checks that its
 /// renderer is still alive (a crash is shown without waiting for input).
 const LIVENESS_POLL: Duration = Duration::from_millis(250);
@@ -137,6 +142,7 @@ impl LivePage {
                 wake,
             },
             client: None,
+            client_documents: 0,
             session: None,
             next_frame: 1,
             stats: Stats::default(),
@@ -317,6 +323,8 @@ struct Driver {
     resource_pool: ThreadedResourcePool,
     outbox: Outbox,
     client: Option<ScriptClient>,
+    /// Documents the current renderer has opened.
+    client_documents: u32,
     session: Option<Session>,
     /// Id of the next asynchronous paint.
     next_frame: u64,
@@ -505,11 +513,19 @@ impl Driver {
             height,
             scroll_y: 0.,
         };
-        // Reuse the renderer when its previous document closes cleanly.
+        // Reuse the renderer when its previous document closes cleanly,
+        // unless it served many documents or grew large.
         if self.session.take().is_some()
             && let Some(client) = &mut self.client
             && client.close().is_err()
         {
+            self.client = None;
+        }
+        if let Some(client) = &mut self.client
+            && (self.client_documents >= RENDERER_DOCUMENTS
+                || resident_bytes(client.process_id()) > RENDERER_RECYCLE_BYTES)
+        {
+            let _ = client.terminate();
             self.client = None;
         }
         let session = Session {
@@ -534,8 +550,12 @@ impl Driver {
         };
         let client = match self.client.take() {
             Some(client) => client,
-            None => self.spawn_client()?,
+            None => {
+                self.client_documents = 0;
+                self.spawn_client()?
+            }
         };
+        self.client_documents += 1;
         // Frames of the previous document still in flight are dropped.
         self.frame_epoch.store(epoch, Ordering::Release);
         self.accept_from.store(self.next_frame, Ordering::Release);
@@ -731,6 +751,14 @@ impl Driver {
         self.outbox
             .publish(|shared| shared.events.push(LiveEvent::Failed { epoch, error }));
     }
+}
+
+/// Resident memory of a process (0 when unknown), from /proc.
+fn resident_bytes(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/statm"))
+        .ok()
+        .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or(0, |pages| pages * 4096)
 }
 
 /// What to tell the user about a failed page: a renderer that went away

@@ -706,19 +706,32 @@ impl LoadedFont {
 
 /// A cached glyph bitmap for `font` glyph `id` at `size` px.
 pub fn glyph(font_id: FontId, id: u16, size: f32) -> Arc<GlyphBitmap> {
-    type Cache = HashMap<(FontId, u16, u32), Arc<GlyphBitmap>>;
+    /// Bitmaps and their total coverage bytes: huge font sizes make huge
+    /// bitmaps, so the cache is bounded by bytes as well as entries.
+    type Cache = (HashMap<(FontId, u16, u32), Arc<GlyphBitmap>>, usize);
+    const MAX_ENTRIES: usize = 20_000;
+    const MAX_BYTES: usize = 64 << 20;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = CACHE.get_or_init(|| Mutex::new((HashMap::new(), 0)));
     let key = (font_id, id, size.to_bits());
-    if let Some(hit) = cache.lock().expect("glyph cache").get(&key) {
+    if let Some(hit) = cache.lock().expect("glyph cache").0.get(&key) {
         return hit.clone();
     }
     let bitmap = Arc::new(font(font_id).rasterize(id, size));
-    let mut cache = cache.lock().expect("glyph cache");
-    if cache.len() > 20_000 {
-        cache.clear();
+    let bytes = bitmap.coverage.len() + 64;
+    // A bitmap larger than a quarter of the budget is not cached.
+    if bytes > MAX_BYTES / 4 {
+        return bitmap;
     }
-    cache.insert(key, bitmap.clone());
+    let mut guard = cache.lock().expect("glyph cache");
+    let (map, total) = &mut *guard;
+    if map.len() >= MAX_ENTRIES || *total + bytes > MAX_BYTES {
+        map.clear();
+        *total = 0;
+    }
+    if map.insert(key, bitmap.clone()).is_none() {
+        *total += bytes;
+    }
     bitmap
 }
 
@@ -1252,16 +1265,23 @@ fn shape_inner(text: &str, face: Face, size: f32) -> Arc<Shaped> {
     }
     SHAPE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let shaped = Arc::new(shape_uncached(text, face, size));
+    // Bounded by approximate bytes (long texts shape into long runs) as
+    // well as entries; a very long text is not cached at all.
+    const MAX_BYTES: usize = (64 << 20) / SHARDS;
+    let cost = 96 + text.len() * 3;
+    if cost > MAX_BYTES / 4 {
+        return shaped;
+    }
     let mut guard = cache.lock().expect("shape cache");
-    let (map, len) = &mut *guard;
-    if *len > 50_000 / SHARDS {
+    let (map, bytes) = &mut *guard;
+    if *bytes + cost > MAX_BYTES || map.len() > 50_000 / SHARDS {
         map.clear();
-        *len = 0;
+        *bytes = 0;
     }
     map.entry(key)
         .or_default()
         .push((text.into(), shaped.clone()));
-    *len += 1;
+    *bytes += cost;
     shaped
 }
 

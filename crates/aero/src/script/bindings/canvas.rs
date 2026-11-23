@@ -28,6 +28,39 @@ use std::{cell::RefCell, collections::HashMap, ptr::NonNull, rc::Rc};
 pub(in crate::script) struct ContextEntry {
     ctx: Context2d,
     node: Option<NodeId>,
+    /// Bitmap bytes reported to the GC for the backing object
+    /// (`AddAssociatedMemory`), so big canvases make collection sooner.
+    reported: usize,
+}
+
+/// Bitmap bytes of all canvas contexts that are still alive (not finalized).
+static BITMAP_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bitmap bytes held by live canvas contexts.
+pub(crate) fn bitmap_bytes_live() -> usize {
+    BITMAP_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Bitmap bytes of a canvas of this size (0 when it is too big to have one).
+fn bitmap_bytes(width: u32, height: u32) -> usize {
+    (u64::from(width) * u64::from(height) * 4).min(1 << 30) as usize
+}
+
+/// Moves the GC's account of `object`'s canvas bitmap from `old` to `new`
+/// bytes.
+unsafe fn report_bitmap(object: *mut JSObject, old: usize, new: usize) {
+    use jsapi::JS::MemoryUse::DOMBinding;
+    use std::sync::atomic::Ordering::Relaxed;
+    BITMAP_BYTES.fetch_sub(old, Relaxed);
+    BITMAP_BYTES.fetch_add(new, Relaxed);
+    unsafe {
+        if old > 0 {
+            jsapi::JS::RemoveAssociatedMemory(object, old, DOMBinding);
+        }
+        if new > 0 {
+            jsapi::JS::AddAssociatedMemory(object, new, DOMBinding);
+        }
+    }
 }
 
 impl Drop for ContextEntry {
@@ -50,7 +83,11 @@ unsafe extern "C" fn finalize(_gcx: *mut GCContext, object: *mut JSObject) {
         let mut slot = UndefinedValue();
         glue::JS_GetReservedSlot(object, 0, &mut slot);
         if !slot.is_undefined() {
-            drop(Box::from_raw(slot.to_private() as *mut Backing));
+            let backing = Box::from_raw(slot.to_private() as *mut Backing);
+            if let Backing::Context(entry) = &*backing {
+                report_bitmap(object, entry.borrow().reported, 0);
+            }
+            drop(backing);
         }
     }
 }
@@ -259,17 +296,30 @@ canvas_native!(canvas_new, |cx, args| {
     if let Some(node) = node {
         raster::attach(node, &ctx.surface);
     }
-    new_backing(
+    let reported = bitmap_bytes(width, height);
+    let value = new_backing(
         cx,
-        Backing::Context(RefCell::new(ContextEntry { ctx, node })),
-    )
+        Backing::Context(RefCell::new(ContextEntry {
+            ctx,
+            node,
+            reported,
+        })),
+    )?;
+    report_bitmap(value.to_object(), 0, reported);
+    Ok(value)
 });
 
 // `canvasReset(ctx, width, height)`: a new transparent bitmap of that size and
 // the initial drawing state.
 canvas_native!(canvas_reset, |cx, args| {
     let (width, height) = (size(args, 1), size(args, 2));
-    args.context(0)?.ctx.reset(width, height);
+    let mut entry = args.context(0)?;
+    entry.ctx.reset(width, height);
+    let reported = bitmap_bytes(width, height);
+    if reported != entry.reported {
+        report_bitmap(args.value(0).to_object(), entry.reported, reported);
+        entry.reported = reported;
+    }
     Ok(UndefinedValue())
 });
 
@@ -620,6 +670,12 @@ canvas_native!(canvas_hit, |cx, args| {
 type Images = HashMap<String, Option<Rc<sk::Pixmap>>>;
 thread_local! { static IMAGES: RefCell<Images> = RefCell::default(); }
 const MAX_IMAGES: usize = 64;
+
+/// Forgets decoded images: each document starts with an empty cache, so a
+/// reload sees the image's current bytes.
+pub(crate) fn reset_images() {
+    IMAGES.with(|images| images.borrow_mut().clear());
+}
 
 /// The pixels of the image at `url` among the calling realm's resources.
 fn image(raw: *mut RawJSContext, url: &str) -> Option<Rc<sk::Pixmap>> {
