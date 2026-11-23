@@ -6,8 +6,8 @@ use crate::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-const MAX_VIEW_RESOURCES: usize = 512;
-pub(super) const MAX_VIEW_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VIEW_RESOURCES: usize = 4096;
+pub(super) const MAX_VIEW_BYTES: usize = 192 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScriptViewport {
@@ -200,50 +200,74 @@ impl ViewState {
         Ok(())
     }
 
+    /// Applies a frame request: its viewport, and its resources merged into
+    /// the retained ones (a request carries only new or changed resources).
+    /// Resources past the view's count or byte limits are skipped: the page
+    /// renders without them.
     pub fn render_inputs(&mut self, request: &RenderRequest) -> Result<()> {
         validate_resources(&request.resources)?;
-        let mut next = self.inputs.clone();
-        next.width = request.width;
-        next.height = request.height;
-        next.scroll_y = request.scroll_y;
+        let viewport = ScriptViewport {
+            width: request.width,
+            height: request.height,
+            scroll_y: request.scroll_y,
+        };
+        viewport.validate()?;
         // Legacy opens supplied no document URL. Their first valid frame may
         // establish it; subsequent frames cannot change document identity.
         if self.url_locked {
             anyhow::ensure!(
-                request.url == next.url,
+                request.url == self.inputs.url,
                 "render URL differs from the script document URL"
             );
-        } else {
-            next.url = request.url.clone();
         }
+        let mut content = !self.url_locked && request.url != self.inputs.url;
         for resource in &request.resources {
-            if let Some(existing) = next.resources.iter_mut().find(|r| r.url == resource.url) {
-                *existing = resource.clone();
-            } else {
-                next.resources.push(resource.clone());
+            let size = resource.bytes.as_ref().map_or(0, Vec::len);
+            if size > MAX_RESOURCE_BYTES as usize {
+                continue;
             }
-        }
-        next.validate()?;
-        let content = next.url != self.inputs.url
-            || next.resources.len() != self.inputs.resources.len()
-            || next
+            match self
+                .inputs
                 .resources
                 .iter()
-                .zip(&self.inputs.resources)
-                .any(|(a, b)| a.url != b.url || a.bytes != b.bytes);
-        self.inputs.scroll_y = next.scroll_y;
+                .position(|r| r.url == resource.url)
+            {
+                Some(index) => {
+                    let old = &self.inputs.resources[index];
+                    if old.bytes == resource.bytes {
+                        continue;
+                    }
+                    let rest = self.resource_bytes - old.bytes.as_ref().map_or(0, Vec::len);
+                    if rest + size > MAX_VIEW_BYTES {
+                        continue;
+                    }
+                    self.resource_bytes = rest + size;
+                    self.inputs.resources[index] = resource.clone();
+                }
+                None => {
+                    if self.inputs.resources.len() >= MAX_VIEW_RESOURCES
+                        || self.resource_bytes + size > MAX_VIEW_BYTES
+                    {
+                        continue;
+                    }
+                    self.resource_bytes += size;
+                    self.inputs.resources.push(resource.clone());
+                }
+            }
+            content = true;
+        }
+        if !self.url_locked {
+            self.inputs.url = request.url.clone();
+        }
+        self.inputs.scroll_y = request.scroll_y;
         let changed =
-            content || next.width != self.inputs.width || next.height != self.inputs.height;
+            content || request.width != self.inputs.width || request.height != self.inputs.height;
+        self.inputs.width = request.width;
+        self.inputs.height = request.height;
         if content {
             self.resource_generation = self.resource_generation.saturating_add(1);
         }
         if changed {
-            self.resource_bytes = next
-                .resources
-                .iter()
-                .map(|r| r.bytes.as_ref().map_or(0, Vec::len))
-                .sum();
-            self.inputs = next;
             self.generation = self.generation.saturating_add(1);
         }
         self.url_locked = true;
@@ -455,17 +479,17 @@ mod tests {
             .unwrap();
         assert_eq!(state.generation, 1);
 
+        // Enough full-size resources to fill the byte budget.
+        let full = MAX_VIEW_BYTES / MAX_RESOURCE_BYTES as usize;
+        assert_eq!(full * MAX_RESOURCE_BYTES as usize, MAX_VIEW_BYTES);
         let mut state = ViewState::new(ScriptView {
-            resources: vec![
-                Resource {
-                    url: "file:///one.css".into(),
+            resources: std::iter::once("one".to_owned())
+                .chain((1..full).map(|i| format!("full{i}")))
+                .map(|name| Resource {
+                    url: format!("file:///{name}.css"),
                     bytes: Some(vec![0; MAX_RESOURCE_BYTES as usize]),
-                },
-                Resource {
-                    url: "file:///two.css".into(),
-                    bytes: Some(vec![0; MAX_RESOURCE_BYTES as usize]),
-                },
-            ],
+                })
+                .collect(),
             ..Default::default()
         })
         .unwrap();
@@ -477,7 +501,7 @@ mod tests {
                 })
                 .is_err()
         );
-        assert_eq!(state.inputs.resources.len(), 2);
+        assert_eq!(state.inputs.resources.len(), full);
         assert_eq!(state.generation, 0);
         state
             .supply(Resource {

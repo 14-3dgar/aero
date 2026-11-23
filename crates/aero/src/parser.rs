@@ -12,8 +12,15 @@ use std::{
 #[cfg(feature = "script")]
 mod fast;
 
-pub const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_NODES: usize = 100_000;
+/// Largest document (and script) accepted; the single-page HTML standard is
+/// about 15 MB.
+pub const MAX_HTML_BYTES: usize = 32 * 1024 * 1024;
+/// Largest script resource (classic or module); a larger one fails to load
+/// like a network error.
+pub const MAX_SCRIPT_BYTES: usize = 24 * 1024 * 1024;
+/// Live nodes of a document; a scripted document's parser stops (keeping
+/// what it built) past them instead of failing.
+pub const MAX_NODES: usize = 1_000_000;
 #[cfg(feature = "script")]
 const MAX_FRAGMENT_DEPTH: usize = 512;
 
@@ -186,7 +193,9 @@ pub(crate) fn fast_document_plan(text: &str) -> Option<fast::Plan> {
 }
 
 #[cfg(feature = "script")]
-pub(crate) use fast::{build as fast_build, build_into as fast_build_into, document_shell as fast_document_shell};
+pub(crate) use fast::{
+    build as fast_build, build_into as fast_build_into, document_shell as fast_document_shell,
+};
 
 /// `parse_fragment_context` through html5ever (`context` is not a shadow root).
 #[cfg(feature = "script")]
@@ -302,10 +311,16 @@ impl ScriptParser {
         }
         loop {
             let result = self.parser.tokenizer.feed(&self.parser.input_buffer);
-            anyhow::ensure!(
-                self.parser.tokenizer.sink.sink.0.borrow().len() <= self.max_nodes,
-                "HTML exceeds node limit"
-            );
+            if self.parser.tokenizer.sink.sink.0.borrow().live_len() > self.max_nodes {
+                // Like a truncated download: the rest of the document is
+                // dropped, and what was built stays.
+                eprintln!(
+                    "aero: document exceeds {} nodes; the rest is not parsed",
+                    self.max_nodes
+                );
+                self.ended = true;
+                return Ok(None);
+            }
             match result {
                 TokenizerResult::Script(node) => return Ok(Some(node)),
                 TokenizerResult::EncodingIndicator(_) => {}
@@ -315,10 +330,6 @@ impl ScriptParser {
                     } else {
                         self.parser.tokenizer.end();
                         self.ended = true;
-                        anyhow::ensure!(
-                            self.parser.tokenizer.sink.sink.0.borrow().len() <= self.max_nodes,
-                            "HTML exceeds node limit"
-                        );
                         return Ok(None);
                     }
                 }

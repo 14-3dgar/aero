@@ -210,7 +210,14 @@ impl DocumentLoader {
                 asynchronous,
                 integrity,
             }) => {
-                host::reserve_external(self.realm)?;
+                if let Err(error) = host::reserve_external(self.realm) {
+                    // Past the per-document script limit, further scripts
+                    // fail to load (they fire `error`); the page goes on.
+                    let mut source = self.realm_source("");
+                    source.error = Some(error.to_string());
+                    source.event = Some((node, "error"));
+                    return Ok(ParseStep::Ready(source));
+                }
                 let resources = loading::document_base(&self.document.borrow(), url.as_deref());
                 let root = match src {
                     Some(src) => loading::ModuleRoot::Url(
@@ -269,7 +276,14 @@ impl DocumentLoader {
                     !asynchronous || allow_async,
                     "async script elements are not implemented by the serial resource loader"
                 );
-                host::reserve_external(self.realm)?;
+                if let Err(error) = host::reserve_external(self.realm) {
+                    // Past the per-document script limit, further scripts
+                    // fail to load (they fire `error`); the page goes on.
+                    let mut source = self.realm_source("");
+                    source.error = Some(error.to_string());
+                    source.event = Some((node, "error"));
+                    return Ok(ParseStep::Ready(source));
+                }
                 let url = if src.trim().is_empty() {
                     None
                 } else {

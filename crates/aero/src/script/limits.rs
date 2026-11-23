@@ -43,10 +43,10 @@ pub struct ScriptLimits {
 impl ScriptLimits {
     pub const DEFAULT: Self = Self {
         max_nodes: crate::parser::MAX_NODES,
-        mutation_bytes: 16 * 1024 * 1024,
-        script_bytes: crate::parser::MAX_HTML_BYTES,
-        total_script_bytes: 16 * 1024 * 1024,
-        script_resources: 512,
+        mutation_bytes: 64 * 1024 * 1024,
+        script_bytes: crate::parser::MAX_SCRIPT_BYTES,
+        total_script_bytes: 128 * 1024 * 1024,
+        script_resources: 4096,
         max_tasks: 10_000,
         task_horizon_ms: 5_000,
         max_budget: Duration::from_secs(30),

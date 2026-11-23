@@ -556,7 +556,8 @@ impl Driver {
                 height: session.viewport.height,
                 scroll_y: session.viewport.scroll_y,
                 url: session.url.clone(),
-                resources: session.resources.inputs().to_vec(),
+                // The renderer keeps earlier inputs: send only new ones.
+                resources: session.resources.take_new_inputs().to_vec(),
                 discovery_only: false,
                 diagnostics: false,
             };
@@ -602,9 +603,12 @@ impl Driver {
             viewport.height,
             viewport.scroll_y.to_bits(),
         );
-        let mut wait = client
-            .next_delay_ms()
-            .map(|ms| Duration::from_secs_f64(ms.max(0.) / 1000.));
+        // A page may ask for a timer centuries away (or NaN): clamp it.
+        let mut wait = client.next_delay_ms().map(|ms| {
+            Duration::try_from_secs_f64(ms.max(0.) / 1000.)
+                .unwrap_or(Duration::MAX)
+                .min(Duration::from_secs(3600))
+        });
         if self.probe.is_some() {
             wait = Some(wait.map_or(Duration::from_millis(500), |w| {
                 w.min(Duration::from_millis(500))

@@ -54,7 +54,7 @@ pub(crate) enum ResourceKind {
 impl ResourceKind {
     pub fn byte_limit(self) -> usize {
         match self {
-            Self::Script => crate::parser::MAX_HTML_BYTES,
+            Self::Script => crate::parser::MAX_SCRIPT_BYTES,
             Self::Render => crate::subresource::MAX_RESOURCE_BYTES as usize,
         }
     }
@@ -176,13 +176,20 @@ impl ThreadedResourcePool {
                             } else {
                                 ResourceKind::Render
                             };
-                            kind.validate(&bytes)
-                                .map(|()| ResourceCompletion {
-                                    id: job.id,
-                                    url: job.url,
-                                    bytes,
-                                })
-                                .map_err(|error| error.to_string())
+                            // An oversized response is a failed load (the
+                            // element fires `error`), not a failed page.
+                            let bytes = match kind.validate(&bytes) {
+                                Ok(()) => bytes,
+                                Err(error) => {
+                                    eprintln!("aero: {}: {error}", job.url);
+                                    None
+                                }
+                            };
+                            Ok(ResourceCompletion {
+                                id: job.id,
+                                url: job.url,
+                                bytes,
+                            })
                         }
                         Err(_) => Err("resource fetch worker panicked".into()),
                     };
@@ -377,31 +384,25 @@ mod tests {
     #[test]
     fn mixed_source_and_render_jobs_keep_distinct_caps_and_base64_transport() {
         let pool = ThreadedResourcePool::new();
-        let mut loader = pool.loader(|_| Some(vec![255; crate::parser::MAX_HTML_BYTES + 1]));
+        let mut loader = pool.loader(|_| Some(vec![255; crate::parser::MAX_SCRIPT_BYTES + 1]));
         loader.start_render(1, "style.css").unwrap();
         let completion = loader.wait().unwrap();
         assert_eq!(
             completion.bytes.as_ref().unwrap().len(),
-            crate::parser::MAX_HTML_BYTES + 1
+            crate::parser::MAX_SCRIPT_BYTES + 1
         );
         let mut wire = Vec::new();
         crate::protocol::write_message(&mut wire, &completion).unwrap();
         assert!(
-            wire.len() < 6 * 1024 * 1024,
+            wire.len() < (crate::parser::MAX_SCRIPT_BYTES + 1) / 3 * 4 + 4096,
             "source byte arrays should use bounded base64"
         );
         let decoded: ResourceCompletion =
             crate::protocol::read_message(&mut wire.as_slice()).unwrap();
         assert_eq!(decoded.bytes, completion.bytes);
+        // An oversized script is unavailable, like a network error.
         loader.start(2, "script.js").unwrap();
-        assert!(
-            loader
-                .wait()
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("external script exceeds")
-        );
+        assert_eq!(loader.wait().unwrap().bytes, None);
     }
     #[test]
     fn shared_pool_retires_documents_without_exceeding_global_capacity_or_workers() {
@@ -422,7 +423,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap();
             running.fetch_sub(1, Ordering::AcqRel);
-            Some(vec![b' '; crate::parser::MAX_HTML_BYTES + 1])
+            Some(vec![b' '; crate::parser::MAX_SCRIPT_BYTES + 1])
         });
         for id in 1..=WORKERS as u64 {
             old.start(id, "old-running").unwrap();
@@ -581,7 +582,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap();
             Some(if url == "old" {
-                vec![b' '; crate::parser::MAX_HTML_BYTES + 1]
+                vec![b' '; crate::parser::MAX_SCRIPT_BYTES + 1]
             } else {
                 b"fresh".to_vec()
             })

@@ -1010,10 +1010,10 @@ fn dynamic_script_limits_and_errors(engine: &ScriptEngine) {
     assert!(result.document.dump().contains("data-depth=\"64\""));
     let result=engine.execute_html(br#"<!doctype html><body><script>
       globalThis.executions=0;
-      const text=document.createTextNode('/*'+'a'.repeat(3*1024*1024)+'*/;globalThis.executions++');
+      const text=document.createTextNode('/*'+'a'.repeat(23*1024*1024)+'*/;globalThis.executions++');
       for(let index=0;index<6;++index) { const script=document.createElement('script');script.appendChild(text);document.body.appendChild(script); }
       document.body.setAttribute('data-executions',executions);
-    </script>"#, Duration::from_secs(4)).unwrap();
+    </script>"#, Duration::from_secs(20)).unwrap();
     assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
     assert!(result.errors[0].contains("dynamic script byte budget"));
     assert!(result.document.dump().contains("data-executions=\"5\""));
@@ -1087,7 +1087,7 @@ fn ordered_external_scripts(engine: &ScriptEngine) {
 
     let mut fetched = 0;
     let result=engine.execute_html_with_resources(br#"<!doctype html><body><script src=parser.js></script><script>
-      for(let index=0;index<512;++index) {
+      for(let index=0;index<4096;++index) {
         const script=document.createElement('script');script.async=false;script.src='ordered.js';document.body.appendChild(script);
       }
       globalThis.addEventListener('load',()=>document.body.setAttribute('data-loaded-count',externalLoaded));
@@ -1095,24 +1095,32 @@ fn ordered_external_scripts(engine: &ScriptEngine) {
         fetched+=1;Ok(Some(b"globalThis.externalLoaded=(globalThis.externalLoaded||0)+1".to_vec()))
     }).unwrap();
     assert_eq!(
-        fetched, 512,
+        fetched, 4096,
         "parser and dynamic requests must share the document limit"
     );
     assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
     assert!(result.errors[0].contains("external script count exceeds limit"));
-    assert!(result.document.dump().contains("data-loaded-count=\"512\""));
-    let large = format!("/*{}*/", "x".repeat(3 * 1024 * 1024)).into_bytes();
+    assert!(
+        result
+            .document
+            .dump()
+            .contains("data-loaded-count=\"4096\"")
+    );
+    let large = format!("/*{}*/", "x".repeat(23 * 1024 * 1024)).into_bytes();
     let mut fetched = 0;
-    let error=engine.execute_html_with_resources(br#"<!doctype html><body>
+    let result=engine.execute_html_with_resources(br#"<!doctype html><body>
       <script src=a.js></script><script src=b.js></script><script src=c.js></script><script src=d.js></script>
       <script>for(let index=0;index<2;++index) { const script=document.createElement('script');script.async=false;script.src='large.js';document.body.appendChild(script); }</script>
-    "#,Duration::from_secs(4),Some("file:///fixture/index.html"),&mut |_| {fetched+=1;Ok(Some(large.clone()))}).err().unwrap();
+    "#,Duration::from_secs(20),Some("file:///fixture/index.html"),&mut |_| {fetched+=1;Ok(Some(large.clone()))}).unwrap();
     assert_eq!(fetched, 6);
+    // Past the total, a script fails to load; the page goes on.
     assert!(
-        error
-            .to_string()
-            .contains("external scripts exceed cumulative byte limit"),
-        "{error}"
+        result
+            .errors
+            .iter()
+            .any(|error| error.contains("external scripts exceed cumulative byte limit")),
+        "{:?}",
+        result.errors
     );
     assert!(
         engine
@@ -1295,7 +1303,7 @@ fn concurrent_loader_script_scheduling(engine: &ScriptEngine) {
         std::thread::sleep(Duration::from_millis(800));
         finished.fetch_add(1, Ordering::SeqCst);
         Some(if index == 0 {
-            vec![b'x'; aero::parser::MAX_HTML_BYTES + 1]
+            vec![b'x'; aero::parser::MAX_SCRIPT_BYTES + 1]
         } else {
             b"document.body.setAttribute('data-fresh-async','PASS')".to_vec()
         })
@@ -1507,7 +1515,7 @@ fn benchmark_profile_limits(engine: &mut ScriptEngine) {
     // Nodes beyond the default arena cap, created through the DOM bridge.
     let nodes = br#"<body><script>
     const holder = document.createElement('div');
-    for (let i = 0; i < 1000; ++i) holder.appendChild(document.createElement('i'));
+    for (let i = 0; i < 10000; ++i) holder.appendChild(document.createElement('i'));
     for (let i = 0; i < 101; ++i) holder.cloneNode(true);
     document.body.setAttribute('data-done', 'yes');
     </script>"#;
@@ -1517,7 +1525,7 @@ fn benchmark_profile_limits(engine: &mut ScriptEngine) {
         .unwrap();
     // Observers are not counted: dropped ones are collected.
     assert!(result.errors.is_empty(), "{:?}", result.errors);
-    let result = engine.execute_html(nodes, Duration::from_secs(2)).unwrap();
+    let result = engine.execute_html(nodes, Duration::from_secs(20)).unwrap();
     assert!(
         result.errors[0].contains("DOM node budget exceeded"),
         "{:?}",
@@ -1584,7 +1592,7 @@ fn native_bridge_bindings(engine: &ScriptEngine) {
         box.firstChild.removeAttribute('name');
         check(kids.named === undefined, 'named items see removals');
         // Native string arguments share the JSON bridge's per-request size limit.
-        const huge = 'a'.repeat(5 << 20);
+        const huge = 'a'.repeat(25 << 20);
         for (const run of [() => box.querySelector(huge), () => box.getAttribute(huge), () => { box.textContent = huge; }]) {
           try { run(); check(false, 'size limit'); } catch (e) { check(e instanceof TypeError && /size limit/.test(e.message), 'size limit'); }
         }

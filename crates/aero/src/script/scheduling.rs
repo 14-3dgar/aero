@@ -128,10 +128,10 @@ impl<'a> Scheduler<'a> {
                 continue;
             }
             let url = key.1;
-            anyhow::ensure!(
-                self.style_urls.len() < super::host::limits().script_resources,
-                "stylesheet resource count exceeds limit"
-            );
+            // Past the limit, further stylesheets are skipped, not the page.
+            if self.style_urls.len() >= super::host::limits().script_resources {
+                continue;
+            }
             let id = NEXT_REQUEST
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| anyhow::anyhow!("resource request ids exhausted"))?;
@@ -445,16 +445,19 @@ impl<'a> Scheduler<'a> {
         }
         if let Some((_, url)) = self.styles.get(&reply.id) {
             anyhow::ensure!(url == &reply.url, "stylesheet completion URL mismatch");
-            ResourceKind::Render.validate(&reply.bytes)?;
+            // An oversized sheet, or one past the byte budget, is a failed
+            // load (its link fires `error`); the page goes on.
+            let mut reply = reply;
             let next_bytes = self
                 .style_bytes
-                .checked_add(reply.bytes.as_ref().map_or(0, Vec::len))
-                .ok_or_else(|| anyhow::anyhow!("stylesheet byte budget exhausted"))?;
-            anyhow::ensure!(
-                next_bytes <= super::view::MAX_VIEW_BYTES,
-                "stylesheets exceed cumulative byte limit"
-            );
-            self.style_bytes = next_bytes;
+                .saturating_add(reply.bytes.as_ref().map_or(0, Vec::len));
+            if ResourceKind::Render.validate(&reply.bytes).is_err()
+                || next_bytes > super::view::MAX_VIEW_BYTES
+            {
+                reply.bytes = None;
+            } else {
+                self.style_bytes = next_bytes;
+            }
             let (realm, _) = self.styles.remove(&reply.id).expect("stylesheet request");
             self.style_ready.push_back((
                 realm,
@@ -582,7 +585,10 @@ impl<'a> Scheduler<'a> {
     }
     pub fn wait_for(&mut self, timeout: Duration) -> Result<bool> {
         let remaining = self.wait_remaining()?;
-        let deadline = self.wait_deadline.unwrap();
+        // None: the deadline had passed and the stuck requests just failed.
+        let Some(deadline) = self.wait_deadline else {
+            return Ok(true);
+        };
         let loader = self
             .loader
             .as_deref_mut()
@@ -591,8 +597,56 @@ impl<'a> Scheduler<'a> {
             self.complete(reply)?;
             return Ok(true);
         }
-        anyhow::ensure!(Instant::now() < deadline, "resource completion timeout");
+        if Instant::now() >= deadline {
+            self.expire_pending()?;
+            return Ok(true);
+        }
         Ok(false)
+    }
+    /// Fails every request still in flight (as network errors: scripts and
+    /// stylesheets fire `error`, fetches reject, frames get no document) when
+    /// the loader delivered nothing for the whole completion deadline, so a
+    /// stuck server cannot hold the page forever.
+    fn expire_pending(&mut self) -> Result<()> {
+        let mut stuck: Vec<(u64, String)> = Vec::new();
+        stuck.extend(
+            self.fetches
+                .iter()
+                .map(|(id, (_, _, url))| (*id, url.clone())),
+        );
+        stuck.extend(
+            self.documents
+                .iter()
+                .map(|(id, fetch)| (*id, fetch.url.clone())),
+        );
+        stuck.extend(
+            self.module_fetches
+                .iter()
+                .map(|(id, fetch)| (*id, fetch.url.clone())),
+        );
+        stuck.extend(self.styles.iter().map(|(id, (_, url))| (*id, url.clone())));
+        stuck.extend(self.entries.iter().filter_map(|(id, entry)| {
+            entry
+                .source
+                .is_none()
+                .then(|| entry.url.clone().map(|url| (*id, url)))
+                .flatten()
+        }));
+        eprintln!("aero: {} resource requests timed out", stuck.len());
+        if let Some(loader) = self.loader.as_deref_mut() {
+            for (id, _) in &stuck {
+                loader.cancel(*id);
+            }
+        }
+        for (id, url) in stuck {
+            self.complete(ResourceCompletion {
+                id,
+                url,
+                bytes: None,
+            })?;
+        }
+        self.wait_deadline = None;
+        Ok(())
     }
     /// Nonblocking host turns share the same completion deadline as wait slices.
     pub fn wait_remaining(&mut self) -> Result<Duration> {
@@ -600,7 +654,10 @@ impl<'a> Scheduler<'a> {
             .wait_deadline
             .get_or_insert_with(|| Instant::now() + Duration::from_secs(35));
         let remaining = deadline.saturating_duration_since(Instant::now());
-        anyhow::ensure!(!remaining.is_zero(), "resource completion timeout");
+        if remaining.is_zero() {
+            self.expire_pending()?;
+            return Ok(Duration::from_secs(35));
+        }
         Ok(remaining)
     }
     pub fn take(&mut self, id: u64) -> Option<Source> {
@@ -773,31 +830,33 @@ mod tests {
         assert!(scheduler.complete(reply(id + 1, "style.css")).is_err());
         assert!(scheduler.styles_pending(0));
         assert!(scheduler.ready_task().is_none());
-        scheduler.style_bytes = super::super::view::MAX_VIEW_BYTES;
-        assert!(scheduler.complete(reply(id, "style.css")).is_err());
-        assert!(scheduler.styles.contains_key(&id));
-        assert!(scheduler.style_ready.is_empty());
-        scheduler.style_bytes = 0;
         scheduler
             .complete(ResourceCompletion {
                 id,
                 url: "style.css".into(),
-                bytes: Some(vec![b' '; crate::parser::MAX_HTML_BYTES + 1]),
+                bytes: Some(vec![b' '; crate::parser::MAX_SCRIPT_BYTES + 1]),
             })
             .unwrap();
         assert!(scheduler.complete(reply(id, "style.css")).is_err());
         assert!(scheduler.ready_task().is_none());
         assert_eq!(
             scheduler.take_style(0).unwrap().bytes.unwrap().len(),
-            crate::parser::MAX_HTML_BYTES + 1
+            crate::parser::MAX_SCRIPT_BYTES + 1
         );
+        // Past the stylesheet byte budget a sheet is a failed load.
+        scheduler.start_styles(0, vec!["over.css".into()]).unwrap();
+        let over = *scheduler.styles.keys().next().unwrap();
+        scheduler.style_bytes = super::super::view::MAX_VIEW_BYTES;
+        scheduler.complete(reply(over, "over.css")).unwrap();
+        assert_eq!(scheduler.take_style(0).unwrap().bytes, None);
+        scheduler.style_bytes = 0;
         assert!(!scheduler.pending());
         scheduler
             .start_styles(0, vec!["style.css".into(), "import.css".into()])
             .unwrap();
         let import = *scheduler.styles.keys().next().unwrap();
         drop(scheduler);
-        assert_eq!(loader.requests.len(), 2);
+        assert_eq!(loader.requests.len(), 3);
         assert_eq!(loader.cancelled, vec![import]);
     }
     #[test]
@@ -814,14 +873,19 @@ mod tests {
         assert_eq!(scheduler.wait_deadline, Some(deadline));
         scheduler.complete(reply(id, "approved")).unwrap();
         assert!(scheduler.wait_deadline.is_none());
+        // Past the deadline, requests in flight fail instead of the page.
+        let stuck = scheduler
+            .start(document.root, Some("stuck".into()), Schedule::Async)
+            .unwrap();
         scheduler.wait_deadline = Some(Instant::now() - Duration::from_secs(1));
-        assert!(
-            scheduler
-                .wait_for(Duration::ZERO)
-                .unwrap_err()
-                .to_string()
-                .contains("timeout")
-        );
+        assert!(scheduler.wait_for(Duration::ZERO).unwrap());
+        assert!(scheduler.wait_deadline.is_none());
+        let ready: Vec<_> = std::iter::from_fn(|| scheduler.ready_task()).collect();
+        assert_eq!(ready.len(), 2);
+        assert!(ready[1].error.is_some(), "the stuck script fails to load");
+        assert!(scheduler.take(stuck).is_none());
+        drop(scheduler);
+        assert!(loader.cancelled.contains(&stuck));
     }
     #[test]
     fn completion_order_and_dependency_order_are_independent() {

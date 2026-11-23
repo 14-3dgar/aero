@@ -519,14 +519,17 @@ impl ScriptEngine {
             rooted!(&in(runtime.cx()) let mut value = UndefinedValue());
             let mut errors = Vec::new();
             let hooks = "globalThis[Symbol.for('aero.lifecycle')]";
-            // The kernel (once per agent), then this realm's interfaces.
+            // The kernel (once per agent), then this realm's interfaces. The
+            // engine's own bootstrap does not count against the page's budget
+            // (on a loaded machine it could otherwise use all of a short one).
+            let mut bootstrap = ScriptBudget::new(Duration::from_secs(30));
             if !evaluate_source(
                 runtime,
                 global.handle(),
                 &mut value.handle_mut(),
                 realm::kernel_source(),
                 &mut errors,
-                &mut execution,
+                &mut bootstrap,
             ) || !realm::attach_kernel(runtime.cx(), global.handle(), value.handle())
                 || !evaluate_source(
                     runtime,
@@ -534,7 +537,7 @@ impl ScriptEngine {
                     &mut value.handle_mut(),
                     realm::realm_source(&limits),
                     &mut errors,
-                    &mut execution,
+                    &mut bootstrap,
                 )
             {
                 anyhow::bail!(

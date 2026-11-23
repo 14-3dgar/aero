@@ -89,7 +89,7 @@ struct Deferred<'a> {
     static_y: f32,
 }
 
-const MAX_DEPTH: usize = 256;
+const MAX_DEPTH: usize = 512;
 /// Remaining stack below which recursive layout entry points allocate more.
 const STACK_RED_ZONE: usize = 128 * 1024;
 /// Size of each additional stack segment.
@@ -1860,7 +1860,17 @@ impl<'a> Layout<'a> {
         sizing: Sizing,
         depth: usize,
     ) -> anyhow::Result<BlockOut> {
-        anyhow::ensure!(depth <= MAX_DEPTH, "layout nesting exceeds 256 levels");
+        // Content nested deeper than browsers render (their HTML parsers
+        // flatten such trees) is skipped, not the page.
+        if depth > MAX_DEPTH {
+            return Ok(BlockOut {
+                height: 0.,
+                margin_right_edge: x,
+                margin_bottom: Collapse::of(0.),
+                first_baseline: None,
+                last_baseline: None,
+            });
+        }
         BLOCK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let s = self.style(e);
         let mut h = horizontal_box(s, cb_width, sizing.width, self.container_rtl(e));
@@ -3122,7 +3132,9 @@ impl<'a> Layout<'a> {
         href: Option<&str>,
         depth: usize,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(depth <= MAX_DEPTH, "layout nesting exceeds 256 levels");
+        if depth > MAX_DEPTH {
+            return Ok(());
+        }
         match flow {
             Flow::Text(id) => {
                 if let (NodeKind::Text(text), Some(style)) =

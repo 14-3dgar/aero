@@ -930,7 +930,7 @@ fn shared_fetch_pool_closes_live_load_and_reopens_without_old_results_or_policy(
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
         ended.fetch_add(1, Ordering::AcqRel);
-        Some(vec![b' '; aero::parser::MAX_HTML_BYTES + 1])
+        Some(vec![b' '; aero::parser::MAX_SCRIPT_BYTES + 1])
     });
     let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
     let pid = client.process_id();

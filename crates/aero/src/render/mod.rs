@@ -854,10 +854,17 @@ mod tests {
         assert!(strings(&wide).contains(&"a\u{a0}b"));
     }
     #[test]
-    fn extreme_depth_fails_without_recursive_stack_exhaustion() {
-        let html = "<div>".repeat(300);
+    fn extreme_depth_skips_the_deepest_content_without_stack_exhaustion() {
+        let html = format!("{}<p>deep</p>", "<div>".repeat(2000));
         let d = parse(html.as_bytes()).unwrap();
-        assert!(layout(&d, 400).is_err());
+        let list = layout(&d, 400).unwrap();
+        assert!(
+            texts(&list).is_empty(),
+            "content past the depth limit is not laid out"
+        );
+        let html = format!("{}<p>shallow</p>", "<div>".repeat(400));
+        let d = parse(html.as_bytes()).unwrap();
+        assert_eq!(texts(&layout(&d, 400).unwrap()).len(), 1);
     }
     #[test]
     fn margins_collapse_through_body_and_between_siblings() {

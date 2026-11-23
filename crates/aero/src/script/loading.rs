@@ -4,7 +4,7 @@ use anyhow::Result;
 
 pub type ScriptLoader<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>> + 'a;
 /// Transport-level request bound; per-document limits live in `ScriptLimits`.
-pub(super) const MAX_SCRIPT_RESOURCES: usize = 512;
+pub(super) const MAX_SCRIPT_RESOURCES: usize = 16_384;
 
 pub(super) struct Source {
     pub code: String,
@@ -118,10 +118,14 @@ pub(super) fn decoded_external(
         )));
     };
     let limits = super::host::limits();
-    anyhow::ensure!(
-        bytes.len() <= limits.script_bytes,
-        "external script exceeds byte limit"
-    );
+    // An oversized script fails like a network error (its element fires
+    // `error`); the page goes on.
+    if bytes.len() > limits.script_bytes {
+        return Ok(unavailable(format!(
+            "external script exceeds byte limit: {}",
+            url.as_deref().unwrap_or("invalid URL")
+        )));
+    }
     // A response failing its integrity metadata is a network error.
     if let Some(metadata) = &fetch.integrity
         && !integrity_matches(metadata, &bytes)
@@ -131,13 +135,13 @@ pub(super) fn decoded_external(
             url.as_deref().unwrap_or("invalid URL")
         )));
     }
-    let next_total = total
-        .checked_add(bytes.len())
-        .ok_or_else(|| anyhow::anyhow!("script byte budget exhausted"))?;
-    anyhow::ensure!(
-        next_total <= limits.total_script_bytes,
-        "external scripts exceed cumulative byte limit"
-    );
+    let next_total = total.saturating_add(bytes.len());
+    if next_total > limits.total_script_bytes {
+        return Ok(unavailable(format!(
+            "external scripts exceed cumulative byte limit: {}",
+            url.as_deref().unwrap_or("invalid URL")
+        )));
+    }
     *total = next_total;
     let code = decode_script(&bytes, fetch.charset.as_deref());
     Ok(Source {

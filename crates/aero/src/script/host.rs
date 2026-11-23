@@ -3123,7 +3123,7 @@ mod tests {
             host.call0(&request("x".repeat(crate::parser::MAX_HTML_BYTES + 1)))
                 .unwrap_err()
                 .to_string()
-                .contains("fragment exceeds byte limit")
+                .contains("exceed")
         );
         assert_eq!(document.borrow().len(), count);
         assert_eq!(document.borrow().dump(), before);
@@ -3137,7 +3137,7 @@ mod tests {
         assert_eq!(document.borrow().len(), count);
         assert_eq!(document.borrow().dump(), before);
         let text = "<p>new</p>".to_owned();
-        host.mutation_bytes = 16 * 1024 * 1024 - text.len();
+        host.mutation_bytes = host.limits.mutation_bytes - text.len();
         assert!(
             host.call0(&request(text))
                 .unwrap_err()
@@ -3232,7 +3232,7 @@ mod tests {
         .unwrap();
         let before = document.borrow().node(node).kind.clone();
         let revision = host.revision;
-        host.mutation_bytes = 16 * 1024 * 1024 - 1;
+        host.mutation_bytes = host.limits.mutation_bytes - 1;
         assert!(
             host.call0(&request(
                 "cssSet",

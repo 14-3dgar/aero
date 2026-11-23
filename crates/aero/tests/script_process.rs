@@ -212,18 +212,20 @@ fn ordered_external_requests_follow_retained_turns_and_recover_on_reopen() {
             .dom
             .contains("data-error-event=\"yes\"")
     );
-    let error = client
+    // An oversized script fails to load like a network error; the page goes on.
+    let errors = client
         .evaluate_with_resources("enqueue('oversize.js')".into(), &mut |_| {
-            Some(vec![b'x'; aero::parser::MAX_HTML_BYTES + 1])
+            Some(vec![b'x'; aero::parser::MAX_SCRIPT_BYTES + 1])
         })
-        .unwrap_err();
+        .unwrap();
     assert!(
-        error
-            .to_string()
-            .contains("external script exceeds byte limit"),
-        "{error}"
+        errors
+            .iter()
+            .any(|e| e.contains("resource unavailable") || e.contains("exceeds byte limit")),
+        "{errors:?}"
     );
-    // A rejected source closes this realm but does not kill the renderer process.
+    // A new document reuses the renderer process.
+    client.close().unwrap();
     assert!(client.open(br#"<body><script>let retainedOrdered='fresh';document.body.textContent=retainedOrdered</script>"#.to_vec(),1000).unwrap().is_empty());
     assert_eq!(client.process_id(), pid);
     assert!(client.render(&request()).unwrap().dom.contains("fresh"));
@@ -770,20 +772,21 @@ fn external_scripts_pause_parser_and_defer_until_interactive() {
 fn external_script_resource_size_is_bounded_and_process_recovers() {
     let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
     let html = b"<script src='large.js'></script>".to_vec();
-    let error = client
+    let errors = client
         .open_with_resources(
             html,
             1000,
             Some("file:///fixture/index.html".into()),
-            &mut |_| Some(vec![b' '; aero::parser::MAX_HTML_BYTES + 1]),
+            &mut |_| Some(vec![b' '; aero::parser::MAX_SCRIPT_BYTES + 1]),
         )
-        .unwrap_err();
+        .unwrap();
     assert!(
-        error
-            .to_string()
-            .contains("external script exceeds byte limit"),
-        "{error}"
+        errors
+            .iter()
+            .any(|e| e.contains("resource unavailable") || e.contains("exceeds byte limit")),
+        "{errors:?}"
     );
+    client.close().unwrap();
     assert!(
         client
             .open(b"<p>recovered after resource limit</p>".to_vec(), 1000)
@@ -798,38 +801,43 @@ fn external_script_resource_size_is_bounded_and_process_recovers() {
             .contains("recovered after resource limit")
     );
     client.close().unwrap();
-    let html = "<script src='large.js'></script>".repeat(5).into_bytes();
-    let source = vec![b' '; aero::parser::MAX_HTML_BYTES];
-    let error = client
+    // Six scripts of 24 MiB pass the 128 MiB total: the last fails to load.
+    let html = "<script src='large.js'></script>".repeat(6).into_bytes();
+    let source = vec![b' '; aero::parser::MAX_SCRIPT_BYTES];
+    let errors = client
         .open_with_resources(
             html,
-            5000,
+            20000,
             Some("file:///fixture/index.html".into()),
             &mut |_| Some(source.clone()),
         )
-        .unwrap_err();
+        .unwrap();
     assert!(
-        error.to_string().contains("cumulative byte limit"),
-        "{error}"
+        errors.iter().any(|e| e.contains("cumulative byte limit")),
+        "{errors:?}"
     );
-    let html = "<script src='empty.js'></script>".repeat(513).into_bytes();
+    client.close().unwrap();
+    let html = "<script src='empty.js'></script>".repeat(4097).into_bytes();
     let mut fetched = 0;
-    let error = client
+    let errors = client
         .open_with_resources(
             html,
-            5000,
+            20000,
             Some("file:///fixture/index.html".into()),
             &mut |_| {
                 fetched += 1;
                 Some(Vec::new())
             },
         )
-        .unwrap_err();
-    assert_eq!(fetched, 512);
+        .unwrap();
+    assert_eq!(fetched, 4096);
     assert!(
-        error.to_string().contains("script count exceeds limit"),
-        "{error}"
+        errors
+            .iter()
+            .any(|e| e.contains("script count exceeds limit")),
+        "{errors:?}"
     );
+    client.close().unwrap();
     assert!(
         client
             .open(b"<p>recovered again</p>".to_vec(), 1000)
