@@ -373,6 +373,30 @@ impl Document {
     }
     /// Whether any element has a shadow root (style and layout skip their
     /// flat-tree work otherwise).
+    /// Drops the shadow bookkeeping of a node being freed (a host, a shadow
+    /// root, a slot or a manually assigned node).
+    pub(super) fn forget_shadow_state(&mut self, id: NodeId) {
+        let s = &mut self.shadows;
+        if s.hosts.is_empty() && s.manual_nodes.is_empty() && s.assignment_cache.is_empty() {
+            return;
+        }
+        s.hosts.remove(&id);
+        s.roots.remove(&id);
+        s.root_slots.remove(&id);
+        s.assignment_cache.remove(&id);
+        if let Some(nodes) = s.manual_slots.remove(&id) {
+            for node in nodes {
+                if s.manual_nodes.get(&node) == Some(&id) {
+                    s.manual_nodes.remove(&node);
+                }
+            }
+        }
+        if let Some(slot) = s.manual_nodes.remove(&id)
+            && let Some(list) = s.manual_slots.get_mut(&slot)
+        {
+            list.retain(|node| *node != id);
+        }
+    }
     pub fn has_shadow_trees(&self) -> bool {
         !self.shadows.hosts.is_empty()
     }

@@ -576,7 +576,7 @@ unsafe fn run<R: IntoRet>(
                         .try_borrow_mut()
                         .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
                     anyhow::ensure!(
-                        document.len() <= agent.limits.max_nodes,
+                        document.live_len() <= agent.limits.max_nodes,
                         "DOM node budget exceeded"
                     );
                     let mut ctx = Ctx {
@@ -731,6 +731,22 @@ unsafe extern "C" fn gc(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bo
         true
     }
 }
+/// `sweepCollect()`: a full, non-incremental collection for the wrapper
+/// sweep (kernel.js). WeakRef targets kept for the current job are released
+/// first: the sweep runs between tasks, after the microtask checkpoint.
+unsafe extern "C" fn sweep_collect(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
+    unsafe {
+        let args = CallArgs::from_vp(vp, argc);
+        jsapi::ClearKeptObjects(raw);
+        // An incremental collection in progress keeps what was allocated
+        // during its marking (the sweep's groups); finish it first.
+        jsapi::JS_GC(raw, jsapi::GCReason::API);
+        jsapi::JS::PrepareForFullGC(raw);
+        jsapi::JS::NonIncrementalGC(raw, jsapi::JS::GCOptions::Normal, jsapi::GCReason::API);
+        args.rval().set(UndefinedValue());
+        true
+    }
+}
 /// `hardwareConcurrency()`: the logical processors available to the process.
 unsafe extern "C" fn hardware_concurrency(
     _raw: *mut RawJSContext,
@@ -776,6 +792,9 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"frameList", Some(agent::frame_list), 0),
     (c"takeAdopted", Some(agent::take_adopted), 0),
     (c"takeDiscarded", Some(agent::take_discarded), 0),
+    (c"sweepGroups", Some(agent::sweep_groups), 0),
+    (c"releaseHandle", Some(agent::release_handle), 1),
+    (c"sweepCollect", Some(sweep_collect), 0),
     (c"frameLoadQueued", Some(agent::frame_load_queued), 1),
     (c"createRealm", Some(super::realm::create_realm), 1),
     (c"matchMedia", Some(agent::match_media), 1),

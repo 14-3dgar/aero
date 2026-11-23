@@ -72,15 +72,7 @@ pub(super) fn realm_source(limits: &super::ScriptLimits) -> Source {
                 "// AERO_COLLECTION_BINDINGS",
                 include_str!("collections.js"),
             )
-            .replace(
-                "// AERO_OBSERVER_BINDINGS",
-                &include_str!("observers.js").replace(
-                    "AERO_MAX_OBSERVERS",
-                    &limits
-                        .observers
-                        .map_or_else(|| "Infinity".into(), |max| max.to_string()),
-                ),
-            )
+            .replace("// AERO_OBSERVER_BINDINGS", include_str!("observers.js"))
             .replace("// AERO_EXCEPTION_BINDINGS", include_str!("exceptions.js"))
             .replace("// AERO_STYLE_BINDINGS", include_str!("cssom.js"))
             .replace("// AERO_MARKUP_BINDINGS", include_str!("markup.js"))

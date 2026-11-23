@@ -1515,11 +1515,8 @@ fn benchmark_profile_limits(engine: &mut ScriptEngine) {
     let result = engine
         .execute_html(observers, Duration::from_secs(2))
         .unwrap();
-    assert!(
-        result.errors[0].contains("mutation observer identity limit"),
-        "{:?}",
-        result.errors
-    );
+    // Observers are not counted: dropped ones are collected.
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
     let result = engine.execute_html(nodes, Duration::from_secs(2)).unwrap();
     assert!(
         result.errors[0].contains("DOM node budget exceeded"),
@@ -1536,7 +1533,6 @@ fn benchmark_profile_limits(engine: &mut ScriptEngine) {
     assert_eq!(benchmark.mutation_bytes, 1 << 30);
     assert_eq!(benchmark.script_bytes, 64 << 20);
     assert_eq!(benchmark.total_script_bytes, 512 << 20);
-    assert_eq!(benchmark.observers, None);
     assert_eq!(benchmark.max_budget, Duration::from_secs(60));
     engine.set_limits(benchmark);
     let result = engine

@@ -106,7 +106,48 @@
   // Event-loop callbacks of every realm. Rust schedules ids; each entry names
   // the realm that runs it (its global is the callback's `this`).
   const callbacks = new Map();
+  // Wrapper sweep (between tasks, see script/mod.rs sweep_wrappers): the
+  // wrappers of each detached subtree script kept are moved from the strong
+  // cache into one group array, each holding the group (so reaching any of
+  // them keeps all, as script can walk from one node to the others). After a
+  // full collection, live groups go back into the cache; the handles of dead
+  // ones are released, and Rust frees their nodes. No script runs meanwhile.
+  const groupOf = slotTable();
+  const sweep = () => {
+    const flat = N.sweepGroups();
+    if (flat.length === 0) return;
+    const groups = [], refs = [];
+    for (let i = 0; i < flat.length;) {
+      const count = flat[i++];
+      const handles = flat.slice(i, i + count);
+      i += count;
+      let members = [];
+      for (const handle of handles) {
+        const node = wrappers[handle];
+        if (node === undefined) continue;
+        members.push(node);
+        wrappers[handle] = undefined;
+      }
+      for (const node of members) groupOf.set(node, members);
+      groups.push(handles);
+      refs.push(members.length === 0 ? null : new WeakRef(members));
+      members = null;
+    }
+    N.sweepCollect();
+    for (let i = 0; i < groups.length; i++) {
+      const members = refs[i] === null ? undefined : refs[i].deref();
+      if (members === undefined) {
+        for (const handle of groups[i]) N.releaseHandle(handle);
+        continue;
+      }
+      for (const node of members) {
+        groupOf.set(node, null);
+        wrappers[handleOf(node)] = node;
+      }
+    }
+  };
   N.loopInit((kind, id, argument) => {
+    if (kind === -1) { sweep(); return; }
     const entry = callbacks.get(id);
     if (entry === undefined) return;
     if (!entry.repeat || entry.realm.discarded) callbacks.delete(id);

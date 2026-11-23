@@ -11,6 +11,17 @@ native!(take_adopted, false, realm, |ctx| {
     set_adopted_pending(false);
     Ok(HandleList(ctx.agent.take_adopted()))
 });
+// `sweepGroups()`: the wrapper sweep's candidates, flat `count, handle…`
+// per kept detached subtree (Agent::sweep_groups).
+native!(sweep_groups, false, realm, |ctx| Ok(HandleList(
+    ctx.agent.sweep_groups(ctx.document)
+)));
+// `releaseHandle(handle)`: the handle's wrapper was collected.
+native!(release_handle, false, realm, |ctx| {
+    let handle = ctx.int(0)?;
+    ctx.agent.release_handle(handle as u32);
+    Ok(())
+});
 // `takeDiscarded()`: handles of nodes of discarded documents; the kernel
 // drops their wrappers.
 native!(take_discarded, false, realm, |ctx| Ok(HandleList(

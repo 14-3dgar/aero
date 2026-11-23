@@ -5,9 +5,10 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScriptLimits {
-    /// Nodes in all document arenas of the agent, detached storage included.
+    /// Live nodes in all document arenas of the agent (detached nodes script
+    /// still reaches included; reclaimed ones are not).
     pub max_nodes: usize,
-    /// Cumulative text/attribute/markup bytes written through DOM mutations.
+    /// Text/attribute/markup bytes one task may write through DOM mutations.
     pub mutation_bytes: usize,
     /// One external, dynamic inline or host-evaluated script, and one bridge request.
     pub script_bytes: usize,
@@ -15,8 +16,6 @@ pub struct ScriptLimits {
     pub total_script_bytes: usize,
     /// External script and stylesheet requests per document.
     pub script_resources: usize,
-    /// MutationObserver identities per realm; `None` is unbounded.
-    pub observers: Option<usize>,
     /// Tasks run after load when no host driver retains the session.
     pub max_tasks: usize,
     /// Virtual milliseconds of timer activity simulated after load.
@@ -48,7 +47,6 @@ impl ScriptLimits {
         script_bytes: crate::parser::MAX_HTML_BYTES,
         total_script_bytes: 16 * 1024 * 1024,
         script_resources: 512,
-        observers: Some(4096),
         max_tasks: 10_000,
         task_horizon_ms: 5_000,
         max_budget: Duration::from_secs(30),
@@ -59,8 +57,8 @@ impl ScriptLimits {
         memory_bytes: 4 << 30,
     };
 
-    /// Local benchmark runs: large arenas and script bundles, unbounded
-    /// observers, and a 60 s budget per load or turn with no total cap.
+    /// Local benchmark runs: large arenas and script bundles, and a 60 s
+    /// budget per load or turn with no total cap.
     pub fn benchmark() -> Self {
         Self {
             max_nodes: 8_000_000,
@@ -68,7 +66,6 @@ impl ScriptLimits {
             script_bytes: 64 * 1024 * 1024,
             total_script_bytes: 512 * 1024 * 1024,
             script_resources: 8192,
-            observers: None,
             max_budget: Duration::from_secs(60),
             console_messages: 100_000,
             max_realms: 256,

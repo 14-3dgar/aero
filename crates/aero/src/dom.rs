@@ -172,6 +172,9 @@ pub struct Document {
     /// Roots of subtrees removed from a parent since the last
     /// `reclaim_detached` (they may have been inserted again since).
     detached: Vec<NodeId>,
+    /// Detached roots `reclaim_detached` could not free because something
+    /// named a node in them (see `kept_roots`).
+    kept_detached: Vec<NodeId>,
     /// Slots freed by `reclaim_detached`, reused by `create`.
     free: Vec<u32>,
     /// Streaming parsers building into this document (they hold open
@@ -235,6 +238,33 @@ impl Default for Document {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Elements other machinery names by id (loads, frames, form association,
+/// templates…): never freed by `reclaim_detached`.
+#[cfg_attr(not(feature = "script"), allow(dead_code))]
+fn is_tracked(element: &Element) -> bool {
+    element.template.is_some()
+        || matches!(
+            &*element.name.local,
+            "script"
+                | "style"
+                | "link"
+                | "iframe"
+                | "frame"
+                | "object"
+                | "embed"
+                | "img"
+                | "video"
+                | "audio"
+                | "source"
+                | "template"
+                | "base"
+                | "meta"
+                | "svg"
+                | "canvas"
+                | "form"
+        )
 }
 
 impl Document {
@@ -667,30 +697,36 @@ impl Document {
     /// Frees the subtrees removed from their parents since the last call that
     /// are still parentless and that nothing outside the arena can name:
     /// `referenced` is true for nodes script holds (handles) or the host
-    /// tracks. Subtrees with nodes other machinery tracks by id (scripts,
-    /// style and link elements, frames, media, templates, slots, interaction
-    /// targets) are kept, and nothing is freed while
-    /// mutation observers, custom element definitions or shadow trees exist
-    /// (records, reactions and slot assignments name nodes). Freed slots get a new generation, so stale ids
-    /// stop resolving, and `create` reuses them.
+    /// tracks. Subtrees holding a node named elsewhere (interaction targets,
+    /// pending mutation records or custom element reactions, observer
+    /// registrations, pending slotchange signals) are kept whole in
+    /// `kept_detached`, where `sweep_roots` finds them again once script let
+    /// go of them. Elements other machinery tracks by id (scripts, style and
+    /// link elements, frames, media, templates, forms…) are not freed: they
+    /// are cut out of the freed subtree and stay as parentless roots. Shadow
+    /// trees of freed hosts are freed with them. Freed slots get a new
+    /// generation, so stale ids stop resolving, and `create` reuses them.
     #[cfg_attr(not(feature = "script"), allow(dead_code))]
     pub(crate) fn reclaim_detached(&mut self, referenced: impl Fn(NodeId) -> bool) -> usize {
         if self.detached.is_empty() {
             return 0;
         }
         let roots = std::mem::take(&mut self.detached);
-        #[cfg(feature = "script")]
-        if self.records_reactions() {
+        // Streaming parsers hold open elements by id.
+        if self.parsers > 0 {
+            let parentless = roots
+                .into_iter()
+                .filter(|&id| self.get(id).is_some_and(|node| node.parent.is_none()))
+                .collect::<Vec<_>>();
+            self.kept_detached.extend(parentless);
             return 0;
         }
-        // Shadow trees track hosts, slots and manually assigned nodes by id.
-        if self.observers.active() || self.has_shadow_trees() || self.parsers > 0 {
-            return 0;
-        }
+        let named = self.named_elsewhere();
         let ui = self.interaction;
         let targets = [ui.hover, ui.active, ui.focus, ui.target];
         let mut freed = 0;
         let mut nodes = Vec::new();
+        let mut orphans = Vec::new();
         'roots: for root in roots {
             let Some(node) = self.get(root) else {
                 continue;
@@ -699,50 +735,55 @@ impl Document {
                 continue;
             }
             nodes.clear();
-            let mut pending = vec![root];
-            while let Some(id) = pending.pop() {
+            orphans.clear();
+            let mut pending = vec![(root, false)];
+            while let Some((id, via_host)) = pending.pop() {
                 let Some(node) = self.get(id) else {
                     continue 'roots;
                 };
-                if referenced(id) || targets.contains(&Some(id)) {
+                if referenced(id)
+                    || targets.contains(&Some(id))
+                    || named.contains(&id)
+                    || self.observers.observes(id)
+                    || self.shadows.signal_set.contains(&id)
+                {
+                    self.kept_detached.push(root);
                     continue 'roots;
                 }
                 match &node.kind {
                     NodeKind::Element(element) => {
-                        let tracked = element.template.is_some()
-                            || matches!(
-                                &*element.name.local,
-                                "script"
-                                    | "style"
-                                    | "link"
-                                    | "iframe"
-                                    | "frame"
-                                    | "object"
-                                    | "embed"
-                                    | "img"
-                                    | "video"
-                                    | "audio"
-                                    | "source"
-                                    | "slot"
-                                    | "template"
-                                    | "base"
-                                    | "meta"
-                                    | "svg"
-                                    | "canvas"
-                                    | "form"
-                            );
-                        if tracked {
-                            continue 'roots;
+                        if is_tracked(element) {
+                            if id == root {
+                                continue 'roots;
+                            }
+                            orphans.push(id);
+                            continue;
+                        }
+                        if let Some(shadow) = self.shadow_root(id).as_ref() {
+                            pending.push((*shadow, true));
                         }
                     }
                     NodeKind::Text(_) | NodeKind::Comment(_) => {}
-                    _ => continue 'roots,
+                    NodeKind::Fragment if via_host => {}
+                    _ => {
+                        if id == root {
+                            continue 'roots;
+                        }
+                        orphans.push(id);
+                        continue;
+                    }
                 }
                 nodes.push(id);
                 let mut child = node.first_child;
                 while let Some(c) = child {
-                    pending.push(c);
+                    pending.push((c, false));
                     child = self.get(c).and_then(|n| n.next_sibling);
+                }
+            }
+            // Tracked nodes leave the freed subtree as roots of their own.
+            for &orphan in &orphans {
+                if self.get(orphan).and_then(|n| n.parent).is_some() {
+                    let _ = self.detach_with_observers(orphan, false);
                 }
             }
             for &id in &nodes {
@@ -751,6 +792,72 @@ impl Document {
             }
         }
         freed
+    }
+
+    /// Nodes named by pending mutation records or custom element reactions.
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    fn named_elsewhere(&self) -> aero_style::FxHashSet<NodeId> {
+        let mut named = self.observers.named_nodes();
+        #[cfg(feature = "script")]
+        for reaction in &self.script_state.reactions {
+            named.insert(reaction.node());
+        }
+        named
+    }
+
+    /// Detached roots kept by `reclaim_detached` (some node in them was
+    /// referenced), still parentless, without duplicates. They stay kept;
+    /// `requeue_kept` gives them to the next `reclaim_detached`.
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) fn kept_roots(&mut self) -> Vec<NodeId> {
+        let mut seen = aero_style::FxHashSet::default();
+        let root = self.root;
+        let kept = std::mem::take(&mut self.kept_detached);
+        let kept: Vec<NodeId> = kept
+            .into_iter()
+            .filter(|&id| {
+                id != root
+                    && self.get(id).is_some_and(|node| node.parent.is_none())
+                    && seen.insert(id)
+            })
+            .collect();
+        self.kept_detached = kept.clone();
+        kept
+    }
+
+    /// Moves the kept roots back to the reclaim queue (after script released
+    /// handles in them).
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) fn requeue_kept(&mut self) {
+        let kept = std::mem::take(&mut self.kept_detached);
+        self.detached.extend(kept);
+    }
+
+    /// Shadow-including inclusive descendants of a detached root, the subtree
+    /// `reclaim_detached` would free together.
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub(crate) fn detached_subtree(&self, root: NodeId, mut f: impl FnMut(NodeId)) {
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let Some(node) = self.get(id) else {
+                continue;
+            };
+            f(id);
+            if let Some(shadow) = self.shadow_root(id).as_ref() {
+                pending.push(*shadow);
+            }
+            let mut child = node.first_child;
+            while let Some(c) = child {
+                pending.push(c);
+                child = self.get(c).and_then(|n| n.next_sibling);
+            }
+        }
+    }
+
+    /// Live nodes of the arena (slots minus freed ones), what node budgets
+    /// count.
+    pub fn live_len(&self) -> usize {
+        self.slots.len() - self.free.len()
     }
 
     #[cfg_attr(not(feature = "script"), allow(dead_code))]
@@ -765,6 +872,7 @@ impl Document {
         }
         self.owners.remove(&id);
         self.scroll_offsets.remove(&id);
+        self.forget_shadow_state(id);
         #[cfg(feature = "script")]
         self.disabled_styles.remove(&id);
         if index < self.summaries.len() {
@@ -942,6 +1050,7 @@ impl Document {
             summaries: Vec::new(),
             summary_blocks: Vec::new(),
             detached: Vec::new(),
+            kept_detached: Vec::new(),
             free: Vec::new(),
             parsers: 0,
             render_gen: std::sync::atomic::AtomicU32::new(1),
@@ -1105,6 +1214,9 @@ impl Document {
             self.script_state.frames.elements.push(id);
             self.script_state.frames.dirty = true;
         }
+        // A node never inserted anywhere is a detached root too.
+        #[cfg(feature = "script")]
+        self.detached.push(id);
         id
     }
 
@@ -1728,9 +1840,11 @@ mod tests {
         assert_eq!(d.len(), len);
         assert_ne!(fresh, a);
         assert!(d.get(a).is_none());
-        // Re-inserted subtrees and observed documents are left alone.
+        // Re-inserted subtrees are left alone; the never-inserted `fresh`
+        // is a detached root too.
         d.append(list, b).unwrap();
-        assert_eq!(d.reclaim_detached(|_| false), 0);
+        assert_eq!(d.reclaim_detached(|_| false), 1);
+        assert!(d.get(fresh).is_none());
         assert!(d.get(b).is_some());
     }
 

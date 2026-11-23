@@ -69,17 +69,23 @@ const observerOptions = options => {
 class MutationObserver {
   constructor(callback) {
     if (typeof callback !== 'function') throw new TypeError('callback must be callable');
-    if (observerState.id >= AERO_MAX_OBSERVERS) throw new TypeError('mutation observer identity limit exceeded');
     const identity = ++observerState.id;
     // Records are built with the observer's own realm's interfaces.
-    observerSlots.set(this, {identity, callback, record: observerRecord}); observerObjects.set(identity, this);
+    observerSlots.set(this, {identity, callback, record: observerRecord});
   }
+  // Only observers with registrations are held (their targets would hold
+  // them), so observers a page made and dropped are collected.
   observe(target, options) {
     const slot = observerSlot(observerSlots, this), handle = id(target);
     const converted = observerOptions(options);
     call('observe', handle, slot.identity, converted);
+    observerObjects.set(slot.identity, this);
   }
-  disconnect() { call('observerDisconnect', 0, observerSlot(observerSlots, this).identity); }
+  disconnect() {
+    const identity = observerSlot(observerSlots, this).identity;
+    call('observerDisconnect', 0, identity);
+    observerObjects.delete(identity);
+  }
   takeRecords() { return call('observerRecords', 0, observerSlot(observerSlots, this).identity).map(observerRecord); }
 }
 const notifyMutationObservers = () => {

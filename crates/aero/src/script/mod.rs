@@ -1166,6 +1166,58 @@ fn run_task(
         host::update_rendering();
     }
     event_loop::end_task();
+    sweep_wrappers(runtime, global);
+}
+
+/// Kind of the kernel call that sweeps node wrappers (kernel.js `sweep`).
+const SWEEP_KIND: i32 = -1;
+
+/// Between tasks: resets the per-task DOM write budget and, once enough
+/// nodes accumulated, lets the kernel find the wrappers of detached nodes
+/// that script no longer reaches, so their nodes can be freed. Runs with no
+/// turn deadline, so the sweep is never interrupted halfway.
+fn sweep_wrappers(runtime: &mut Runtime, global: mozjs::rust::HandleObject) {
+    let due = host::with_agent(|agent| {
+        agent.end_task_accounting();
+        Ok(agent.sweep_due())
+    })
+    .unwrap_or(false);
+    if !due {
+        return;
+    }
+    let mut realm = AutoRealm::new_from_handle(runtime.cx(), global);
+    let (global, cx) = realm.global_and_reborrow();
+    let mut slot = UndefinedValue();
+    unsafe {
+        mozjs::glue::JS_GetReservedSlot(global.get(), event_loop::TASK_SLOT, &mut slot);
+    }
+    rooted!(&in(cx) let kernel = slot);
+    if !kernel.get().is_object() {
+        return;
+    }
+    rooted!(&in(cx) let arguments = mozjs::gc::ValueArray::new([
+        Int32Value(SWEEP_KIND),
+        Int32Value(0),
+        DoubleValue(0.0),
+    ]));
+    rooted!(&in(cx) let mut result = UndefinedValue());
+    let ok = unsafe {
+        JS_CallFunctionValue(
+            cx,
+            global,
+            kernel.handle(),
+            &mozjs::jsapi::HandleValueArray::from(&arguments),
+            result.handle_mut(),
+        )
+    };
+    if !ok {
+        let error = host::take_exception(cx);
+        eprintln!("aero: wrapper sweep failed: {error}");
+    }
+    let _ = host::with_agent(|agent| {
+        agent.finish_sweep();
+        Ok(())
+    });
 }
 
 /// Returns the next host script, or None to close the session. Errors are from

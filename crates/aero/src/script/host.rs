@@ -112,6 +112,15 @@ impl HandleIndex {
     fn contains_key(&self, node: &NodeId) -> bool {
         self.get(*node).is_some()
     }
+    fn remove(&mut self, node: NodeId) {
+        let arena = node.arena();
+        if let Some((_, slots)) = self.arenas.iter_mut().find(|(id, _)| *id == arena)
+            && let Some(slot) = slots.get_mut(node.arena_index())
+            && slot.0 == node.generation()
+        {
+            *slot = (0, 0);
+        }
+    }
     fn insert(&mut self, node: NodeId, handle: u32) {
         let arena = node.arena();
         let slots = match self.arenas.iter().position(|(id, _)| *id == arena) {
@@ -176,7 +185,19 @@ pub(super) struct Agent {
     /// Handles of nodes of discarded documents, for the kernel to forget
     /// their wrappers (`takeDiscarded`).
     discarded_handles: Vec<u32>,
+    /// Handles the kernel released (their wrappers were collected), reused
+    /// by `id`.
+    free_handles: Vec<u32>,
+    /// Handles retargeted by adoption across arenas: the old node keeps
+    /// naming them, so they are never reused.
+    pinned_handles: aero_style::FxHashSet<u32>,
+    /// Live nodes over every arena at which the next wrapper sweep runs
+    /// (`sweep_due`).
+    sweep_at: usize,
 }
+
+/// Live nodes below which no wrapper sweep runs.
+const SWEEP_MIN_NODES: usize = 20_000;
 
 /// The child browsing context of an iframe element: the realm of its current
 /// document and the number of navigations started (a superseded navigation's
@@ -728,6 +749,9 @@ impl Agent {
             frames: Default::default(),
             retired: Vec::new(),
             discarded_handles: Vec::new(),
+            free_handles: Vec::new(),
+            pinned_handles: Default::default(),
+            sweep_at: SWEEP_MIN_NODES,
         }
     }
     fn top(&self) -> &DocEntry {
@@ -968,8 +992,11 @@ impl Agent {
     /// The node budget left to `document`'s arena: the budget covers every
     /// arena of the agent, so the other arenas' nodes count against it.
     pub(super) fn node_budget(&self, document: &Document) -> usize {
+        // Free slots of the document's own arena are reused first, so they
+        // add to its budget (budgets count live nodes, `Document::live_len`).
+        let free = document.len() - document.live_len();
         if self.arenas.len() == 1 {
-            return self.limits.max_nodes;
+            return self.limits.max_nodes + free;
         }
         let others: usize = self
             .docs
@@ -977,9 +1004,9 @@ impl Agent {
             .flatten()
             .filter_map(|entry| entry.document.try_borrow().ok())
             .filter(|other| other.arena_id() != document.arena_id())
-            .map(|other| other.len())
+            .map(|other| other.live_len())
             .sum();
-        self.limits.max_nodes.saturating_sub(others)
+        self.limits.max_nodes.saturating_sub(others) + free
     }
     /// Fails when one more node would exceed the node budget.
     pub(super) fn reserve_node(&self, document: &Document) -> anyhow::Result<()> {
@@ -989,7 +1016,11 @@ impl Agent {
         );
         Ok(())
     }
-    /// Charges mutation bytes against the cumulative budget.
+    /// Called between tasks: the DOM write budget is per task.
+    pub(super) fn end_task_accounting(&mut self) {
+        self.mutation_bytes = 0;
+    }
+    /// Charges mutation bytes against the per-task budget.
     pub(super) fn charge(&mut self, bytes: usize) -> anyhow::Result<()> {
         anyhow::ensure!(
             bytes
@@ -999,8 +1030,8 @@ impl Agent {
                     .saturating_sub(self.mutation_bytes),
             "DOM mutation byte budget exceeded"
         );
-        // Conservative cumulative budget: detached nodes are retained by this
-        // arena, and repeated replacements must not grow it without bound.
+        // Bounds what one task can write; memory over time is bounded by the
+        // node budget, node reclamation and the renderer's memory limit.
         self.mutation_bytes += bytes;
         Ok(())
     }
@@ -1328,10 +1359,104 @@ impl Agent {
         if let Some(id) = self.ids.get(node) {
             return id;
         }
+        if let Some(id) = self.free_handles.pop() {
+            self.nodes[id as usize - 1] = node;
+            self.ids.insert(node, id);
+            return id;
+        }
         let id = self.nodes.len() as u32 + 1;
         self.nodes.push(node);
         self.ids.insert(node, id);
         id
+    }
+    /// Live nodes over every arena of the agent.
+    fn live_nodes(&self) -> usize {
+        self.docs
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.document.try_borrow().ok())
+            .map(|document| document.live_len())
+            .sum()
+    }
+    /// Whether enough nodes accumulated since the last wrapper sweep (the
+    /// live count doubled, or it nears the node budget) for another.
+    pub(super) fn sweep_due(&self) -> bool {
+        if !self.adopted.is_empty() {
+            return false;
+        }
+        let live = self.live_nodes();
+        live >= self.sweep_at.min(self.limits.max_nodes / 2)
+    }
+    /// The wrapper sweep's candidates: for each detached subtree that script
+    /// kept (see `Document::kept_roots`), the handles of its nodes, flat as
+    /// `count, handle…`. Subtrees without handles go straight back to the
+    /// reclaim queue.
+    /// `current` is the calling native's document (borrowed by it).
+    pub(super) fn sweep_groups(&mut self, current: &mut Document) -> Vec<u32> {
+        let mut out = Vec::new();
+        for entry in self.docs.iter().flatten() {
+            let mut borrowed = entry.document.try_borrow_mut().ok();
+            let document: &mut Document = match borrowed.as_deref_mut() {
+                Some(document) => document,
+                // RefCell::as_ptr does not borrow: this is the caller's document.
+                None if std::ptr::eq(entry.document.as_ptr(), &*current) => &mut *current,
+                None => continue,
+            };
+            document.reclaim_detached(|node| self.ids.contains_key(&node));
+            for root in document.kept_roots() {
+                let start = out.len();
+                out.push(0);
+                document.detached_subtree(root, |node| {
+                    if let Some(handle) = self.ids.get(node) {
+                        out.push(handle);
+                    }
+                });
+                let count = out.len() - start - 1;
+                if count == 0 {
+                    out.truncate(start);
+                } else {
+                    out[start] = count as u32;
+                }
+            }
+        }
+        out
+    }
+    /// Forgets a handle whose wrapper the kernel found collected; its node
+    /// becomes reclaimable and the handle reusable.
+    pub(super) fn release_handle(&mut self, handle: u32) {
+        let Some(&node) = handle
+            .checked_sub(1)
+            .and_then(|index| self.nodes.get(index as usize))
+        else {
+            return;
+        };
+        if self.ids.get(node) != Some(handle) {
+            return;
+        }
+        self.ids.remove(node);
+        if !self.pinned_handles.contains(&handle) {
+            self.free_handles.push(handle);
+        }
+    }
+    /// Ends a wrapper sweep: frees the kept subtrees nothing names any more
+    /// and sets the next sweep's threshold.
+    pub(super) fn finish_sweep(&mut self) {
+        for entry in self.docs.iter().flatten() {
+            let Ok(mut document) = entry.document.try_borrow_mut() else {
+                continue;
+            };
+            document.requeue_kept();
+            document.reclaim_detached(|node| self.ids.contains_key(&node));
+        }
+        let live = self.live_nodes();
+        // Near the budget, sweep again after 5% more nodes; otherwise once the
+        // live count doubled.
+        let near = self.limits.max_nodes / 4 * 3;
+        self.sweep_at = if live * 2 >= near {
+            (live + live / 20).max(live + 1000)
+        } else {
+            (live * 2).max(SWEEP_MIN_NODES.min(self.limits.max_nodes / 2))
+        };
     }
     fn optional(&mut self, node: Option<NodeId>) -> Json {
         node.map_or(Json::Null, |n| json!(self.id(n)))
@@ -1397,6 +1522,7 @@ impl Agent {
                 self.nodes[handle as usize - 1] = new;
                 self.ids.insert(new, handle);
                 self.adopted.push(handle);
+                self.pinned_handles.insert(handle);
             }
         }
         if !self.adopted.is_empty() {

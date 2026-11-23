@@ -30,6 +30,16 @@ pub(crate) enum Reaction {
     },
 }
 
+impl Reaction {
+    /// The element the reaction is for.
+    pub(crate) fn node(&self) -> NodeId {
+        match self {
+            Self::Created(node) | Self::Connected(node) | Self::Disconnected(node) => *node,
+            Self::Attribute { node, .. } => *node,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ScriptState {
     /// Local names with a custom element definition in the arena's realm.

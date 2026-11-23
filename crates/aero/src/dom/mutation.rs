@@ -129,6 +129,18 @@ impl MutationObservers {
     pub fn pending(&self) -> bool {
         !self.pending.is_empty()
     }
+    /// Every node named by a queued record.
+    pub fn named_nodes(&self) -> aero_style::FxHashSet<NodeId> {
+        let mut named = aero_style::FxHashSet::default();
+        for record in self.records.values().flatten() {
+            named.insert(record.target);
+            named.extend(record.added.iter().copied());
+            named.extend(record.removed.iter().copied());
+            named.extend(record.previous);
+            named.extend(record.next);
+        }
+        named
+    }
     /// Whether some registration (transient ones included) targets `node`.
     pub fn observes(&self, node: NodeId) -> bool {
         self.count > 0 && self.registrations.contains_key(&node)
