@@ -17,6 +17,9 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36
 
 const MAX_REDIRECTS: u32 = 10;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A server that does not start answering in this time fails the request
+/// sooner than the overall limit, freeing its worker for other loads.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A completed fetch.
@@ -52,6 +55,7 @@ impl Fetcher {
             // Error pages are documents too: report the status instead of failing.
             .http_status_as_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(RESPONSE_TIMEOUT))
             .timeout_global(Some(REQUEST_TIMEOUT))
             .build();
         Self {

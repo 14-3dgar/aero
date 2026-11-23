@@ -73,7 +73,10 @@ impl ResourceKind {
     }
 }
 
-const WORKERS: usize = 4;
+/// Fetch threads shared by all pages. A request cancelled while running
+/// (its page closed) keeps its worker until it ends, so a few slow servers
+/// must not starve the next page.
+const WORKERS: usize = 8;
 const MAX_REQUESTS: usize = 512;
 type Fetch = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 type Completed = (u64, std::result::Result<ResourceCompletion, String>);
@@ -127,7 +130,7 @@ impl Drop for PoolInner {
     }
 }
 
-/// Four browser-owned workers shared across navigation-scoped loaders. Closing
+/// Browser-owned workers (`WORKERS`) shared across navigation-scoped loaders. Closing
 /// one loader cancels its queue/results without joining running fetches. The last
 /// pool/loader owner joins workers under the supplied fetch timeout policy.
 /// At most 512 requests are retained across queued, running and pending results,
@@ -490,10 +493,10 @@ mod tests {
             let _ = started.send(());
             Some(b"old".to_vec())
         });
-        for id in 1..=16 {
+        for id in 1..=WORKERS as u64 * 2 {
             old.start(id, "old").unwrap();
         }
-        // Four buffered results and four occupied workers waiting to send.
+        // A channel full of buffered results and every worker waiting to send.
         for _ in 0..WORKERS * 2 {
             entered.recv_timeout(Duration::from_secs(1)).unwrap();
         }
@@ -512,7 +515,7 @@ mod tests {
         for id in 1..=WORKERS as u64 {
             fresh.start(id, "new").unwrap();
         }
-        // All four workers must survive the retired sends, not just one.
+        // Every worker must survive the retired sends, not just one.
         for _ in 0..WORKERS {
             new_entered.recv_timeout(Duration::from_secs(1)).unwrap();
         }
@@ -526,7 +529,7 @@ mod tests {
             ids.push(reply.id);
         }
         ids.sort_unstable();
-        assert_eq!(ids, [1, 2, 3, 4]);
+        assert_eq!(ids, (1..=WORKERS as u64).collect::<Vec<_>>());
     }
 
     #[test]

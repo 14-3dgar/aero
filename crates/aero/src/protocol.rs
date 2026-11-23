@@ -66,6 +66,23 @@ pub(crate) mod base64_bytes {
     }
 }
 
+/// Base64 on the wire for a required binary payload.
+pub(crate) mod base64_vec {
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Timings {
     pub parse_us: u64,
@@ -81,6 +98,8 @@ pub struct Timings {
 
 #[derive(Serialize, Deserialize)]
 pub struct Frame {
+    /// Base64 on the wire.
+    #[serde(with = "base64_vec")]
     pub png: Vec<u8>,
     pub dom: String,
     /// Computed-style dump (non-initial values) and stylesheet diagnostics.
