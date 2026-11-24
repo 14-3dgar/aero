@@ -485,6 +485,30 @@ native!(set_scroll_offset, false, |ctx| {
     ctx.agent
         .scroll_element(ctx.document, ctx.realm, node, axis(left), axis(top), user)
 });
+// `hasImages(node)`: whether the node's document ever created an HTML img.
+native!(has_images, false, |ctx| {
+    ctx.node(0)?;
+    Ok(ctx.document.has_img_elements())
+});
+// `imageState(img)`: `[url, state, width, height]`, state 0 without a
+// source, 1 loading, 2 loaded (with its natural size), 3 broken.
+native!(image_state, false, |ctx| {
+    use crate::render::ImageLoad;
+    let node = ctx.node(0)?;
+    let (url, state, width, height) =
+        match ctx.agent.image_load_of(ctx.document, ctx.realm, node)? {
+            ImageLoad::None => (String::new(), 0, 0, 0),
+            ImageLoad::Pending(url) => (url, 1, 0, 0),
+            ImageLoad::Loaded(url, width, height) => (url, 2, width, height),
+            ImageLoad::Broken(url) => (url, 3, 0, 0),
+        };
+    Ok(super::Items(vec![
+        super::Item::Str(url),
+        super::Item::Int(state),
+        super::Item::Num(f64::from(width)),
+        super::Item::Num(f64::from(height)),
+    ]))
+});
 // Flat `[x, y, width, height, ...]` of the element's client rects.
 native!(client_rects, false, |ctx| {
     let node = ctx.node(0)?;

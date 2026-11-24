@@ -85,6 +85,7 @@
       else if (kind === IDLE || kind === IDLE_TIMEOUT) applyCallback(entry.callback, globalThis, [idleDeadline(argument, kind === IDLE_TIMEOUT)]);
       else applyCallback(entry.callback, globalThis, entry.args);
     } catch (error) { reportException(error); }
+    if (realm.checkImages) realm.checkImages();
   };
   Object.assign(globalThis, {
     setTimeout: (handler, timeout = 0, ...args) => addTimer(handler, timeout, args, false),
@@ -116,6 +117,7 @@
   const fire = (target, type, bubbles) => fireEvent(target, type, {bubbles, cancelable: false});
   const lifecycle = {
     interactive() {
+      if (realm.checkImages) realm.checkImages();
       // Reactions to the last parsed elements run before the document
       // becomes interactive.
       processReactions([], true);

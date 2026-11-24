@@ -1162,6 +1162,25 @@ impl Agent {
         let scrollable = |value: &str| container && (!user || matches!(value, "scroll" | "auto"));
         Ok((scrollable(&x), scrollable(&y)))
     }
+    /// The load state of an `<img>` of realm `index`'s document, from the
+    /// resources fetched for its view.
+    pub(super) fn image_load_of(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+    ) -> anyhow::Result<crate::render::ImageLoad> {
+        let entry = self.entry_mut(index)?;
+        let view = entry.view.borrow();
+        let url = view.inputs.url.as_deref().or(view.fallback_base.as_deref());
+        Ok(crate::render::image_load(
+            document,
+            node,
+            &view.inputs.resources,
+            url,
+            view.inputs.width as f32,
+        ))
+    }
     /// The scroll position `(scrollLeft, scrollTop)` of an element of realm
     /// `index`'s document, within its current scroll range.
     pub(super) fn scroll_offset_of(

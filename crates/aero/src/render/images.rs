@@ -431,6 +431,85 @@ pub fn load_document_images_for(
     cache
 }
 
+/// How an `<img>`'s load stands, for script (`complete`, `naturalWidth`, load
+/// and error events).
+#[derive(Debug, PartialEq)]
+pub enum ImageLoad {
+    /// No source to load.
+    None,
+    /// The URL whose bytes have not arrived yet.
+    Pending(String),
+    /// The URL and its natural size.
+    Loaded(String, u32, u32),
+    /// The URL, which failed to load or decode.
+    Broken(String),
+}
+
+/// The load state of the `<img>` `id`: the source it selects (as layout does),
+/// resolved against the document's base URL, looked up in the fetched
+/// `resources` (a missing entry is still loading; one without bytes failed).
+pub fn image_load(
+    doc: &Document,
+    id: NodeId,
+    resources: &[crate::protocol::Resource],
+    document_url: Option<&str>,
+    viewport_width: f32,
+) -> ImageLoad {
+    let device = aero_style::Device {
+        viewport_width,
+        ..aero_style::Device::default()
+    };
+    let Some(img) = DomElement::new(doc, id) else {
+        return ImageLoad::None;
+    };
+    let Some(src) = select_image_source(doc, id, img, &device).filter(|s| !s.trim().is_empty())
+    else {
+        return ImageLoad::None;
+    };
+    let document_url = document_url.and_then(|u| url::Url::parse(u).ok());
+    let base = doc
+        .base_href(doc.root)
+        .and_then(|href| match &document_url {
+            Some(url) => url.join(href).ok(),
+            None => url::Url::parse(href).ok(),
+        })
+        .or(document_url);
+    let resolved = match &base {
+        Some(base) => base.join(src.trim()).ok(),
+        None => url::Url::parse(src.trim()).ok(),
+    };
+    let Some(url) = resolved else {
+        return ImageLoad::Broken(src);
+    };
+    let bytes = if url.scheme() == "data" {
+        crate::subresource::decode_data_url(url.as_str())
+    } else {
+        match resources.iter().find(|r| r.url == url.as_str()) {
+            None => return ImageLoad::Pending(url.into()),
+            Some(resource) => resource.bytes.clone(),
+        }
+    };
+    match bytes.as_deref().and_then(natural_size) {
+        Some((width, height)) => ImageLoad::Loaded(url.into(), width, height),
+        None => ImageLoad::Broken(url.into()),
+    }
+}
+
+/// The natural size of encoded image bytes, read from the header where the
+/// format allows (an SVG is parsed for its intrinsic size).
+fn natural_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if looks_like_svg(bytes) {
+        let data = ImageData::from_bytes(bytes)?;
+        return Some((data.width(), data.height()));
+    }
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    within_limits(width, height).then_some((width, height))
+}
+
 /// The URL an `<img>` loads (HTML §4.8.4.3): the first matching `<source>` of an
 /// enclosing `<picture>`, else the image's own `srcset`/`src`.
 fn select_image_source(

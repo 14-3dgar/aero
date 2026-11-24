@@ -14,8 +14,10 @@
   const intersectionEntryStates = K.table('intersectionObserverEntries');
   const layoutApply = Reflect.apply, layoutFreeze = Object.freeze;
   let renderId = 0;
+  // The rendering steps run while observers exist or the document has
+  // images whose loads script watches (elements.js sets realm.watchImages).
   const syncRendering = force => {
-    const active = resizeObservers.size > 0 || intersectionObservers.size > 0;
+    const active = resizeObservers.size > 0 || intersectionObservers.size > 0 || realm.watchImages === true;
     if (active && !renderId && !realm.discarded) {
       renderId = N.renderAdd();
       callbacks.set(renderId, {kind: RENDER, callback: null, args: [], repeat: true, realm});
@@ -26,6 +28,7 @@
     }
     if (force && renderId) N.renderForce();
   };
+  realm.syncRendering = syncRendering;
   const isElement = value => handleOf(value) !== undefined && kindOf(value).type === 1;
   const isDocument = value => handleOf(value) !== undefined && kindOf(value).type === 9;
   const elementArgument = (target, what) => {
@@ -358,6 +361,7 @@
   };
   renderStep = time => {
     if (realm.discarded) return;
+    if (realm.imageStep) realm.imageStep();
     if (resizeObservers.size) resizeStep();
     if (intersectionObservers.size) intersectionStep(time);
     N.renderDone();

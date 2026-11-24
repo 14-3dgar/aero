@@ -552,9 +552,39 @@
   defineInterface('HTMLTrackElement', ['track'], {reflect: {kind: ['string'], src: ['url'], srclang: ['string'],
     label: ['string'], default: ['boolean']}});
 
-  // <img>: the script process decodes no images, so natural sizes are 0 and
-  // an image counts as complete (no load or error events are fired yet).
+  // <img>: the browser fetches the source layout selects; N.imageState reads
+  // how that load stands ([url, state, width, height], state 0 no source,
+  // 1 loading, 2 loaded, 3 broken). Each rendering step looks at the
+  // document's images and fires load or error once per settled URL
+  // (https://html.spec.whatwg.org/#updating-the-image-data, simplified: an
+  // image the page never renders, like a detached new Image(), stays loading).
   const IMG_TAGS = ['img'];
+  const imageState = node => N.imageState(htmlHandle(node, IMG_TAGS));
+  const imageLoads = new WeakMap();
+  const checkImage = node => {
+    const [url, state] = imageState(node);
+    let record = imageLoads.get(node);
+    if (record === undefined || record.url !== url) {
+      record = {url, settled: false};
+      imageLoads.set(node, record);
+    }
+    if (record.settled || state === 1 || (state === 0 && !N.hasAttribute(handleOf(node), 'src'))) return;
+    record.settled = true;
+    postTask(1, () => fireEvent(node, state === 2 ? 'load' : 'error', {bubbles: false, cancelable: false}));
+  };
+  // Image loads are watched once the document has made an img element.
+  realm.watchImages = false;
+  realm.checkImages = () => {
+    if (realm.watchImages || !N.hasImages(handleOf(document))) return;
+    realm.watchImages = true;
+    realm.syncRendering(true);
+  };
+  realm.imageStep = () => {
+    for (const handle of N.queryAll(handleOf(document), 'img')) {
+      const node = wrap(handle);
+      if (kindOf(node).namespace === HTML_NS) checkImage(node);
+    }
+  };
   const imageSize = (node, attribute) => {
     const value = parseInteger(N.getAttribute(htmlHandle(node, IMG_TAGS), attribute));
     return value === null || value < 0 ? 0 : value;
@@ -564,11 +594,25 @@
     set width(value) { setAttribute(htmlHandle(this, IMG_TAGS), 'width', String(Number(value) >>> 0)); },
     get height() { return imageSize(this, 'height'); },
     set height(value) { setAttribute(htmlHandle(this, IMG_TAGS), 'height', String(Number(value) >>> 0)); },
-    get naturalWidth() { htmlHandle(this, IMG_TAGS); return 0; },
-    get naturalHeight() { htmlHandle(this, IMG_TAGS); return 0; },
-    get complete() { htmlHandle(this, IMG_TAGS); return true; },
-    get currentSrc() { return this.src; },
-    decode() { htmlHandle(this, IMG_TAGS); return Promise.resolve(); },
+    get naturalWidth() { return imageState(this)[2]; },
+    get naturalHeight() { return imageState(this)[3]; },
+    get complete() { return imageState(this)[1] !== 1; },
+    get currentSrc() { return imageState(this)[0]; },
+    decode() {
+      const state = imageState(this)[1];
+      if (state === 2) return Promise.resolve();
+      if (state !== 1) return Promise.reject(new DOMException('The source image cannot be decoded.', 'EncodingError'));
+      return new Promise((resolve, reject) => {
+        const settle = event => {
+          this.removeEventListener('load', settle);
+          this.removeEventListener('error', settle);
+          if (event.type === 'load') resolve();
+          else reject(new DOMException('The source image cannot be decoded.', 'EncodingError'));
+        };
+        this.addEventListener('load', settle);
+        this.addEventListener('error', settle);
+      });
+    },
   }, reflect: {alt: ['string'], src: ['url'], srcset: ['string'], sizes: ['string'], crossOrigin: ['string', 'crossorigin'],
     useMap: ['string', 'usemap'], isMap: ['boolean', 'ismap'], referrerPolicy: ['string', 'referrerpolicy'],
     decoding: ['string'], loading: ['string'], name: ['string'], align: ['string'], border: ['string'],

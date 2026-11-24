@@ -62,6 +62,7 @@ fn urls_navigation_storage_and_encoding() {
     focus_scrolls_into_view(&engine);
     document_all(&engine);
     title_ignores_svg_titles(&engine);
+    image_load_events(&engine);
     encoding_base64_and_crypto(&engine);
     review_edge_cases(&engine);
 }
@@ -533,4 +534,19 @@ fn title_ignores_svg_titles(engine: &ScriptEngine) {
          document.title = saved;",
     );
     assert_eq!(result, "true,page,page,icon");
+}
+
+fn image_load_events(engine: &ScriptEngine) {
+    // A 64x40 PNG loads (load event, natural size); undecodable bytes fire error.
+    let result = run_log(
+        engine,
+        "const good = document.createElement('img');
+         good.onload = () => { log.push('load', good.naturalWidth, good.naturalHeight, good.complete); out(); };
+         good.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAIAAADBrGu+AAAAV0lEQVR4nO3PQQkAMAzAwAqrfyZrIvY4BoEIuMzZ/brhgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAseu6I+gLWOzJlMAAAAAElFTkSuQmCC';
+         const bad = document.createElement('img');
+         bad.onerror = () => { log.push('error', bad.naturalWidth, bad.complete); out(); };
+         bad.src = 'data:image/png;base64,AAAA';
+         document.body.append(good, bad);",
+    );
+    assert_eq!(result, "load,64,40,true,error,0,true");
 }

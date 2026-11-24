@@ -157,6 +157,9 @@ pub struct Document {
     form_controls: bool,
     /// Some HTML `base` element was created in this arena (see `base_href`).
     base_elements: bool,
+    /// Some HTML `img` element was created in this arena (script then
+    /// watches image loads).
+    img_elements: bool,
     /// Some `canvas` element was created in this arena (drawing changes how
     /// it paints without touching it).
     canvas_elements: bool,
@@ -1060,6 +1063,7 @@ impl Document {
             owners: Default::default(),
             form_controls: false,
             base_elements: false,
+            img_elements: false,
             canvas_elements: false,
             ids: Default::default(),
             summaries: Vec::new(),
@@ -1162,6 +1166,12 @@ impl Document {
             && element.name.ns == html5ever::ns!(html)
         {
             self.base_elements = true;
+        }
+        if let NodeKind::Element(element) = &kind
+            && &*element.name.local == "img"
+            && element.name.ns == html5ever::ns!(html)
+        {
+            self.img_elements = true;
         }
         if let NodeKind::Element(element) = &kind
             && &*element.name.local == "canvas"
@@ -1728,6 +1738,11 @@ impl Document {
             }
         }
         output
+    }
+
+    /// Whether an HTML `img` element was ever created in this arena.
+    pub fn has_img_elements(&self) -> bool {
+        self.img_elements
     }
 
     /// The first HTML element named `local` under `root`, in tree order.
