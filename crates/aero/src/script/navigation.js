@@ -392,7 +392,8 @@
 
   // Document attributes. Documents made by script (DOMParser,
   // createHTMLDocument) have no browsing context: no location, cookies or focus.
-  const titleElement = handle => N.query(handle, 'title');
+  // The first HTML title element (an SVG icon's <title> does not count).
+  const titleElement = handle => N.queryAll(handle, 'title').find(title => wrap(title).namespaceURI === HTML_NAMESPACE) ?? null;
   const collapse = text => text.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
   const documentDescriptors = {
     location: {get() { documentThis(this); return this === document ? location : null; },

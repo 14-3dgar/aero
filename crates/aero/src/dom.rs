@@ -1730,6 +1730,23 @@ impl Document {
         output
     }
 
+    /// The first HTML element named `local` under `root`, in tree order.
+    pub fn first_html_element(&self, root: NodeId, local: &str) -> Option<NodeId> {
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            if let NodeKind::Element(element) = &self.node(node).kind
+                && &*element.name.local == local
+                && element.name.ns == html5ever::ns!(html)
+            {
+                return Some(node);
+            }
+            let start = nodes.len();
+            nodes.extend(self.children(node));
+            nodes[start..].reverse();
+        }
+        None
+    }
+
     /// The `href` of the first `base` element with one in tree order under `root`
     /// (HTML's frozen base URL source). Arenas that never created a `base` element
     /// answer without walking.

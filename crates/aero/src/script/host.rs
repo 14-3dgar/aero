@@ -623,7 +623,7 @@ pub(super) fn scroll_y() -> f32 {
         })
     })
 }
-/// The top-level document's title: its first `<title>` element's text with
+/// The top-level document's title: its first HTML `<title>` element's text with
 /// whitespace collapsed.
 pub(super) fn title() -> String {
     AGENT.with(|slot| {
@@ -637,7 +637,7 @@ pub(super) fn title() -> String {
             return String::new();
         };
         document
-            .find_element("title")
+            .first_html_element(document.root, "title")
             .map(|title| {
                 document
                     .text_content(title)

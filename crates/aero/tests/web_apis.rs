@@ -61,6 +61,7 @@ fn urls_navigation_storage_and_encoding() {
     platform_interfaces(&engine);
     focus_scrolls_into_view(&engine);
     document_all(&engine);
+    title_ignores_svg_titles(&engine);
     encoding_base64_and_crypto(&engine);
     review_edge_cases(&engine);
 }
@@ -517,4 +518,19 @@ fn document_all(engine: &ScriptEngine) {
         result,
         "undefined,true,true,false,false,true,true,true,true,[object HTMLAllCollection]"
     );
+}
+
+fn title_ignores_svg_titles(engine: &ScriptEngine) {
+    let result = run_log(
+        engine,
+        "const saved = document.title;
+         document.body.insertAdjacentHTML('afterbegin', '<svg id=icon><title>icon</title></svg>');
+         document.head.querySelectorAll('title').forEach(t => t.remove());
+         log.push(document.title === '');
+         document.title = 'page';
+         log.push(document.title, document.head.querySelector('title').textContent, document.getElementById('icon').textContent);
+         document.getElementById('icon').remove();
+         document.title = saved;",
+    );
+    assert_eq!(result, "true,page,page,icon");
 }
