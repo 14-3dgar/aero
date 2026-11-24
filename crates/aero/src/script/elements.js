@@ -252,10 +252,14 @@
     fireFocusEvent(next, 'focus', previous, false, record);
     fireFocusEvent(next, 'focusin', previous, true, record);
   };
-  const focusElement = node => {
+  // Focuses `node` and, unless `scroll` is false (focus({preventScroll}),
+  // a pointer press), scrolls it into view with the least movement.
+  const focusElement = (node, scroll = true) => {
     if (!focusable(node)) return;
-    const record = documentRealm(handleOf(node));
-    if (record !== null) changeFocus(record, node);
+    const handle = handleOf(node), record = documentRealm(handle);
+    if (record === null) return;
+    changeFocus(record, node);
+    if (scroll && N.focused(handleOf(record.document)) === handle) scrollIntoView(handle, 'nearest', 'nearest');
   };
   const blurElement = node => {
     const handle = handleOf(node), record = documentRealm(handle);
@@ -461,7 +465,7 @@
     },
     get isContentEditable() { return editingHost(htmlHandle(this)); },
     click() { htmlHandle(this); clickElement(this); },
-    focus(options = undefined) { htmlHandle(this); focusElement(this); },
+    focus(options = undefined) { htmlHandle(this); focusElement(this, !(options !== null && typeof options === 'object' && options.preventScroll)); },
     blur() { htmlHandle(this); blurElement(this); },
   });
   reflectAll(HTMLElement.prototype, null, {title: ['string'], lang: ['string'], accessKey: ['string', 'accesskey'],

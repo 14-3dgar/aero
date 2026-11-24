@@ -94,7 +94,8 @@
       return;
     }
     if (target === focused) return;
-    focusElement(wrap(target));
+    // Pressing an element focuses it where it is.
+    focusElement(wrap(target), false);
     if (N.focused(topDocument()) === target && editable(target)) {
       const length = N.controlValue(target).length;
       N.setSelection(target, length, length, 0);

@@ -59,6 +59,7 @@ fn urls_navigation_storage_and_encoding() {
     anchors(&engine);
     web_storage(&engine);
     platform_interfaces(&engine);
+    focus_scrolls_into_view(&engine);
     encoding_base64_and_crypto(&engine);
     review_edge_cases(&engine);
 }
@@ -476,4 +477,22 @@ fn platform_interfaces(engine: &ScriptEngine) {
         parts,
         ["aGk=", "data:text/plain;base64", "geo 1", "prompt", "task 7"]
     );
+}
+
+fn focus_scrolls_into_view(engine: &ScriptEngine) {
+    // focus() reveals the element in its scroll containers with the least
+    // movement; preventScroll leaves them alone.
+    let result = run_log(
+        engine,
+        "document.body.insertAdjacentHTML('beforeend', '<div id=box style=\"height:100px;overflow:auto\">' +
+           '<div style=\"height:300px\"></div><button id=first>a</button><div style=\"height:300px\"></div><button id=second>b</button></div>');
+         const box = document.getElementById('box');
+         document.getElementById('first').focus({preventScroll: true});
+         log.push(box.scrollTop);
+         document.getElementById('first').focus();
+         log.push(box.scrollTop > 200 && box.scrollTop < 320);
+         document.getElementById('second').focus();
+         log.push(box.scrollTop > 500);",
+    );
+    assert_eq!(result, "0,true,true");
 }
