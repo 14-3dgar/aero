@@ -1670,8 +1670,14 @@ fn fixup(style: &mut ComputedStyle, parent: &ComputedStyle, cx: ComputeContext) 
     ) {
         style.outline_width = 0.0;
     }
-    // Blockification: root element, floats, and absolutely positioned boxes.
+    // Blockification: root element, floats, absolutely positioned boxes and
+    // flex and grid items (CSS Display 3 §2.7).
+    let item = matches!(
+        parent.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    ) && !cx.is_root;
     if cx.is_root
+        || item
         || style.float != Float::None
         || matches!(style.position, Position::Absolute | Position::Fixed)
     {

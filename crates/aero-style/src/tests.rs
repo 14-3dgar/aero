@@ -353,7 +353,8 @@ fn inheritance_and_relative_units() {
 fn display_fixups_and_none() {
     let (t, ids) = sample();
     let mut s = author(
-        "html { display: inline } li { float: left; display: inline } ul { position: absolute; display: inline-flex } .intro { overflow-x: hidden }",
+        "html { display: inline } li { float: left; display: inline } ul { position: absolute; display: inline-flex } .intro { overflow-x: hidden; display: inline-table } \
+         div { display: grid } p + p { display: inline }",
     );
     let styles = s.style_tree(t.el(ids[0]), |_| Vec::new());
     let get = |i: usize| styles.get(t.el(ids[i])).unwrap();
@@ -361,6 +362,9 @@ fn display_fixups_and_none() {
     assert_eq!(get(6).display, Display::Block);
     assert_eq!(get(5).display, Display::Flex);
     assert_eq!(get(3).overflow_y, Overflow::Auto);
+    // Grid (and flex) items are blockified.
+    assert_eq!(get(3).display, Display::Table);
+    assert_eq!(get(4).display, Display::Block);
 }
 
 #[test]
