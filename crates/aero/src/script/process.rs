@@ -37,9 +37,9 @@ pub enum Command {
         html: Vec<u8>,
         budget_ms: u64,
         view: super::ScriptView,
-        /// The browser's `document.cookie` string for the document's URL.
+        /// The browser's cookies and storage for the document's URL.
         #[serde(default)]
-        cookies: String,
+        state: DocumentState,
     },
     SupplyCompletion(Option<super::resources::ResourceCompletion>),
     ResourceFailure(String),
@@ -75,6 +75,15 @@ pub enum Command {
     /// Trusted user input; the reply is `Input`.
     Input(InputEvent),
     Close,
+}
+
+/// What the browser keeps for a document's origin, given to the renderer
+/// when the document opens: its `document.cookie` string (net/cookies.rs)
+/// and its `localStorage` and `sessionStorage` items (storage.rs).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DocumentState {
+    pub cookies: String,
+    pub storage: crate::storage::StorageSnapshot,
 }
 
 /// Modifier keys held during an input event.
@@ -661,7 +670,7 @@ fn serve_with(
             )?;
             continue;
         }
-        super::bindings::fetch::seed_cookies(None, String::new());
+        super::bindings::fetch::seed_state(None, DocumentState::default());
         let (html, budget_ms, url, resource_loading, view, concurrent, progressive) =
             match request.command {
                 Command::Open {
@@ -688,10 +697,10 @@ fn serve_with(
                     html,
                     budget_ms,
                     view,
-                    cookies,
+                    state,
                 } => (
                     {
-                        super::bindings::fetch::seed_cookies(view.url.clone(), cookies);
+                        super::bindings::fetch::seed_state(view.url.clone(), state);
                         html
                     },
                     budget_ms,

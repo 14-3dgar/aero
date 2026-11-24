@@ -1,6 +1,8 @@
-  // Web Storage: localStorage and sessionStorage, in memory per origin and
-  // shared by the agent's realms (one agent is one tab, so its session
-  // storage is the tab's). Items are also named properties of the Storage
+  // Web Storage: localStorage and sessionStorage per origin, shared by the
+  // agent's realms. A store starts with the items the browser kept for the
+  // origin (`documentStorage`) and sends every change back (`storageWrite`),
+  // so localStorage survives navigations and restarts and sessionStorage
+  // lasts as long as the browser (storage.rs). Items are also named properties of the Storage
   // object, which is a Proxy over a plain Storage instance. `storage` events
   // to other realms are not dispatched yet.
   // Reference: https://html.spec.whatwg.org/#storage.
@@ -18,6 +20,7 @@
     if (previous === undefined) return;
     state.map.delete(key);
     state.bytes -= key.length + previous.length;
+    N.storageWrite(state.area, key);
   };
   class Storage {
     constructor() { throw new TypeError('Illegal constructor'); }
@@ -45,7 +48,13 @@
       if (!arguments.length) throw new TypeError('removeItem requires a key');
       removeStorageItem(state, domString(key));
     }
-    clear() { const state = storageState(this); state.map.clear(); state.bytes = 0; }
+    clear() {
+      const state = storageState(this);
+      if (state.map.size === 0) return;
+      state.map.clear();
+      state.bytes = 0;
+      N.storageWrite(state.area);
+    }
   }
   exposeMembers(Storage);
   Object.defineProperty(Storage.prototype, Symbol.toStringTag, {value: 'Storage', configurable: true});
@@ -56,6 +65,7 @@
     if (size > STORAGE_QUOTA) throw new DOMException(`Setting the value of '${key}' exceeded the quota`, 'QuotaExceededError');
     state.map.set(key, value);
     state.bytes = size;
+    N.storageWrite(state.area, key, value);
   };
   // Named properties are visible unless the prototype chain has the name
   // (Storage has no [LegacyOverrideBuiltIns]); string assignments always set
@@ -102,7 +112,14 @@
   const storageObject = kind => {
     const key = storageKey(kind);
     let state = K.stores.get(key);
-    if (state === undefined) K.stores.set(key, state = {map: new Map(), bytes: 0});
+    if (state === undefined) {
+      K.stores.set(key, state = {map: new Map(), bytes: 0, area: kind});
+      const items = N.documentStorage(kind);
+      for (let i = 0; i + 1 < items.length; i += 2) {
+        state.map.set(items[i], items[i + 1]);
+        state.bytes += items[i].length + items[i + 1].length;
+      }
+    }
     const target = Object.create(Storage.prototype);
     const proxy = new Proxy(target, storageHandler);
     storageStates.set(proxy, state);

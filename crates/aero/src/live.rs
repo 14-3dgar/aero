@@ -573,21 +573,14 @@ impl Driver {
             shared.cursor.clear();
             shared.title.clear();
         });
-        // The browser's cookies for the document (its jar answers an encoded
-        // read like a resource).
-        let cookies = url
-            .as_deref()
-            .filter(|url| crate::net::is_network_url(url))
-            .and_then(|url| fetch(&crate::net::CookieAccess::Read { url: url.into() }.encode()))
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default();
+        let state = document_state(url.as_deref(), &fetch);
         let loader = self.resource_pool.loader(move |url| fetch(url));
         let budget = if self.options.benchmark {
             BENCHMARK_BUDGET_MS
         } else {
             BUDGET_MS
         };
-        let errors = client.open_progressive_with_cookies(
+        let errors = client.open_progressive_with_state(
             html,
             budget,
             ScriptView {
@@ -597,7 +590,7 @@ impl Driver {
                 url,
                 resources: Vec::new(),
             },
-            cookies,
+            state,
             Box::new(loader),
         )?;
         report(&errors, "page script");
@@ -764,6 +757,25 @@ impl Driver {
 }
 
 /// Resident memory of a process (0 when unknown), from /proc.
+/// The browser's cookies and storage for a document at `url`; the page
+/// fetch answers encoded reads (net/cookies.rs, storage.rs) like resources.
+fn document_state(url: Option<&str>, fetch: &PageFetch) -> crate::script::process::DocumentState {
+    let Some(url) = url else {
+        return Default::default();
+    };
+    let cookies = if crate::net::is_network_url(url) {
+        fetch(&crate::net::CookieAccess::Read { url: url.into() }.encode())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let storage = fetch(&crate::storage::StorageAccess::Read { url: url.into() }.encode())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    crate::script::process::DocumentState { cookies, storage }
+}
+
 fn resident_bytes(pid: u32) -> u64 {
     std::fs::read_to_string(format!("/proc/{pid}/statm"))
         .ok()

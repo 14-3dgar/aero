@@ -4,6 +4,7 @@
 //! requesting realm, which takes the body with `fetchTake`.
 //! Reference: https://fetch.spec.whatwg.org/#fetch-method
 use super::{Strings, native};
+use crate::script::process::DocumentState;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
@@ -43,14 +44,49 @@ struct State {
 }
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
-    /// The browser's cookies for the open document: (document URL, the
-    /// `document.cookie` string when the document opened).
-    static COOKIES: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    /// What the browser gave the open document: (its URL, its cookies and
+    /// storage when it opened).
+    static OPENED: RefCell<Option<(String, DocumentState)>> = const { RefCell::new(None) };
 }
 
-/// Sets the cookies the browser gave the document opening at `url`.
-pub(in crate::script) fn seed_cookies(url: Option<String>, cookies: String) {
-    COOKIES.with(|slot| *slot.borrow_mut() = url.map(|url| (url, cookies)));
+/// Sets the browser state of the document opening at `url`.
+pub(in crate::script) fn seed_state(url: Option<String>, state: DocumentState) {
+    OPENED.with(|slot| *slot.borrow_mut() = url.map(|url| (url, state)));
+}
+
+/// `f` of the opened document's state when `url` has its storage origin.
+fn opened_state<T: Default>(url: &str, f: impl FnOnce(&DocumentState) -> T) -> T {
+    let origin = crate::storage::origin_key(url);
+    OPENED.with(|slot| match &*slot.borrow() {
+        Some((opened, state))
+            if origin.is_some() && crate::storage::origin_key(opened) == origin =>
+        {
+            f(state)
+        }
+        _ => T::default(),
+    })
+}
+
+/// Queues a loader request whose response nobody takes (a cookie or storage
+/// write for the browser).
+fn queue_write(realm: usize, url: String, wire: String) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.next = state
+            .next
+            .checked_add(1)
+            .filter(|id| *id <= i32::MAX as u32)
+            .unwrap_or(1);
+        let id = state.next;
+        // Not live: the (empty) response is dropped on delivery.
+        state.waiting.push_back(Request {
+            realm,
+            id,
+            url,
+            wire: Some(wire),
+            immediate: None,
+        });
+    });
 }
 
 /// Forgets every request (a new session or the end of one).
@@ -247,14 +283,7 @@ native!(document_cookies, false, realm, |ctx| {
     let Some(url) = web_url(ctx.agent.entry(ctx.realm)?.url()) else {
         return Ok(String::new());
     };
-    Ok(COOKIES.with(|slot| match &*slot.borrow() {
-        Some((opened, cookies))
-            if url::Url::parse(opened).is_ok_and(|opened| opened.origin() == url.origin()) =>
-        {
-            cookies.clone()
-        }
-        _ => String::new(),
-    }))
+    Ok(opened_state(url.as_str(), |state| state.cookies.clone()))
 });
 // `cookieStore(text)`: sends a `document.cookie = text` assignment to the
 // browser's cookie jar (no reply; documents without an http(s) URL keep
@@ -270,23 +299,77 @@ native!(cookie_store, false, realm, |ctx| {
         cookie: text,
     }
     .encode();
-    STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        state.next = state
-            .next
-            .checked_add(1)
-            .filter(|id| *id <= i32::MAX as u32)
-            .unwrap_or(1);
-        let id = state.next;
-        // Not live: nobody takes the (empty) response.
-        state.waiting.push_back(Request {
-            realm,
-            id,
-            url: url.into(),
-            wire: Some(wire),
-            immediate: None,
-        });
-    });
+    queue_write(realm, url.into(), wire);
+    Ok(())
+});
+/// The storage area a native argument names: 'local' or 'session'.
+fn area(name: &str) -> anyhow::Result<crate::storage::Area> {
+    match name {
+        "local" => Ok(crate::storage::Area::Local),
+        "session" => Ok(crate::storage::Area::Session),
+        _ => anyhow::bail!("unknown storage area {name}"),
+    }
+}
+// `documentStorage(area)`: the items the browser kept for the calling
+// realm's origin in `area` when the document opened, flat: key, value, ….
+native!(document_storage, false, realm, |ctx| {
+    let area = area(&ctx.string(0)?)?;
+    let Some(url) = ctx.agent.entry(ctx.realm)?.url() else {
+        return Ok(Strings(Vec::new()));
+    };
+    Ok(Strings(opened_state(&url, |state| {
+        let items = match area {
+            crate::storage::Area::Local => &state.storage.local,
+            crate::storage::Area::Session => &state.storage.session,
+        };
+        items
+            .iter()
+            .flat_map(|(key, value)| [key.clone(), value.clone()])
+            .collect()
+    })))
+});
+// `storageWrite(area, key?, value?)`: sends a change of the calling realm's
+// storage to the browser: set with a key and value, remove with a key,
+// clear with neither. Origins the browser does not keep (opaque ones) stay
+// in the renderer.
+native!(storage_write, false, realm, |ctx| {
+    let area = area(&ctx.string(0)?)?;
+    let key = if ctx.argc() > 1 {
+        Some(ctx.string(1)?)
+    } else {
+        None
+    };
+    let value = if ctx.argc() > 2 {
+        Some(ctx.string(2)?)
+    } else {
+        None
+    };
+    let realm = ctx.realm;
+    let Some(url) = ctx.agent.entry(realm)?.url() else {
+        return Ok(());
+    };
+    if crate::storage::origin_key(&url).is_none() {
+        return Ok(());
+    }
+    use crate::storage::StorageAccess;
+    let access = match (key, value) {
+        (Some(key), Some(value)) => StorageAccess::Set {
+            url: url.clone(),
+            area,
+            key,
+            value,
+        },
+        (Some(key), None) => StorageAccess::Remove {
+            url: url.clone(),
+            area,
+            key,
+        },
+        _ => StorageAccess::Clear {
+            url: url.clone(),
+            area,
+        },
+    };
+    queue_write(realm, url, access.encode());
     Ok(())
 });
 // `fetchCancel(id)`: an aborted request; its response is never delivered.

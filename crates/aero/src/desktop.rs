@@ -62,6 +62,8 @@ struct Browser {
     /// Locations gone back from, most recent last.
     forward: Vec<Location>,
     fetcher: Arc<aero::net::Fetcher>,
+    /// localStorage and sessionStorage of every origin (profile.rs).
+    storage: Arc<aero::storage::WebStorage>,
     navigation: aero::navigation::NavigationLoader,
     document: Option<aero::navigation::DocumentLoad>,
     epoch: u64,
@@ -460,17 +462,36 @@ impl Browser {
     }
 
     /// The fetcher of navigation `epoch`'s subresources: local files stay
-    /// inside `root`, web pages only reach the network.
+    /// inside `root`, web pages only reach the network. It also answers the
+    /// renderer's cookie and storage accesses for the page's origin.
     fn subresource_fetch(&self) -> PageFetch {
         let location = self.location.clone();
         let root = self.root.clone();
         let fetcher = self.fetcher.clone();
-        Arc::new(move |url| match &location {
-            Location::File(..) => aero::subresource::fetch_local(&root, url),
-            Location::Web(page) if aero::net::is_network_url(url) => {
-                fetcher.fetch_resource_from(url, Some(page))
+        let storage = self.storage.clone();
+        let document = self.document.clone();
+        // The page's URL after redirects (its load has finished by the time
+        // the renderer fetches anything).
+        let page = move || match &location {
+            Location::File(path, suffix) => file_document_url(path, suffix),
+            Location::Web(url) => Some(
+                document
+                    .as_ref()
+                    .and_then(|load| load.poll().ok().flatten())
+                    .map_or_else(|| web_url(url), |document| document.url.clone()),
+            ),
+        };
+        Arc::new(move |url| {
+            let page = page();
+            if let Some(access) = aero::storage::StorageAccess::decode(url) {
+                return storage.access(&access, page.as_deref());
             }
-            Location::Web(_) => None,
+            match page {
+                Some(page) if aero::net::is_network_url(&page) => aero::net::is_network_url(url)
+                    .then(|| fetcher.fetch_resource_from(url, Some(&page)))
+                    .flatten(),
+                _ => aero::subresource::fetch_local(&root, url),
+            }
         })
     }
 
@@ -1272,6 +1293,7 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
     let fetcher = Arc::new(aero::net::Fetcher::with_cookies(Arc::new(
         aero::profile::cookie_jar(),
     )));
+    let storage = aero::profile::web_storage();
     let navigation = aero::navigation::NavigationLoader::http(Arc::clone(&fetcher));
     let document = navigation.navigate(
         1,
@@ -1363,6 +1385,7 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         history: Vec::new(),
                         forward: Vec::new(),
                         fetcher,
+                        storage,
                         navigation,
                         document,
                         epoch: 1,
