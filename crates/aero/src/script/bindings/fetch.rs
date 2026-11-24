@@ -41,7 +41,17 @@ struct State {
     /// until the completion task takes them.
     bodies: HashMap<u32, (usize, String, Option<Vec<u8>>)>,
 }
-thread_local! { static STATE: RefCell<State> = RefCell::default(); }
+thread_local! {
+    static STATE: RefCell<State> = RefCell::default();
+    /// The browser's cookies for the open document: (document URL, the
+    /// `document.cookie` string when the document opened).
+    static COOKIES: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// Sets the cookies the browser gave the document opening at `url`.
+pub(in crate::script) fn seed_cookies(url: Option<String>, cookies: String) {
+    COOKIES.with(|slot| *slot.borrow_mut() = url.map(|url| (url, cookies)));
+}
 
 /// Forgets every request (a new session or the end of one).
 pub(in crate::script) fn reset() {
@@ -223,6 +233,61 @@ native!(fetch_start, false, realm, |ctx| {
         }
         Ok(id as i32)
     })
+});
+/// A document URL if it is http(s).
+fn web_url(url: Option<String>) -> Option<url::Url> {
+    let url = url::Url::parse(&url?).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+// `documentCookies()`: the browser's cookies for the calling realm's
+// document when the top-level document opened (the same origin only), as a
+// `document.cookie` string. Script writes since then live in the realm's
+// jar (navigation.js).
+native!(document_cookies, false, realm, |ctx| {
+    let Some(url) = web_url(ctx.agent.entry(ctx.realm)?.url()) else {
+        return Ok(String::new());
+    };
+    Ok(COOKIES.with(|slot| match &*slot.borrow() {
+        Some((opened, cookies))
+            if url::Url::parse(opened).is_ok_and(|opened| opened.origin() == url.origin()) =>
+        {
+            cookies.clone()
+        }
+        _ => String::new(),
+    }))
+});
+// `cookieStore(text)`: sends a `document.cookie = text` assignment to the
+// browser's cookie jar (no reply; documents without an http(s) URL keep
+// their cookies to themselves).
+native!(cookie_store, false, realm, |ctx| {
+    let text = ctx.string(0)?;
+    let realm = ctx.realm;
+    let Some(url) = web_url(ctx.agent.entry(realm)?.url()) else {
+        return Ok(());
+    };
+    let wire = crate::net::CookieAccess::Write {
+        url: url.to_string(),
+        cookie: text,
+    }
+    .encode();
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.next = state
+            .next
+            .checked_add(1)
+            .filter(|id| *id <= i32::MAX as u32)
+            .unwrap_or(1);
+        let id = state.next;
+        // Not live: nobody takes the (empty) response.
+        state.waiting.push_back(Request {
+            realm,
+            id,
+            url: url.into(),
+            wire: Some(wire),
+            immediate: None,
+        });
+    });
+    Ok(())
 });
 // `fetchCancel(id)`: an aborted request; its response is never delivered.
 native!(fetch_cancel, false, realm, |ctx| {

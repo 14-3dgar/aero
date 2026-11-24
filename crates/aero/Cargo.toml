@@ -38,7 +38,8 @@ base64 = "0.22"
 woff2-patched = "0.4"
 flate2 = "1"
 # Browser-process networking (src/net.rs): rustls with webpki roots, gzip/brotli, cookies.
-ureq = { version = "3", features = ["gzip", "brotli", "cookies"] }
+ureq = { version = "3", features = ["gzip", "brotli"] }
+cookie_store = { version = "0.22", default-features = false, features = ["serde_json"] }
 encoding_rs = "0.8"
 sha2 = "0.10"
 getrandom = "0.2"

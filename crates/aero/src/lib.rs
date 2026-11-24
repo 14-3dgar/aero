@@ -7,6 +7,7 @@ pub mod navigation;
 pub mod net;
 pub mod page;
 pub mod parser;
+pub mod profile;
 pub mod protocol;
 pub mod render;
 pub mod render_resources;

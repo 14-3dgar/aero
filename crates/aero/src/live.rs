@@ -573,13 +573,21 @@ impl Driver {
             shared.cursor.clear();
             shared.title.clear();
         });
+        // The browser's cookies for the document (its jar answers an encoded
+        // read like a resource).
+        let cookies = url
+            .as_deref()
+            .filter(|url| crate::net::is_network_url(url))
+            .and_then(|url| fetch(&crate::net::CookieAccess::Read { url: url.into() }.encode()))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
         let loader = self.resource_pool.loader(move |url| fetch(url));
         let budget = if self.options.benchmark {
             BENCHMARK_BUDGET_MS
         } else {
             BUDGET_MS
         };
-        let errors = client.open_progressive_with_loader(
+        let errors = client.open_progressive_with_cookies(
             html,
             budget,
             ScriptView {
@@ -589,6 +597,7 @@ impl Driver {
                 url,
                 resources: Vec::new(),
             },
+            cookies,
             Box::new(loader),
         )?;
         report(&errors, "page script");

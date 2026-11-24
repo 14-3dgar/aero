@@ -293,7 +293,7 @@ impl ScriptClient {
         view: super::ScriptView,
         loader: Box<dyn super::resources::ResourceLoader + Send>,
     ) -> Result<Vec<String>> {
-        self.open_owned(html, budget_ms, view, loader, false)
+        self.open_owned(html, budget_ms, view, loader, None)
     }
     /// Return at the first pending script load so the host can paint or dispatch
     /// input. Later commands resume the same parser/realm without waiting for I/O.
@@ -304,7 +304,19 @@ impl ScriptClient {
         view: super::ScriptView,
         loader: Box<dyn super::resources::ResourceLoader + Send>,
     ) -> Result<Vec<String>> {
-        self.open_owned(html, budget_ms, view, loader, true)
+        self.open_owned(html, budget_ms, view, loader, Some(String::new()))
+    }
+    /// `open_progressive_with_loader` for a document whose `document.cookie`
+    /// starts as `cookies` (the browser's jar for the document URL).
+    pub fn open_progressive_with_cookies(
+        &mut self,
+        html: Vec<u8>,
+        budget_ms: u64,
+        view: super::ScriptView,
+        cookies: String,
+        loader: Box<dyn super::resources::ResourceLoader + Send>,
+    ) -> Result<Vec<String>> {
+        self.open_owned(html, budget_ms, view, loader, Some(cookies))
     }
     fn open_owned(
         &mut self,
@@ -312,7 +324,8 @@ impl ScriptClient {
         budget_ms: u64,
         view: super::ScriptView,
         loader: Box<dyn super::resources::ResourceLoader + Send>,
-        progressive: bool,
+        // Some: progressive, with the document's cookies.
+        progressive: Option<String>,
     ) -> Result<Vec<String>> {
         view.validate()?;
         anyhow::ensure!(
@@ -320,11 +333,12 @@ impl ScriptClient {
             "close the current resource document before opening another"
         );
         self.broker = Some(super::broker::ResourceBroker::new(loader)?);
-        let command = if progressive {
+        let command = if let Some(cookies) = progressive {
             Command::OpenProgressive {
                 html,
                 budget_ms,
                 view,
+                cookies,
             }
         } else {
             Command::OpenConcurrent {

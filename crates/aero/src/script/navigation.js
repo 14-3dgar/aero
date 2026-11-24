@@ -328,8 +328,11 @@
   reflect(HTMLAnchorElement.prototype, {target: 'target', download: 'download', ping: 'ping', rel: 'rel',
     hreflang: 'hreflang', type: 'type', referrerPolicy: 'referrerpolicy'});
 
-  // Cookies of the document, in memory per origin and shared by the agent's
-  // realms. Path, Domain, Secure and SameSite are accepted and ignored.
+  // Cookies of the document, per origin and shared by the agent's realms.
+  // A web document's jar starts with the browser's cookies for it
+  // (`documentCookies`, HttpOnly ones left out) and sends every assignment
+  // to the browser's jar (`cookieStore`), which applies Path, Domain, Secure
+  // and SameSite for requests; this mirror ignores them.
   const storageKey = kind => {
     const origin = N.origin();
     if (origin !== 'null') return `${kind}:${origin}`;
@@ -339,7 +342,15 @@
   const cookieJar = () => {
     const key = storageKey('cookie');
     let jar = K.stores.get(key);
-    if (jar === undefined) K.stores.set(key, jar = new Map());
+    if (jar === undefined) {
+      K.stores.set(key, jar = new Map());
+      const seeded = N.documentCookies();
+      if (seeded !== '') for (const pair of seeded.split('; ')) {
+        const equals = pair.indexOf('=');
+        if (equals < 0) jar.set('', {value: pair, expires: Infinity});
+        else jar.set(pair.slice(0, equals), {value: pair.slice(equals + 1), expires: Infinity});
+      }
+    }
     return jar;
   };
   const MAX_COOKIES = 180, MAX_COOKIE_BYTES = 4096;
@@ -372,6 +383,7 @@
       }
     }
     const jar = cookieJar();
+    N.cookieStore(text);
     if (expires <= Date.now()) { jar.delete(name); return; }
     // An overwritten cookie keeps its place (its creation time).
     if (!jar.has(name) && jar.size >= MAX_COOKIES) jar.delete(jar.keys().next().value);

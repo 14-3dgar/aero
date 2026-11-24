@@ -37,6 +37,9 @@ pub enum Command {
         html: Vec<u8>,
         budget_ms: u64,
         view: super::ScriptView,
+        /// The browser's `document.cookie` string for the document's URL.
+        #[serde(default)]
+        cookies: String,
     },
     SupplyCompletion(Option<super::resources::ResourceCompletion>),
     ResourceFailure(String),
@@ -658,6 +661,7 @@ fn serve_with(
             )?;
             continue;
         }
+        super::bindings::fetch::seed_cookies(None, String::new());
         let (html, budget_ms, url, resource_loading, view, concurrent, progressive) =
             match request.command {
                 Command::Open {
@@ -684,8 +688,12 @@ fn serve_with(
                     html,
                     budget_ms,
                     view,
+                    cookies,
                 } => (
-                    html,
+                    {
+                        super::bindings::fetch::seed_cookies(view.url.clone(), cookies);
+                        html
+                    },
                     budget_ms,
                     view.url.clone(),
                     true,

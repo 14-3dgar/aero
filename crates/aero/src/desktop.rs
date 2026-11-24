@@ -1269,7 +1269,9 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
             .to_path_buf();
         (Location::File(path, suffix), root)
     };
-    let fetcher = Arc::new(aero::net::Fetcher::new());
+    let fetcher = Arc::new(aero::net::Fetcher::with_cookies(Arc::new(
+        aero::profile::cookie_jar(),
+    )));
     let navigation = aero::navigation::NavigationLoader::http(Arc::clone(&fetcher));
     let document = navigation.navigate(
         1,

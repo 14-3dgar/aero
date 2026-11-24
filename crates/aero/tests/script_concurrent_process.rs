@@ -839,6 +839,7 @@ fn progressive_completions_bind_to_resuming_turn_and_reject_old_open_identity() 
                 url: Some("file:///fixture/index.html".into()),
                 ..Default::default()
             },
+            cookies: String::new(),
         },
     );
     let mut pending = None;

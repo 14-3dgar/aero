@@ -928,6 +928,8 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     // fetch() (script/bindings/fetch.rs).
     (c"fetchStart", Some(fetch::fetch_start), 1),
     (c"fetchCancel", Some(fetch::fetch_cancel), 1),
+    (c"documentCookies", Some(fetch::document_cookies), 0),
+    (c"cookieStore", Some(fetch::cookie_store), 1),
     (c"fetchTake", Some(fetch::fetch_take), 1),
     // Form controls and focus (script/bindings/forms.rs).
     (c"inputType", Some(forms::input_type), 1),

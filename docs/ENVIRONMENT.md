@@ -10,6 +10,7 @@ browser's environment, so a variable set for `aero open` reaches both.
 | --- | --- |
 | `AERO_SCRIPT_LIMITS=benchmark` | Renderer uses `ScriptLimits::benchmark()` (larger arenas, budgets and heap). Set by `aero open --benchmark`; not meant to be set by hand. |
 | `AERO_TEST_HOOKS=1` | Exposes test-only hooks to pages (`aero.agent`: `createRealm`, `panic`). Never set this for real browsing: pages could crash their renderer on purpose. |
+| `AERO_PROFILE=<dir>` | Profile directory of `aero open` (persistent cookies in `cookies.json`); default `$XDG_DATA_HOME/aero` or `~/.local/share/aero`. |
 | `AERO_BUNDLED_FONTS_ONLY` | Use only the bundled DejaVu faces, not system fonts (reproducible metrics). |
 | `AERO_NO_FONT_CACHE` | Do not read or write the system font scan cache (`~/.cache/aero/system-fonts-v1.json`). |
 

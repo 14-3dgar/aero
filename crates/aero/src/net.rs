@@ -7,8 +7,10 @@
 //! and size. There is no cache, HTTP/2, CORS or partitioning yet.
 use crate::subresource::MAX_RESOURCE_BYTES;
 use anyhow::{Context, Result, bail};
-use std::time::Duration;
-use ureq::ResponseExt;
+use std::{sync::Arc, time::Duration};
+
+pub mod cookies;
+pub use cookies::{CookieAccess, CookieJar};
 
 /// Sent as `User-Agent`. Sites gate markup on known engines; the `Chrome/` and
 /// `Safari/` tokens get the same pages other Blink-compatible browsers receive.
@@ -90,6 +92,20 @@ fn forbidden_header(name: &str) -> bool {
         )
 }
 
+/// A request on its way through redirects.
+struct Outgoing<'a> {
+    method: ureq::http::Method,
+    url: &'a str,
+    accept: &'static str,
+    /// Page-set headers (forbidden ones already removed).
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// The document a subresource load is for, for `Referer`.
+    referrer: Option<&'a str>,
+    /// Whether to send `Origin` (requests other than navigations and plain loads).
+    origin: bool,
+}
+
 /// A completed fetch.
 #[derive(Debug)]
 pub struct Response {
@@ -103,9 +119,11 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-/// An HTTP client for one browsing session (cookies persist across its requests).
+/// An HTTP client for one browsing session. Its cookie jar is shared by every
+/// request and by `document.cookie` (see [`cookies`]).
 pub struct Fetcher {
     agent: ureq::Agent,
+    cookies: Arc<CookieJar>,
 }
 
 impl Default for Fetcher {
@@ -115,11 +133,17 @@ impl Default for Fetcher {
 }
 
 impl Fetcher {
+    /// A fetcher with an in-memory cookie jar.
     pub fn new() -> Self {
+        Self::with_cookies(Arc::new(CookieJar::in_memory()))
+    }
+
+    pub fn with_cookies(cookies: Arc<CookieJar>) -> Self {
         let config = ureq::Agent::config_builder()
             .user_agent(USER_AGENT)
-            .max_redirects(MAX_REDIRECTS)
-            .save_redirect_history(true)
+            // Redirects are followed in `execute`, so each hop's cookies
+            // are stored and sent.
+            .max_redirects(0)
             // Error pages are documents too: report the status instead of failing.
             .http_status_as_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
@@ -128,7 +152,12 @@ impl Fetcher {
             .build();
         Self {
             agent: config.into(),
+            cookies,
         }
+    }
+
+    pub fn cookies(&self) -> &CookieJar {
+        &self.cookies
     }
 
     /// Fetches an `http:` or `https:` URL with a GET request.
@@ -138,91 +167,128 @@ impl Fetcher {
 
     /// A GET request with the `Referer` a browser sends for a load from `referrer`'s document.
     fn get(&self, url: &str, referrer: Option<&str>) -> Result<Response> {
-        let parsed = url::Url::parse(url).with_context(|| format!("invalid URL {url}"))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            bail!("unsupported scheme {}", parsed.scheme());
-        }
-        let mut request = self
-            .agent
-            .get(parsed.as_str())
-            .header(
-                "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            )
-            .header("Accept-Language", "en-US,en;q=0.9");
-        if let Some(referer) = referrer.and_then(|r| referer_header(r, &parsed)) {
-            request = request.header("Referer", referer);
-        }
-        let mut response = request
-            .call()
-            .with_context(|| format!("fetching {url}"))?;
-        let status = response.status().as_u16();
-        let final_url = response.get_uri().to_string();
-        let body = response.body_mut();
-        let mime_type = body.mime_type().map(str::to_ascii_lowercase);
-        let charset = body.charset().map(str::to_ascii_lowercase);
-        let body = body
-            .with_config()
-            .limit(MAX_RESOURCE_BYTES)
-            .read_to_vec()
-            .with_context(|| format!("reading {url}"))?;
-        Ok(Response {
-            url: final_url,
-            status,
-            mime_type,
-            charset,
-            body,
+        self.execute(Outgoing {
+            method: ureq::http::Method::GET,
+            url,
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            headers: Vec::new(),
+            body: Vec::new(),
+            referrer,
+            origin: false,
         })
     }
 
     /// Sends `request` (any method but CONNECT, TRACE and TRACK) to an
     /// `http:` or `https:` URL.
     pub fn send(&self, request: &HttpRequest) -> Result<Response> {
-        let parsed = url::Url::parse(&request.url)
-            .with_context(|| format!("invalid URL {}", request.url))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            bail!("unsupported scheme {}", parsed.scheme());
-        }
         let method = ureq::http::Method::from_bytes(request.method.as_bytes())
             .with_context(|| format!("invalid method {}", request.method))?;
         if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
             bail!("method {method} is not allowed");
         }
-        let mut builder = ureq::http::Request::builder()
-            .method(method)
-            .uri(parsed.as_str())
-            .header("Accept", "*/*")
-            .header("Accept-Language", "en-US,en;q=0.9");
-        for (name, value) in &request.headers {
-            if !forbidden_header(name) {
+        self.execute(Outgoing {
+            method,
+            url: &request.url,
+            accept: "*/*",
+            headers: request
+                .headers
+                .iter()
+                .filter(|(name, _)| !forbidden_header(name))
+                .cloned()
+                .collect(),
+            body: request.body.clone(),
+            referrer: None,
+            origin: true,
+        })
+    }
+
+    /// Runs a request, following redirects (at most [`MAX_REDIRECTS`]) and
+    /// storing every response's cookies.
+    fn execute(&self, mut request: Outgoing<'_>) -> Result<Response> {
+        let first =
+            url::Url::parse(request.url).with_context(|| format!("invalid URL {}", request.url))?;
+        let origin = first.origin().ascii_serialization();
+        let mut current = first;
+        for hop in 0..=MAX_REDIRECTS {
+            if !matches!(current.scheme(), "http" | "https") {
+                bail!("unsupported scheme {}", current.scheme());
+            }
+            let mut builder = ureq::http::Request::builder()
+                .method(request.method.clone())
+                .uri(current.as_str())
+                .header("Accept", request.accept)
+                .header("Accept-Language", "en-US,en;q=0.9");
+            for (name, value) in &request.headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }
+            if request.origin {
+                builder = builder.header("Origin", origin.as_str());
+            }
+            if let Some(referer) = request.referrer.and_then(|r| referer_header(r, &current)) {
+                builder = builder.header("Referer", referer);
+            }
+            if let Some(cookie) = self.cookies.request_header(&current) {
+                builder = builder.header("Cookie", cookie);
+            }
+            let http = builder
+                .body(())
+                .with_context(|| format!("building request to {current}"))?;
+            let sent = if request.body.is_empty() {
+                self.agent.run(http)
+            } else {
+                self.agent.run(http.map(|()| request.body.clone()))
+            };
+            let mut response =
+                sent.with_context(|| format!("{} {}", request.method, request.url))?;
+            self.cookies.store_response(
+                &current,
+                response
+                    .headers()
+                    .get_all("set-cookie")
+                    .iter()
+                    .filter_map(|value| value.to_str().ok()),
+            );
+            let status = response.status().as_u16();
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|location| current.join(location).ok());
+            if let (301 | 302 | 303 | 307 | 308, Some(next)) = (status, location) {
+                if hop == MAX_REDIRECTS {
+                    bail!("too many redirects fetching {}", request.url);
+                }
+                // Fetch §4.4 HTTP-redirect fetch, step 12.
+                let method = &request.method;
+                if (status == 303 && method != ureq::http::Method::HEAD)
+                    || (matches!(status, 301 | 302) && method == ureq::http::Method::POST)
+                {
+                    request.method = ureq::http::Method::GET;
+                    request.body.clear();
+                    request
+                        .headers
+                        .retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+                }
+                current = next;
+                continue;
+            }
+            let body = response.body_mut();
+            let mime_type = body.mime_type().map(str::to_ascii_lowercase);
+            let charset = body.charset().map(str::to_ascii_lowercase);
+            let body = body
+                .with_config()
+                .limit(MAX_RESOURCE_BYTES)
+                .read_to_vec()
+                .with_context(|| format!("reading {}", request.url))?;
+            return Ok(Response {
+                url: current.to_string(),
+                status,
+                mime_type,
+                charset,
+                body,
+            });
         }
-        builder = builder.header("Origin", parsed.origin().ascii_serialization());
-        let http = builder
-            .body(request.body.clone())
-            .with_context(|| format!("building request to {}", request.url))?;
-        let mut response = self
-            .agent
-            .run(http)
-            .with_context(|| format!("{} {}", request.method, request.url))?;
-        let status = response.status().as_u16();
-        let final_url = response.get_uri().to_string();
-        let body = response.body_mut();
-        let mime_type = body.mime_type().map(str::to_ascii_lowercase);
-        let charset = body.charset().map(str::to_ascii_lowercase);
-        let body = body
-            .with_config()
-            .limit(MAX_RESOURCE_BYTES)
-            .read_to_vec()
-            .with_context(|| format!("reading {}", request.url))?;
-        Ok(Response {
-            url: final_url,
-            status,
-            mime_type,
-            charset,
-            body,
-        })
+        unreachable!("the last hop returns or fails")
     }
 
     /// Subresource fetch for `client::render_with_resources`: the body of a
@@ -236,6 +302,9 @@ impl Fetcher {
     /// `Referer` header browsers send by default (some servers refuse loads
     /// without one, such as some web font hosts).
     pub fn fetch_resource_from(&self, url: &str, referrer: Option<&str>) -> Option<Vec<u8>> {
+        if let Some(access) = CookieAccess::decode(url) {
+            return self.cookies.access(&access, referrer);
+        }
         let result = match HttpRequest::decode(url) {
             Some(request) => self.send(&request),
             None => self.get(url, referrer),
@@ -344,6 +413,9 @@ pub fn is_network_url(url: &str) -> bool {
     if let Some(request) = HttpRequest::decode(url) {
         return is_network_url(&request.url);
     }
+    if let Some(access) = CookieAccess::decode(url) {
+        return is_network_url(access.url());
+    }
     url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
@@ -401,8 +473,14 @@ mod tests {
             referer_header(page, &target("https://cdn.test/f.woff")).as_deref(),
             Some("https://www.site.test/")
         );
-        assert_eq!(referer_header(page, &target("http://www.site.test/x")), None);
-        assert_eq!(referer_header("file:///x.html", &target("https://a.test/")), None);
+        assert_eq!(
+            referer_header(page, &target("http://www.site.test/x")),
+            None
+        );
+        assert_eq!(
+            referer_header("file:///x.html", &target("https://a.test/")),
+            None
+        );
         // The header reaches the server.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -416,9 +494,15 @@ mod tests {
             String::from_utf8_lossy(&request[..n]).to_ascii_lowercase()
         });
         let base = format!("http://{address}");
-        let body = Fetcher::new().fetch_resource_from(&format!("{base}/font"), Some(&format!("{base}/page")));
+        let body = Fetcher::new()
+            .fetch_resource_from(&format!("{base}/font"), Some(&format!("{base}/page")));
         assert_eq!(body.as_deref(), Some(&b"ok"[..]));
-        assert!(server.join().unwrap().contains(&format!("referer: {base}/page")));
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .contains(&format!("referer: {base}/page"))
+        );
     }
 
     #[test]
