@@ -141,6 +141,9 @@ struct Layout<'a> {
     /// The next `block_cached` call lays out a flex item that the flex item
     /// cache stores, so it skips the block cache (set and consumed in pairs).
     skip_block_cache: bool,
+    /// The next box laid out is a flex or grid item: `z-index` applies to it even
+    /// when it is not positioned (CSS Flexbox §4.3, CSS Grid §9.5).
+    item_z_index: bool,
     /// The previous layout of this document, whose formatting-root results are
     /// replayed for subtrees that did not change since (see `LayoutMemo`).
     memo: Option<std::sync::Arc<LayoutMemo>>,
@@ -211,6 +214,8 @@ struct MemoFlex {
     order_delta: u32,
     anchor_delta: u32,
     anchor: u32,
+    order: u32,
+    chunks: Vec<(i32, u32, u32, std::sync::Arc<[DisplayItem]>)>,
 }
 
 thread_local! {
@@ -280,6 +285,10 @@ struct FlexItemLayout {
     anchor_delta: u32,
     /// The anchor counter when the item was laid out.
     anchor: u32,
+    /// The tree-order counter when the item was laid out.
+    order: u32,
+    /// Positioned descendants for the enclosing stacking context, at the item's origin.
+    chunks: Vec<Chunk>,
 }
 
 /// Images referenced by `DisplayItem::Image`-like items, shared with inline formatters.
@@ -1628,6 +1637,21 @@ impl<'a> Layout<'a> {
             order_delta: entry.order_delta,
             anchor_delta: entry.anchor_delta,
             anchor: entry.anchor,
+            order: entry.order,
+            chunks: entry
+                .chunks
+                .iter()
+                .map(|(z, order, cb_order, items)| Chunk {
+                    z: *z,
+                    order: *order,
+                    cb_order: *cb_order,
+                    items: if items.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![image_group(items.clone(), 0., 0., 0, base)]
+                    },
+                })
+                .collect(),
         });
         self.flex_item_cache.insert(key, layout.clone());
         Some(layout)
@@ -1843,6 +1867,12 @@ impl<'a> Layout<'a> {
                             order_delta: entry.order_delta,
                             anchor_delta: entry.anchor_delta,
                             anchor: entry.anchor,
+                            order: entry.order,
+                            chunks: entry
+                                .chunks
+                                .iter()
+                                .map(|c| (c.z, c.order, c.cb_order, c.items.as_slice().into()))
+                                .collect(),
                         },
                     )
                 })
@@ -1873,6 +1903,9 @@ impl<'a> Layout<'a> {
         }
         BLOCK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let s = self.style(e);
+        let z_item = std::mem::take(&mut self.item_z_index)
+            && s.z_index.is_some()
+            && s.position == Position::Static;
         let mut h = horizontal_box(s, cb_width, sizing.width, self.container_rtl(e));
         if matches!(s.display, Display::Table | Display::InlineTable)
             && sizing.width.is_none()
@@ -1966,6 +1999,7 @@ impl<'a> Layout<'a> {
         // CSS 2 Appendix E / Compositing: z-index on positioned boxes, opacity < 1 and the root.
         let stacking_context = e.is_document_element()
             || (positioned && s.z_index.is_some())
+            || z_item
             || matches!(s.position, Position::Sticky | Position::Fixed)
             || s.opacity < 1.
             || has_transform(s)
@@ -2449,7 +2483,7 @@ impl<'a> Layout<'a> {
         if !stacking_context {
             self.clip_descendant_chunks(e, s, border_box, h.border, my_order);
         }
-        if positioned
+        if (positioned || z_item)
             && !e.is_document_element()
             && let Some(chunks) = self.stacking.last_mut()
         {
@@ -2626,6 +2660,34 @@ impl<'a> Layout<'a> {
             self.items.extend(chunk.items);
         }
         result
+    }
+
+    /// Runs the layout of a flex or grid item, which is laid out at the origin and
+    /// moved into place later: positioned descendants are returned instead of being
+    /// handed to the enclosing stacking context, so the caller can move them with the
+    /// item (`place_chunks`) and they still paint by z-index against the boxes around
+    /// the container.
+    fn scoped_chunks<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> (anyhow::Result<T>, Vec<Chunk>) {
+        self.stacking.push(Vec::new());
+        let result = f(self);
+        let chunks = self.stacking.pop().unwrap_or_default();
+        (result, chunks)
+    }
+
+    /// Hands chunks from `scoped_chunks` to the enclosing stacking context, moved by (`dx`, `dy`).
+    fn place_chunks(&mut self, chunks: Vec<Chunk>, dx: f32, dy: f32) {
+        let Some(frame) = self.stacking.last_mut() else {
+            return;
+        };
+        for mut chunk in chunks {
+            if dx != 0. || dy != 0. {
+                chunk.items.iter_mut().for_each(|i| translate(i, dx, dy));
+            }
+            frame.push(chunk);
+        }
     }
 
     /// Moves `y` below floats cleared by `s.clear`.
@@ -5819,6 +5881,7 @@ pub(crate) fn layout_document_memo<'a>(
         caching,
         block_cache: Default::default(),
         skip_block_cache: false,
+        item_z_index: false,
         memo,
         memo_images: Default::default(),
         clean: Default::default(),
@@ -6004,6 +6067,42 @@ mod cache_tests {
         let (cached, uncached) = (run(true), run(false));
         assert!(cached.len() > 1000);
         assert_eq!(cached, uncached);
+    }
+
+    /// Positioned and z-indexed descendants of flex and grid items paint in the
+    /// enclosing stacking context, not in the item's in-flow content: a later
+    /// absolutely positioned sibling of the container (apple.com's hero image) must
+    /// not cover them. `z-index` also applies to unpositioned flex and grid items.
+    #[test]
+    fn flex_and_grid_item_layers_paint_above_later_positioned_boxes() {
+        let html = br#"<!doctype html><style>
+            body { margin: 0; font: 14px/18px "DejaVu Sans" }
+            .wrap { position: relative; height: 200px; overflow: hidden }
+            .flex { display: flex; flex-direction: column; position: relative }
+            .grid { display: grid; position: relative }
+            .z { position: relative; z-index: 2 }
+            .static-z { z-index: 3 }
+            .cover { position: absolute; inset: 0; background: rgb(255, 0, 0) }
+        </style>
+        <div class="wrap"><div class="flex"><div class="z">flexpos</div><div class="static-z">flexstatic</div></div>
+          <div class="cover"></div></div>
+        <div class="wrap"><div class="grid"><div class="z">gridpos</div><div class="static-z">gridstatic</div></div>
+          <div class="cover"></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        for caching in [true, false] {
+            LAYOUT_CACHING.with(|c| c.set(caching));
+            let list = layout_viewport(&document, 400, 500).unwrap();
+            LAYOUT_CACHING.with(|c| c.set(true));
+            let json = serde_json::to_string(&list.items).unwrap();
+            let red = json.find("[255,0,0,255]").expect("cover painted");
+            let red2 = json.rfind("[255,0,0,255]").unwrap();
+            // Both covers are z-index auto, so every z-indexed layer paints after them.
+            assert!(red < red2);
+            for word in ["flexpos", "flexstatic", "gridpos", "gridstatic"] {
+                let at = json.find(&format!("\"{word}\"")).expect(word);
+                assert!(at > red2, "{word} paints above the covers");
+            }
+        }
     }
 
     /// Lays `document` out with `memo` and returns (items, boxes, recalls, memo).

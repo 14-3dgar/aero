@@ -29,7 +29,18 @@ struct FlexItem<'a> {
     /// Display items laid out with the border box at the origin (shared with
     /// the flex item cache).
     items: std::sync::Arc<[DisplayItem]>,
+    /// Positioned descendants for the enclosing stacking context, at the item's origin.
+    chunks: Vec<super::Chunk>,
 }
+
+/// A laid-out flex item: display items and positioned descendants at the item's
+/// origin, border-box height and first baseline.
+type FlexItemOut = (
+    std::sync::Arc<[DisplayItem]>,
+    f32,
+    Option<f32>,
+    Vec<super::Chunk>,
+);
 
 impl FlexItem<'_> {
     fn margin_main(&self, row: bool) -> f32 {
@@ -126,7 +137,7 @@ impl<'a> Layout<'a> {
         width: f32,
         height: Option<f32>,
         depth: usize,
-    ) -> anyhow::Result<(std::sync::Arc<[DisplayItem]>, f32, Option<f32>)> {
+    ) -> anyhow::Result<FlexItemOut> {
         // Flex layout measures items before the final pass (content-based basis, then
         // stretch), so nested flex containers would lay out each subtree 2^depth times.
         // A box laid out again with the same constraints replays its earlier result.
@@ -149,8 +160,26 @@ impl<'a> Layout<'a> {
             .cloned()
             .or_else(|| key.and_then(|k| self.recall_flex(k)));
         if let Some(cached) = cached {
-            // Renumber anchors to what a fresh layout here would assign.
+            // Renumber anchors and tree order to what a fresh layout here would assign.
             let shift = self.next_anchor.wrapping_sub(cached.anchor);
+            let order_shift = self.order.wrapping_sub(cached.order);
+            let chunks = cached
+                .chunks
+                .iter()
+                .map(|chunk| {
+                    let mut chunk = chunk.clone();
+                    chunk.order = chunk.order.wrapping_add(order_shift);
+                    if chunk.cb_order != 0 {
+                        chunk.cb_order = chunk.cb_order.wrapping_add(order_shift);
+                    }
+                    if shift != 0 && !chunk.items.is_empty() {
+                        let items: std::sync::Arc<[DisplayItem]> =
+                            std::mem::take(&mut chunk.items).into();
+                        chunk.items.push(super::group(items, 0., 0., shift));
+                    }
+                    chunk
+                })
+                .collect();
             self.order += cached.order_delta;
             self.next_anchor += cached.anchor_delta;
             let items = if shift == 0 || cached.items.is_empty() {
@@ -158,41 +187,40 @@ impl<'a> Layout<'a> {
             } else {
                 std::sync::Arc::new([super::group(cached.items.clone(), 0., 0., shift)])
             };
-            return Ok((items, cached.height, cached.baseline));
+            return Ok((items, cached.height, cached.baseline, chunks));
         }
         let (order, anchor) = (self.order, self.next_anchor);
         let deferred: usize = self.positioned.iter().map(Vec::len).sum();
         let start = self.items.len();
         self.bfcs.push(Vec::new());
-        let result = match &item.source {
+        let (result, chunks) = self.scoped_chunks(|l| match &item.source {
             FlexSource::Element(c) => {
                 let ml = item.margin[LEFT].unwrap_or(0.);
                 // This cache holds the item's layout; the block cache would keep a
                 // second copy under the same constraints.
-                let skip_block_cache = key.is_some();
-                self.scoped(|l| {
-                    l.skip_block_cache = skip_block_cache;
-                    l.block(
-                        *c,
-                        cb_width,
-                        -ml,
-                        0.,
-                        Sizing {
-                            width: Some(width),
-                            height,
-                            formatting_root: true,
-                            cb_height: l.flex_cb_height,
-                            content_offset: 0.,
-                        },
-                        depth,
-                    )
-                })
-                .map(|out| (out.height, out.first_baseline))
+                l.skip_block_cache = key.is_some();
+                l.item_z_index = true;
+                let out = l.block(
+                    *c,
+                    cb_width,
+                    -ml,
+                    0.,
+                    Sizing {
+                        width: Some(width),
+                        height,
+                        formatting_root: true,
+                        cb_height: l.flex_cb_height,
+                        content_offset: 0.,
+                    },
+                    depth,
+                );
+                l.item_z_index = false;
+                out.map(|out| (out.height, out.first_baseline))
             }
-            FlexSource::Anonymous(nodes) => self
+            FlexSource::Anonymous(nodes) => l
                 .inline(container, nodes, 0., width, 0., depth)
                 .map(|out| (height.unwrap_or(out.height), out.first_baseline)),
-        };
+        });
         self.bfcs.pop();
         let (height, baseline) = result?;
         let items: std::sync::Arc<[DisplayItem]> = self.items.drain(start..).collect();
@@ -212,10 +240,12 @@ impl<'a> Layout<'a> {
                     order_delta: self.order - order,
                     anchor_delta: self.next_anchor - anchor,
                     anchor,
+                    order,
+                    chunks: chunks.clone(),
                 }),
             );
         }
-        Ok((items, height, baseline))
+        Ok((items, height, baseline, chunks))
     }
 
     /// CSS Flexbox §9 (simplified). Returns (content height, first baseline) of the container.
@@ -353,6 +383,7 @@ impl<'a> Layout<'a> {
                 cross: 0.,
                 first_baseline: None,
                 items: std::sync::Arc::new([]),
+                chunks: Vec::new(),
             };
             let intrinsic = |layout: &Self, item: &FlexItem<'a>| match &item.source {
                 // Replaced items: a percentage height of a definite container sets the
@@ -404,7 +435,7 @@ impl<'a> Layout<'a> {
                     Ok(intrinsic(layout, item).1)
                 } else {
                     let width = column_width(layout, item);
-                    let (_, height, _) =
+                    let (_, height, _, _) =
                         layout.flex_layout_item(item, s, content_width, width, None, depth + 1)?;
                     Ok((height - item.frame_main).max(0.))
                 }
@@ -549,9 +580,10 @@ impl<'a> Layout<'a> {
                 };
                 (width, Some(item.target))
             };
-            let (buffer, border_height, baseline) =
+            let (buffer, border_height, baseline, chunks) =
                 self.flex_layout_item(item, s, content_width, width, height, depth + 1)?;
             item.items = buffer;
+            item.chunks = chunks;
             item.first_baseline = baseline;
             item.cross = if row {
                 (border_height - item.frame_cross).max(0.)
@@ -652,7 +684,7 @@ impl<'a> Layout<'a> {
                         }
                         if (stretched - item.cross).abs() > 0.01 {
                             let height = stretched;
-                            let (buffer, _, baseline) = self.flex_layout_item(
+                            let (buffer, _, baseline, chunks) = self.flex_layout_item(
                                 item,
                                 s,
                                 content_width,
@@ -661,6 +693,7 @@ impl<'a> Layout<'a> {
                                 depth + 1,
                             )?;
                             item.items = buffer;
+                            item.chunks = chunks;
                             item.first_baseline = baseline;
                             item.cross = height;
                         }
@@ -769,6 +802,7 @@ impl<'a> Layout<'a> {
                     self.items
                         .push(super::group(std::mem::take(&mut item.items), dx, dy, 0));
                 }
+                self.place_chunks(std::mem::take(&mut item.chunks), dx, dy);
             }
             container_main = container_main.max(main);
         }

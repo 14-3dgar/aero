@@ -10,6 +10,10 @@ enum GridSource<'a> {
     Anonymous(Vec<Flow<'a>>),
 }
 
+/// A laid-out grid item: display items and positioned descendants at the item's
+/// origin, border-box height and first baseline.
+type GridItemOut = (Vec<DisplayItem>, f32, Option<f32>, Vec<super::Chunk>);
+
 struct GridItem<'a> {
     source: GridSource<'a>,
     style: &'a ComputedStyle,
@@ -24,6 +28,8 @@ struct GridItem<'a> {
     /// Outer height at the item's laid-out width.
     height: f32,
     items: Vec<DisplayItem>,
+    /// Positioned descendants for the enclosing stacking context, at the item's origin.
+    chunks: Vec<super::Chunk>,
     first_baseline: Option<f32>,
 }
 
@@ -520,37 +526,37 @@ impl<'a> Layout<'a> {
         height: Option<f32>,
         cb_height: Option<f32>,
         depth: usize,
-    ) -> anyhow::Result<(Vec<DisplayItem>, f32, Option<f32>)> {
+    ) -> anyhow::Result<GridItemOut> {
         let start = self.items.len();
         self.bfcs.push(Vec::new());
-        let result = match &item.source {
+        let (result, chunks) = self.scoped_chunks(|l| match &item.source {
             GridSource::Element(c) => {
                 let ml = item.style.margin[LEFT].resolve(cb_width).unwrap_or(0.);
-                self.scoped(|l| {
-                    l.block(
-                        *c,
-                        cb_width,
-                        -ml,
-                        0.,
-                        Sizing {
-                            width: Some(width),
-                            height,
-                            formatting_root: true,
-                            cb_height,
-                            content_offset: 0.,
-                        },
-                        depth,
-                    )
-                })
-                .map(|out| (out.height, out.first_baseline))
+                l.item_z_index = true;
+                let out = l.block(
+                    *c,
+                    cb_width,
+                    -ml,
+                    0.,
+                    Sizing {
+                        width: Some(width),
+                        height,
+                        formatting_root: true,
+                        cb_height,
+                        content_offset: 0.,
+                    },
+                    depth,
+                );
+                l.item_z_index = false;
+                out.map(|out| (out.height, out.first_baseline))
             }
-            GridSource::Anonymous(nodes) => self
+            GridSource::Anonymous(nodes) => l
                 .inline(container, nodes, 0., width, 0., depth)
                 .map(|out| (height.unwrap_or(out.height), out.first_baseline)),
-        };
+        });
         self.bfcs.pop();
         let (h, baseline) = result?;
-        Ok((self.items.drain(start..).collect(), h, baseline))
+        Ok((self.items.drain(start..).collect(), h, baseline, chunks))
     }
 
     fn grid_axes(
@@ -673,6 +679,7 @@ impl<'a> Layout<'a> {
                 minimum_w,
                 height: 0.,
                 items: Vec::new(),
+                chunks: Vec::new(),
                 first_baseline: None,
             };
             // Transpose so that the auto-flow direction is always "rows".
@@ -845,8 +852,9 @@ impl<'a> Layout<'a> {
             .max(0.);
             let cb_height = known_area_height(item.rows);
             let width = self.grid_item_width(item, area, content_width, cb_height);
-            let (buffer, height, baseline) =
+            let (buffer, height, baseline, chunks) =
                 self.grid_item_layout(item, s, content_width, width, None, cb_height, depth + 1)?;
+            item.chunks = chunks;
             let margins_v = item.style.margin[TOP].resolve(content_width).unwrap_or(0.)
                 + item.style.margin[BOTTOM]
                     .resolve(content_width)
@@ -905,7 +913,7 @@ impl<'a> Layout<'a> {
                     + lp(st.padding[TOP], content_width)
                     + lp(st.padding[BOTTOM], content_width);
                 let target = stretch.then_some((area_h - mt - mb - fv).max(0.));
-                let (buffer, h, baseline) = self.grid_item_layout(
+                let (buffer, h, baseline, chunks) = self.grid_item_layout(
                     &item,
                     s,
                     content_width,
@@ -915,6 +923,7 @@ impl<'a> Layout<'a> {
                     depth + 1,
                 )?;
                 item.items = buffer;
+                item.chunks = chunks;
                 item.height = h + mt + mb;
                 item.first_baseline = baseline;
             }
@@ -957,6 +966,7 @@ impl<'a> Layout<'a> {
                 translate(&mut child, x, y);
                 self.items.push(child);
             }
+            self.place_chunks(std::mem::take(&mut item.chunks), x, y);
         }
         let used = row_offsets.last().copied().unwrap_or(0.);
         Ok((definite_height.unwrap_or(used), first_baseline))
