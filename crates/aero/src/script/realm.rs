@@ -46,6 +46,7 @@ pub(super) fn realm_source(limits: &super::ScriptLimits) -> Source {
                     .replace("AERO_TEST_HOOKS", &limits.test_hooks().to_string()),
             )
             .replace("// AERO_URL", include_str!("url.js"))
+            .replace("// AERO_STREAMS", include_str!("streams.js"))
             .replace("// AERO_FETCH", include_str!("fetch.js"))
             .replace("// AERO_NAVIGATION", include_str!("navigation.js"))
             .replace("// AERO_UI_EVENTS", include_str!("ui_events.js"))

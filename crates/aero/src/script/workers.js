@@ -127,7 +127,11 @@
       'DOMException', 'ImageData', 'Worker', 'Navigator', 'scheduler', 'Scheduler', 'TaskController',
       'TaskSignal', 'TaskPriorityChangeEvent', 'onerror', 'onmessage', 'onmessageerror', 'onunhandledrejection',
       'onrejectionhandled', 'onlanguagechange', 'ononline', 'onoffline', 'DOMPoint', 'DOMPointReadOnly',
-      'DOMMatrix', 'DOMMatrixReadOnly', 'DOMRect', 'DOMRectReadOnly', 'DOMQuad', 'FontFace', 'IdleDeadline']);
+      'DOMMatrix', 'DOMMatrixReadOnly', 'DOMRect', 'DOMRectReadOnly', 'DOMQuad', 'FontFace', 'IdleDeadline',
+      'ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamBYOBReader', 'ReadableStreamDefaultController',
+      'ReadableByteStreamController', 'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController',
+      'TransformStream', 'TransformStreamDefaultController', 'CountQueuingStrategy', 'ByteLengthQueuingStrategy',
+      'TextEncoderStream', 'TextDecoderStream']);
     for (const key of Reflect.ownKeys(globalThis)) {
       if (typeof key !== 'string' || engineGlobals.has(key) || exposed.has(key)) continue;
       const descriptor = Reflect.getOwnPropertyDescriptor(globalThis, key);

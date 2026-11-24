@@ -3,8 +3,9 @@
   // process with their method, headers, body and modes, which applies CORS
   // and reports status and headers (net/script_fetch.rs); data: URLs, file:
   // URLs of the realm's origin and blob: URLs (this agent's Blob store)
-  // answer locally. Bodies are
-  // whole buffers: there is no ReadableStream, so `body` is null.
+  // answer locally. Bodies are whole buffers, or a ReadableStream given as
+  // the body (read to its end before use); `body` exposes a buffer as a
+  // byte stream (streams.js).
   // Reference: https://fetch.spec.whatwg.org/
   const headerStates = K.table('headers'), requestStates = K.table('requests'), responseStates = K.table('responses');
   const abortAny = AbortSignal.any;
@@ -147,10 +148,15 @@
   };
   Object.defineProperty(Headers.prototype, Symbol.iterator, {value: Headers.prototype.entries, writable: true, configurable: true});
 
-  // Bodies: {text, bytes} with at least one set; `text` is exactly the bytes
-  // when both come from a UTF-8 response.
+  // Bodies: {text, bytes} with at least one set (`text` is exactly the bytes
+  // when both come from a UTF-8 response), or {stream} for a ReadableStream.
   const bodyOf = (init, owner) => {
     if (init === null || init === undefined) return {body: null, type: null};
+    if (readableStates.has(init)) {
+      const stream = readableStates.get(init);
+      if (stream.reader !== null || stream.disturbed) throw new TypeError(`${owner} body stream is locked or disturbed`);
+      return {body: {text: null, bytes: null, stream: init}, type: null};
+    }
     if (typeof init === 'string') return {body: {text: usv(init), bytes: null}, type: 'text/plain;charset=UTF-8'};
     if (blobs.has(init)) { const blob = blobs.get(init); return {body: {text: null, bytes: blob.bytes.slice()}, type: blob.type || null}; }
     if (isArrayBuffer(init)) return {body: {text: null, bytes: new Uint8Array(init.slice(0))}, type: null};
@@ -164,8 +170,34 @@
     if (body.text !== null) return body.text.charCodeAt(0) === 0xFEFF ? body.text.slice(1) : body.text;
     return new TextDecoder().decode(body.bytes);
   };
-  const bodyBytes = body => body === null ? new Uint8Array(0) : body.bytes !== null ? body.bytes.slice() : utf8Encode(body.text);
-  const cloneBody = body => body === null ? null : {text: body.text, bytes: body.bytes === null ? null : body.bytes.slice()};
+  const bodyBytes = body => {
+    if (body === null) return new Uint8Array(0);
+    if (body.stream) throw new TypeError('A stream body cannot be sent here');
+    return body.bytes !== null ? body.bytes.slice() : utf8Encode(body.text);
+  };
+  // A stream body is teed: the original keeps one branch.
+  const cloneBody = body => {
+    if (body === null) return null;
+    if (body.stream) {
+      const [kept, copy] = body.stream.tee();
+      body.stream = kept;
+      return {text: null, bytes: null, stream: copy};
+    }
+    return {text: body.text, bytes: body.bytes === null ? null : body.bytes.slice()};
+  };
+  // Every byte of a stream body (its chunks must be Uint8Arrays).
+  const streamBytes = stream => readAll(stream).then(chunks => {
+    let length = 0;
+    for (const chunk of chunks) {
+      if (!(chunk instanceof Uint8Array)) throw new TypeError('A body stream chunk is not a Uint8Array');
+      length += chunk.byteLength;
+    }
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return bytes;
+  });
+  const streamUsed = body => body?.stream ? readableStates.get(body.stream).disturbed || readableStates.get(body.stream).reader !== null : false;
   // The consume body algorithm over a Request or Response state.
   // A fetched body stays tied to the fetch's signal until it is read: an
   // abort meanwhile errors it, and reading it rejects with the abort reason.
@@ -183,13 +215,30 @@
     if (--watch.readers === 0) removeAbortAlgorithm(watch.signal, watch.algorithm);
   };
   const consume = (state, convert) => {
-    if (state.used) return Promise.reject(new TypeError('Body has already been consumed'));
+    if (state.used || streamUsed(state.body)) return Promise.reject(new TypeError('Body has already been consumed'));
     if (state.body !== null) state.used = true;
     const body = state.body, watch = state.abort;
     releaseAbort(state);
+    if (body?.stream) {
+      // The stream stays the body (disturbed now), as in the standard.
+      return streamBytes(body.stream).then(bytes => convert({text: null, bytes}, state));
+    }
     state.body = body === null ? null : {text: null, bytes: new Uint8Array(0)};
     if (watch?.aborted) return Promise.reject(watch.reason);
     return Promise.resolve().then(() => convert(body, state));
+  };
+  // `body`: the stream body, or a byte stream that consumes the buffer on
+  // its first read.
+  const bodyStream = state => {
+    if (state.body === null) return null;
+    if (state.body.stream) return state.body.stream;
+    if (state.stream === undefined) {
+      state.stream = new ReadableStream({type: 'bytes', pull: controller => consume(state, bodyBytes).then(bytes => {
+        if (bytes.byteLength) controller.enqueue(bytes);
+        controller.close();
+      })});
+    }
+    return state.stream;
   };
   const blobOf = (body, state) => {
     const blob = Object.create(Blob.prototype);
@@ -199,8 +248,11 @@
   };
   const bodyMethods = (constructor, stateOf) => {
     Object.defineProperties(constructor.prototype, Object.getOwnPropertyDescriptors({
-      get body() { stateOf(this); return null; },
-      get bodyUsed() { return stateOf(this).used; },
+      get body() { return bodyStream(stateOf(this)); },
+      get bodyUsed() {
+        const state = stateOf(this);
+        return state.used || streamUsed(state.body) || (state.stream !== undefined && readableStates.get(state.stream).disturbed);
+      },
       text() { return consume(stateOf(this), bodyText); },
       json() { return consume(stateOf(this), body => JSON.parse(bodyText(body))); },
       arrayBuffer() { return consume(stateOf(this), body => bodyBytes(body).buffer); },
@@ -392,6 +444,14 @@
     return new Promise((resolve, reject) => {
       const request = new Request(input, init), state = requestStates.get(request), signal = state.signal;
       if (signal.aborted) { reject(signal.reason); return; }
+      // A stream body is read to its end first, then sent as bytes.
+      if (state.body?.stream) {
+        streamBytes(state.body.stream).then(bytes => {
+          state.body = {text: null, bytes};
+          resolve(fetch(request));
+        }, reject);
+        return;
+      }
       const head = state.method === 'HEAD', simple = state.method === 'GET' || head;
       const web = /^https?:/i.test(state.url);
       if (!simple && !web) {

@@ -64,6 +64,7 @@ fn urls_navigation_storage_and_encoding() {
     title_ignores_svg_titles(&engine);
     image_load_events(&engine);
     dedicated_workers(&engine);
+    streams(&engine);
     encoding_base64_and_crypto(&engine);
     review_edge_cases(&engine);
 }
@@ -571,6 +572,31 @@ fn dedicated_workers(engine: &ScriptEngine) {
         result,
         "SecurityError,{\"echo\":{\"list\":[1,2]},\"facts\":[\"undefined\",\"undefined\",true,\"[object DedicatedWorkerGlobalScope]\",\"blob:\",\"function\",\"function\"],\"imported\":7},true,Uncaught Error: kaboom"
     );
+}
+
+fn streams(engine: &ScriptEngine) {
+    let result = run_log(
+        engine,
+        "const list = values => new ReadableStream({start(c) { for (const v of values) c.enqueue(v); c.close(); }});
+         (async () => {
+           const read = async stream => { const out = []; for await (const v of stream) out.push(v); return out.join(''); };
+           let i = 0;
+           const [a, b] = new ReadableStream({pull(c) { i < 3 ? c.enqueue(i++) : c.close(); }}, {highWaterMark: 0}).tee();
+           log.push(await read(a), await read(b));
+           log.push(await read(list(['x', 'y']).pipeThrough(new TransformStream({transform(chunk, c) { c.enqueue(chunk.toUpperCase()); }}))));
+           const written = [];
+           await list([1, 2]).pipeTo(new WritableStream({write(c) { written.push(c); }, close() { written.push('closed'); }}));
+           log.push(written.join(' '));
+           log.push(await new Response(list(['he', 'llo']).pipeThrough(new TextEncoderStream())).text());
+           const response = new Response('héllo');
+           log.push(await read(response.body.pipeThrough(new TextDecoderStream())), response.bodyUsed);
+           const reader = new ReadableStream({type: 'bytes', start(c) { c.enqueue(new Uint8Array([1, 2, 3])); c.close(); }}).getReader({mode: 'byob'});
+           log.push([...(await reader.read(new Uint8Array(2))).value].join('+'), [...(await reader.read(new Uint8Array(4))).value].join('+'));
+           try { await new ReadableStream({start(c) { c.error(new Error('nope')); }}).getReader().read(); } catch (e) { log.push(e.message); }
+           out();
+         })();",
+    );
+    assert_eq!(result, "012,012,XY,1 2 closed,hello,héllo,true,1+2,3,nope");
 }
 
 fn image_load_events(engine: &ScriptEngine) {
