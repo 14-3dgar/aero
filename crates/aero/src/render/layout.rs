@@ -107,6 +107,9 @@ struct Layout<'a> {
     viewport: Rect,
     /// Definite height of the flex container whose items are being laid out.
     flex_cb_height: Option<f32>,
+    /// Definite height of the block container whose lines are being laid
+    /// out: the containing block of its atomic inlines' percentage heights.
+    inline_cb_height: Option<f32>,
     /// Positioned boxes waiting to be painted, per stacking context (innermost last).
     stacking: Vec<Vec<Chunk>>,
     /// Pre-order counter giving positioned boxes their tree order.
@@ -2199,7 +2202,10 @@ impl<'a> Layout<'a> {
                         pending.value()
                     };
                     cursor += gap;
-                    let out = self.inline(s, &nodes, content_x, h.content_width, cursor, depth)?;
+                    let saved = std::mem::replace(&mut self.inline_cb_height, definite_height);
+                    let out = self.inline(s, &nodes, content_x, h.content_width, cursor, depth);
+                    self.inline_cb_height = saved;
+                    let out = out?;
                     first_baseline = first_baseline.or(out.first_baseline);
                     last_baseline = out.last_baseline.or(last_baseline);
                     cursor += out.height;
@@ -2970,6 +2976,7 @@ impl<'a> Layout<'a> {
         let mb = s.margin[BOTTOM].resolve(cb_width).unwrap_or(0.);
         let start = self.items.len();
         self.bfcs.push(Vec::new());
+        let cb_height = self.inline_cb_height;
         let out = self.scoped(|l| {
             l.block(
                 e,
@@ -2980,7 +2987,7 @@ impl<'a> Layout<'a> {
                     width: Some(width),
                     height: None,
                     formatting_root: true,
-                    cb_height: None,
+                    cb_height,
                     content_offset: 0.,
                 },
                 depth + 1,
@@ -5865,6 +5872,7 @@ pub(crate) fn layout_document_memo<'a>(
         positioned: vec![Vec::new()],
         viewport,
         flex_cb_height: None,
+        inline_cb_height: None,
         stacking: vec![Vec::new()],
         order: 0,
         images,
@@ -6132,6 +6140,32 @@ mod cache_tests {
             assert!(json.contains("[0,0,255,255]"), "bar painted");
             assert!(json.contains("\"fixedbar\""), "bar text painted");
         }
+    }
+
+    #[test]
+    fn atomic_inline_percentage_heights_resolve_against_the_line_container() {
+        // An inline-block (or image) inside an inline, in a block with a
+        // definite height: height: 100% is that block's height (CSS 2 §10.5).
+        let html = br#"<!doctype html><style>
+            body { margin: 0 } .box { height: 160px; width: 300px }
+            .fill { display: inline-block; width: 100%; height: 100%; background: rgb(0, 128, 0) }
+        </style><div class="box"><span><span class="fill"></span></span></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 400, 300).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap();
+        fn fill_height(value: &serde_json::Value) -> Option<f64> {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.get("color") == Some(&serde_json::json!([0, 128, 0, 255])) {
+                        return map.get("rect")?.get("height")?.as_f64();
+                    }
+                    map.values().find_map(fill_height)
+                }
+                serde_json::Value::Array(items) => items.iter().find_map(fill_height),
+                _ => None,
+            }
+        }
+        assert_eq!(fill_height(&json), Some(160.));
     }
 
     #[test]
