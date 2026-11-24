@@ -1162,8 +1162,8 @@ fn active_script_budget_excludes_loading(engine: &ScriptEngine) {
         result.elapsed >= Duration::from_millis(1200),
         "resource waiting must remain in elapsed diagnostics"
     );
-    // A fetch pause excludes I/O; it must not reset the active allowance after
-    // earlier script work. Neither script alone reaches this 300ms allowance.
+    // The allowance is per script: two scripts that each stay under 300 ms
+    // both finish, with a fetch pause between them.
     let mut fetched = 0;
     let result=engine.execute_html_with_resources(br#"<!doctype html><body><script>
       const firstUntil=Date.now()+180;while(Date.now()<firstUntil) {}
@@ -1175,14 +1175,14 @@ fn active_script_budget_excludes_loading(engine: &ScriptEngine) {
         }).unwrap();
     assert_eq!(fetched, 1);
     assert!(
-        result.errors.iter().any(|error| error.contains("budget")),
+        !result.errors.iter().any(|error| error.contains("budget")),
         "{:?}",
         result.errors
     );
     let dump = result.document.dump();
     assert!(dump.contains("data-first-budget=\"done\""));
-    assert!(dump.contains("data-fetched-budget=\"started\""));
-    assert!(!dump.contains("data-after-budget=\"wrong\""));
+    assert!(dump.contains("data-fetched-budget=\"wrong\""));
+    assert!(dump.contains("data-after-budget=\"wrong\""));
     assert!(
         engine
             .execute_html(

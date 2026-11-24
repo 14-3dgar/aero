@@ -732,7 +732,7 @@ fn progressive_open_paints_and_dispatches_input_while_parser_is_blocked() {
 }
 
 #[test]
-fn progressive_host_ticks_do_not_reset_initial_load_execution_allowance() {
+fn a_runaway_external_script_after_slow_ones_is_stopped_by_its_own_budget() {
     use aero::script::{client::ScriptClient, resources::ThreadedResources};
     use std::{path::Path, sync::Mutex};
     let (release, gate) = mpsc::channel();
@@ -742,7 +742,7 @@ fn progressive_host_ticks_do_not_reset_initial_load_execution_allowance() {
             .unwrap()
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
-        Some(b"document.body.setAttribute('data-budget-source','started');const until=Date.now()+180;while(Date.now()<until){};document.body.setAttribute('data-budget-source','wrong');".to_vec())
+        Some(b"document.body.setAttribute('data-budget-source','started');for(;;){}".to_vec())
     });
     let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
     let pid = client.process_id();
@@ -763,7 +763,10 @@ fn progressive_host_ticks_do_not_reset_initial_load_execution_allowance() {
     }
     assert!(!client.is_loading());
     assert!(errors.iter().any(|e| e.contains("budget")), "{errors:?}");
-    assert!(client.evaluate("if(document.currentScript!==null||document.body.getAttribute('data-budget-source')!=='started'||document.getElementById('later')) throw Error('initial allowance reset or interrupted context');".into()).unwrap().is_empty());
+    // The slow first script and host ticks while slow.js loaded do not use up
+    // slow.js's own budget; it runs until its own limit stops it, which ends
+    // the load.
+    assert!(client.evaluate("if(document.currentScript!==null||document.body.getAttribute('data-budget-source')!=='started'||document.getElementById('later')) throw Error('runaway script not stopped or load went on');".into()).unwrap().is_empty());
     client.close().unwrap();
     assert!(
         client

@@ -503,7 +503,7 @@ impl ScriptEngine {
         let _queue = queue::QueueGuard::install(runtime.cx())?;
         let _console = console::ConsoleGuard::install(runtime.cx(), limits.console_messages);
         let _modules = modules::ModulesGuard::install();
-        let mut execution = ScriptBudget::new(budget);
+        let mut execution = ScriptBudget::load(budget);
         let result = (|| -> Result<Vec<String>> {
             // The agent's first realm: the top-level document's (realm 0).
             // SAFETY: Context is thread-confined; all live GC values stay rooted.
@@ -914,7 +914,7 @@ fn evaluate_source(
     }
     // Only VM evaluation and its required checkpoints/callbacks are charged.
     // Resource loading and idle transport never leave an armed VM interrupt.
-    let watchdog = TurnBudget::new(budget.remaining);
+    let watchdog = budget.arm();
     let active_start = Instant::now();
     // Iframes the parser connected get their browsing contexts before the
     // next script runs.
@@ -1012,11 +1012,7 @@ fn evaluate_source(
             Err(error) => errors.push(error.to_string()),
         }
     }
-    if watchdog.expired() {
-        budget.remaining = Duration::ZERO;
-    } else {
-        budget.consume(active_start.elapsed());
-    }
+    budget.settle(&watchdog, active_start.elapsed(), errors);
     drop(watchdog);
     ok
 }
@@ -1061,18 +1057,14 @@ fn run_modules(
     if budget.expired() {
         return;
     }
-    let watchdog = TurnBudget::new(budget.remaining);
+    let watchdog = budget.arm();
     let active_start = Instant::now();
     errors.extend(modules::process(runtime.cx()));
     unsafe {
         RunJobs(runtime.cx());
     }
     console::report_rejections(runtime.cx(), global);
-    if watchdog.expired() {
-        budget.remaining = Duration::ZERO;
-    } else {
-        budget.consume(active_start.elapsed());
-    }
+    budget.settle(&watchdog, active_start.elapsed(), errors);
 }
 
 fn drain_dynamic(
@@ -1126,7 +1118,7 @@ fn run_task(
             event_loop::requeue(kind, ids.collect(), argument);
             break;
         }
-        let watchdog = TurnBudget::new(budget.remaining);
+        let watchdog = budget.arm();
         let active_start = Instant::now();
         {
             let mut realm = AutoRealm::new_from_handle(runtime.cx(), global);
@@ -1160,11 +1152,7 @@ fn run_task(
             RunJobs(runtime.cx());
         }
         console::report_rejections(runtime.cx(), global);
-        if watchdog.expired() {
-            budget.remaining = Duration::ZERO;
-        } else {
-            budget.consume(active_start.elapsed());
-        }
+        budget.settle(&watchdog, active_start.elapsed(), errors);
     }
     if let Some(id) = interval {
         event_loop::repeat_timer(id);
@@ -1274,12 +1262,46 @@ impl From<&str> for SessionAction {
 
 /// One cumulative active allowance per initial load or retained host turn.
 /// Starting another source after resource I/O does not grant a fresh allowance.
+/// Active VM time: `remaining` in total, at most `per_source` for any one
+/// script, task or job checkpoint. Scripts that finish in time only charge
+/// what they used, so a slow machine does not skip a heavy site's later
+/// scripts.
 struct ScriptBudget {
     remaining: Duration,
+    per_source: Duration,
 }
 impl ScriptBudget {
     fn new(remaining: Duration) -> Self {
-        Self { remaining }
+        Self {
+            remaining,
+            per_source: remaining,
+        }
+    }
+    /// The initial load: each source gets `per_source`, and the load as a
+    /// whole `LOAD_BUDGET_FACTOR` times that, so a heavy site on a slow
+    /// machine still runs all its scripts.
+    fn load(per_source: Duration) -> Self {
+        Self {
+            remaining: per_source.saturating_mul(LOAD_BUDGET_FACTOR),
+            per_source,
+        }
+    }
+    /// Arms the watchdog for one source.
+    fn arm(&self) -> TurnBudget {
+        TurnBudget::new(self.remaining.min(self.per_source))
+    }
+    /// Charges a source that ran for `elapsed` under `watchdog`. A source
+    /// that had to be stopped ends the budget (a runaway script ends the
+    /// load; the page stays interactive).
+    fn settle(&mut self, watchdog: &TurnBudget, elapsed: Duration, errors: &mut Vec<String>) {
+        if !watchdog.expired() {
+            self.consume(elapsed);
+            return;
+        }
+        self.remaining = Duration::ZERO;
+        if !errors.iter().any(|error| error == BUDGET_EXCEEDED) {
+            errors.push(BUDGET_EXCEEDED.into());
+        }
     }
     fn expired(&self) -> bool {
         self.remaining.is_zero()
@@ -1288,6 +1310,12 @@ impl ScriptBudget {
         self.remaining = self.remaining.saturating_sub(elapsed);
     }
 }
+
+/// Reported once when a script was stopped for running too long.
+const BUDGET_EXCEEDED: &str = "script execution budget exceeded";
+
+/// The initial load may run this many per-source budgets in total.
+const LOAD_BUDGET_FACTOR: u32 = 12;
 
 /// Arms the session's persistent watchdog for one source or task callback.
 struct TurnBudget {

@@ -30,8 +30,9 @@ use std::{
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_000);
 /// How often a loading page is polled for resource completions.
 const LOADING_POLL: Duration = Duration::from_millis(4);
-/// Active VM budget of the initial load and of each turn (ms): a script that
-/// runs longer is stopped (benchmarks get longer turns).
+/// Active VM budget of each script during load and of each turn (ms): a
+/// script that runs longer is stopped alone; the load as a whole gets several
+/// times this (benchmarks get longer budgets).
 const BUDGET_MS: u64 = 10_000;
 const BENCHMARK_BUDGET_MS: u64 = 30_000;
 /// A renderer serves at most this many documents, or until it holds this
