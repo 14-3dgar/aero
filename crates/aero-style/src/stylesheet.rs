@@ -1773,7 +1773,7 @@ mod tests {
     #[test]
     fn error_recovery_and_diagnostics() {
         let sheet = Stylesheet::parse(
-            "@charset \"utf-8\";\n@import url(a.css);\np { color: red; colr: blue; width: env(x); }\n\
+            "@charset \"utf-8\";\n@import url(a.css);\np { color: red; colr: blue; width: attr(x px); }\n\
              p:bogus { color: red }\n@font-face { font-family: x }\nh1 { margin: 0 }\n} h2 { margin: 0 }\n@import 'late.css';",
         );
         let styles: Vec<_> = sheet

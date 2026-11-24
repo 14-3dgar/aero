@@ -6,11 +6,16 @@ use std::sync::Arc;
 /// Computed custom properties of an element (inherited), with `var()` already substituted.
 pub type CustomMap = BTreeMap<Arc<str>, Arc<str>>;
 
-/// Whether the remaining tokens contain a `var()` function at any nesting depth.
+/// Whether the remaining tokens contain a `var()` or `env()` function at any nesting
+/// depth (both are substituted at computed-value time).
 pub fn contains_var(input: &mut Parser<'_>) -> bool {
     while let Ok(token) = input.next() {
         match token.clone() {
-            Token::Function(name) if name.eq_ignore_ascii_case("var") => return true,
+            Token::Function(name)
+                if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env") =>
+            {
+                return true;
+            }
             Token::Function(_)
             | Token::ParenthesisBlock
             | Token::SquareBracketBlock
@@ -43,6 +48,22 @@ pub fn substitute(css: &str, lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>) -
 }
 
 const MAX_DEPTH: usize = 32;
+
+/// Values of the environment variables a desktop window defines (CSS Environment
+/// Variables 1): no display cutouts or on-screen keyboard, so every inset is zero.
+/// Others (`titlebar-area-*` outside installed web apps) are undefined, so
+/// `env()` uses its fallback.
+fn environment_variable(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    let inset = ["safe-area-inset-", "safe-area-max-inset-", "keyboard-inset-"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))?;
+    matches!(
+        inset,
+        "top" | "right" | "bottom" | "left" | "width" | "height"
+    )
+    .then_some("0px")
+}
 
 /// Longest value `var()` substitution may produce. References can multiply
 /// (ten variables that each use the previous one ten times expand to 10^10
@@ -106,6 +127,36 @@ fn substitute_block<'i>(
                     }
                 })?;
                 // Comments keep substituted tokens from merging with their neighbours.
+                push_bounded(out, "/**/")?;
+                push_bounded(out, value.trim())?;
+                push_bounded(out, "/**/")?;
+            }
+            Token::Function(ref name) if name.eq_ignore_ascii_case("env") => {
+                let value = input.parse_nested_block(|i| -> Result<String, ParseError<()>> {
+                    i.skip_whitespace();
+                    let name = i.expect_ident_cloned()?;
+                    // Optional integer indices (for multi-segment displays).
+                    while i.try_parse(|i| i.expect_integer()).is_ok() {}
+                    i.skip_whitespace();
+                    let fallback = if i.try_parse(|i| i.expect_comma()).is_ok() {
+                        let fallback_start = i.position();
+                        while i.next_including_whitespace_and_comments().is_ok() {}
+                        Some(i.slice_from(fallback_start).to_owned())
+                    } else {
+                        i.expect_exhausted()?;
+                        None
+                    };
+                    match (environment_variable(&name), fallback) {
+                        (Some(v), _) => Ok(v.to_owned()),
+                        (None, Some(f)) => {
+                            let mut nested = Parser::new(&f);
+                            let mut text = String::new();
+                            substitute_block(&mut nested, lookup, &mut text, depth + 1)?;
+                            Ok(text)
+                        }
+                        (None, None) => Err(crate::values::err()),
+                    }
+                })?;
                 push_bounded(out, "/**/")?;
                 push_bounded(out, value.trim())?;
                 push_bounded(out, "/**/")?;
@@ -185,7 +236,7 @@ fn apply_uncached(
             return parent.and_then(|p| p.get(name).cloned());
         };
         let value = value.as_ref()?;
-        if !value.contains("var(") {
+        if !value.contains("var(") && !value.contains("env(") {
             return Some(value.clone());
         }
         if let Some(result) = done.get(name) {
@@ -235,7 +286,7 @@ pub fn resolve_custom_properties(raw: &CustomMap) -> CustomMap {
             return result.clone();
         }
         let (key, value) = raw.get_key_value(name)?;
-        if !value.contains("var(") {
+        if !value.contains("var(") && !value.contains("env(") {
             return Some(value.clone());
         }
         if !visiting.insert(key.clone()) {
@@ -294,6 +345,20 @@ mod tests {
             let out = apply_custom_declarations(Some(&parent), &same).unwrap();
             assert!(Arc::ptr_eq(&out, &parent));
         }
+    }
+
+    #[test]
+    fn env_substitutes_insets_and_falls_back_for_unknown_names() {
+        let mut none = |_: &str| None;
+        let out = substitute("max(22px, env(safe-area-inset-left))", &mut none).unwrap();
+        assert!(out.contains("0px"), "{out}");
+        let out = substitute("env(titlebar-area-x, 7px)", &mut none).unwrap();
+        assert!(out.contains("7px"), "{out}");
+        assert!(substitute("env(titlebar-area-x)", &mut none).is_none());
+        let mut inner = |n: &str| (n == "--pad").then(|| Arc::from("env(safe-area-inset-top)"));
+        let out = substitute("var(--missing, env(SAFE-AREA-INSET-RIGHT, 9px))", &mut inner).unwrap();
+        assert!(out.contains("0px"), "{out}");
+        assert!(contains_var(&mut Parser::new("calc(1px + env(safe-area-inset-top))")));
     }
 
     #[test]

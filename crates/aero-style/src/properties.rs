@@ -1804,7 +1804,7 @@ const KNOWN_UNSUPPORTED: &[&str] = &[
 fn value_uses_unsupported_function(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
-        "env(", "attr(", "anchor(", "round(", "mod(", "rem(", "circle(", "ellipse(", "polygon(",
+        "attr(", "anchor(", "round(", "mod(", "rem(", "circle(", "ellipse(", "polygon(",
         "path(", "url(",
     ]
     .iter()
@@ -3061,7 +3061,7 @@ mod tests {
             Err(DeclarationError::InvalidValue)
         );
         assert_eq!(
-            parse_declaration_str("width", "env(safe-area-inset-left)"),
+            parse_declaration_str("width", "attr(data-width px)"),
             Err(DeclarationError::UnsupportedValue)
         );
         assert_eq!(
