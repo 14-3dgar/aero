@@ -216,7 +216,7 @@ fn window_navigator_and_media(engine: &ScriptEngine) {
          list.addListener(() => {});
          check(getSelection().rangeCount === 0 && document.getSelection() === getSelection() && String(getSelection()) === '', 'selection');
          check(navigator.userAgent.includes('Aero/') && navigator.language === 'en-US' && navigator.languages[0] === 'en-US', 'navigator');
-         check(navigator.platform === 'Linux x86_64' && navigator.vendor === '' && navigator.hardwareConcurrency >= 1, 'navigator values');
+         check(navigator.platform === 'Linux x86_64' && navigator.vendor === 'Google Inc.' && navigator.hardwareConcurrency >= 1, 'navigator values');
          check(navigator.cookieEnabled === true && navigator.wakeLock === undefined && navigator instanceof Navigator, 'navigator shape');
          check(typeof structuredClone === 'function' && structuredClone({a: [1]}).a[0] === 1, 'structuredClone');
          navigator.clipboard.writeText('copied').then(value => { log.push('clipboard:' + value); out(); });

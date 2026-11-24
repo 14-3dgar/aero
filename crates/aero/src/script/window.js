@@ -138,7 +138,8 @@
     get product() { return 'Gecko'; }
     get productSub() { return '20030107'; }
     get platform() { return 'Linux x86_64'; }
-    get vendor() { return ''; }
+    // The user agent string claims Chrome; sites check the two together.
+    get vendor() { return 'Google Inc.'; }
     get vendorSub() { return ''; }
     get language() { return 'en-US'; }
     get languages() { return languages; }

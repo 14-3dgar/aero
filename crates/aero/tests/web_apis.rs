@@ -58,6 +58,7 @@ fn urls_navigation_storage_and_encoding() {
     document_attributes(&engine);
     anchors(&engine);
     web_storage(&engine);
+    platform_interfaces(&engine);
     encoding_base64_and_crypto(&engine);
     review_edge_cases(&engine);
 }
@@ -447,4 +448,32 @@ fn review_edge_cases(engine: &ScriptEngine) {
          log.push('sync');",
     );
     assert_eq!(log, "sync,pop:1");
+}
+
+fn platform_interfaces(engine: &ScriptEngine) {
+    // platform.js: interfaces pages probe or polyfill around (a missing
+    // CDATASection crashed YouTube's Shady DOM polyfill).
+    let result = run_log(
+        engine,
+        "check(Object.getPrototypeOf(CDATASection.prototype) === Text.prototype, 'CDATASection');
+         check(new XMLSerializer().serializeToString(Object.assign(document.createElement('p'), {textContent: 'a<b'})) === '<p>a&lt;b</p>', 'serialize');
+         check(new DOMPoint(1, 2).matrixTransform(new DOMMatrix().translate(3, 4)).x === 4, 'point');
+         check(new StorageEvent('storage', {key: 'k'}).key === 'k' && new TouchEvent('touchstart').touches.length === 0, 'events');
+         const file = new File(['hi'], 'a/b.txt', {type: 'text/plain', lastModified: 5});
+         check(file instanceof Blob && file.name === 'a:b.txt' && file.lastModified === 5 && file.size === 2, 'file');
+         check(document.fonts.status === 'loaded' && document.fonts.check('1em x') && visualViewport.scale === 1, 'fonts, viewport');
+         check(new Audio('x.mp3') instanceof HTMLAudioElement && navigator.vendor === 'Google Inc.', 'audio, vendor');
+         const reader = new FileReader();
+         reader.onload = () => { log.push(reader.result); out(); };
+         reader.readAsDataURL(file);
+         navigator.geolocation.getCurrentPosition(() => {}, error => { log.push('geo ' + error.code); out(); });
+         navigator.permissions.query({name: 'geolocation'}).then(status => { log.push(status.state); out(); });
+         scheduler.postTask(() => 7).then(value => { log.push('task ' + value); out(); });",
+    );
+    let mut parts: Vec<&str> = result.split(',').collect();
+    parts.sort_unstable();
+    assert_eq!(
+        parts,
+        ["aGk=", "data:text/plain;base64", "geo 1", "prompt", "task 7"]
+    );
 }
