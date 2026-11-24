@@ -6134,6 +6134,37 @@ mod cache_tests {
         }
     }
 
+    #[test]
+    fn column_flex_items_shrink_to_the_container_max_height() {
+        // A dialog: max-height clamps the auto-height column container and its
+        // scrolling body shrinks, keeping the footer inside (CSS Flexbox §9.2).
+        let html = br#"<!doctype html><style>
+            body { margin: 0 }
+            .dialog { display: flex; flex-direction: column; max-height: 200px; width: 300px }
+            .head, .foot { height: 40px; flex: none }
+            .foot { background: rgb(0, 128, 0) }
+            .body { overflow: auto }
+            .tall { height: 400px }
+        </style>
+        <div class="dialog"><div class="head"></div><div class="body"><div class="tall"></div></div><div class="foot"></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 400, 300).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap();
+        fn footer_y(value: &serde_json::Value) -> Option<f64> {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.get("color") == Some(&serde_json::json!([0, 128, 0, 255])) {
+                        return map.get("rect")?.get("y")?.as_f64();
+                    }
+                    map.values().find_map(footer_y)
+                }
+                serde_json::Value::Array(items) => items.iter().find_map(footer_y),
+                _ => None,
+            }
+        }
+        assert_eq!(footer_y(&json), Some(160.));
+    }
+
     /// Lays `document` out with `memo` and returns (items, boxes, recalls, memo).
     fn memo_layout(
         document: &Document,

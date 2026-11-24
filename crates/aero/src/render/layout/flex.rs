@@ -507,12 +507,15 @@ impl<'a> Layout<'a> {
             items.push(item);
         }
 
-        // An indefinite column container is sized by its content, clamped by min/max-height (§9.2).
-        if !row && main_size.is_none() && height_limits.0 > 0. {
+        // An indefinite column container is sized by its content, clamped by
+        // min/max-height (§9.2), and its items flex within that size: a
+        // max-height shrinks them (a dialog's scrolling body), a min-height
+        // grows them.
+        if !row && main_size.is_none() && (height_limits.0 > 0. || height_limits.1.is_finite()) {
             let content: f32 = items.iter().map(|i| i.outer_hypothetical(row)).sum::<f32>()
                 + gap_main * items.len().saturating_sub(1) as f32;
             let clamped = content.min(height_limits.1).max(height_limits.0);
-            if clamped > content {
+            if clamped != content {
                 main_size = Some(clamped);
             }
         }
