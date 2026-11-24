@@ -153,25 +153,25 @@ fn superseded_http_wait_wakes_before_response_and_new_redirected_document_render
     let reload = loader.navigate(3, Some(&document.url)).unwrap().unwrap();
     assert_eq!(reload.wait().unwrap().url, document.url);
     assert!(fresh.poll().is_err());
-    let unsupported = loader
+    // An image response opens in the image viewer document.
+    let image = loader
         .navigate(4, Some(&format!("{base}/binary")))
         .unwrap()
         .unwrap();
+    let viewer = String::from_utf8(image.wait().unwrap().html.clone()).unwrap();
     assert!(
-        unsupported
-            .wait()
-            .unwrap_err()
-            .to_string()
-            .contains("cannot display image/png")
+        viewer.contains(&format!("<img src=\"{base}/binary\"")),
+        "{viewer}"
     );
-    assert!(unsupported.wait().is_err());
     let error_document = loader
         .navigate(5, Some(&format!("{base}/missing")))
         .unwrap()
         .unwrap();
-    assert_eq!(
-        error_document.wait().unwrap().html,
-        b"error document remains displayable"
+    // A plain-text error page is shown in the text viewer.
+    let error_html = String::from_utf8(error_document.wait().unwrap().html.clone()).unwrap();
+    assert!(
+        error_html.contains(">error document remains displayable</pre>"),
+        "{error_html}"
     );
     let final_requests = requests.lock().unwrap();
     let loaded = final_requests
