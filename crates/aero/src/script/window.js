@@ -21,7 +21,8 @@
   replaceable('self', () => globalThis);
   replaceable('frames', () => globalThis);
   replaceable('parent', () => realm.parent === null ? globalThis : realm.parent.global);
-  Object.defineProperty(globalThis, 'top', {get() { return topRealm.global; }, enumerable: true});
+  // [LegacyUnforgeable] on windows; worker scopes have no top.
+  Object.defineProperty(globalThis, 'top', {get() { return topRealm.global; }, enumerable: true, configurable: N.isWorker()});
   // The iframe element whose browsing context shows this realm's document.
   replaceable('frameElement', () => wrap(N.frameElement()));
   replaceable('opener', () => null);

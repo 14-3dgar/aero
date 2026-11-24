@@ -838,6 +838,12 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"sweepCollect", Some(sweep_collect), 0),
     (c"frameLoadQueued", Some(agent::frame_load_queued), 1),
     (c"createRealm", Some(super::realm::create_realm), 1),
+    (
+        c"createWorkerRealm",
+        Some(super::realm::create_worker_realm),
+        1,
+    ),
+    (c"isWorker", Some(agent::is_worker), 0),
     (c"matchMedia", Some(agent::match_media), 1),
     (c"objectRealm", Some(object_realm), 1),
     (c"hardwareConcurrency", Some(hardware_concurrency), 0),

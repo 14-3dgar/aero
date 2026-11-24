@@ -39,6 +39,8 @@
   };
   const Map = privateCollection(globalThis.Map), Set = privateCollection(globalThis.Set);
   const WeakMap = privateCollection(globalThis.WeakMap), WeakSet = privateCollection(globalThis.WeakSet);
+  // The engine's own globals (worker scopes keep them, workers.js).
+  const engineGlobals = new Set(Reflect.ownKeys(globalThis));
   const host = globalThis.__aeroHost;
   delete globalThis.__aeroHost;
   // Typed native table (script/bindings). Hot operations call N.* directly;
@@ -330,8 +332,12 @@
   Object.assign(globalThis, {Node, Element, HTMLElement, HTMLTemplateElement, HTMLBodyElement, CharacterData, Text, Comment, Document, DocumentFragment, DocumentType, ProcessingInstruction});
   const document = wrap(call('document'));
   realm.document = document;
-  Object.defineProperty(globalThis, 'document', {value: document, enumerable: true});
-  Object.defineProperty(globalThis, 'window', {value: globalThis, enumerable: true});
+  // A worker's realm keeps its document internally (URL, origin, loader)
+  // and exposes neither.
+  if (!N.isWorker()) {
+    Object.defineProperty(globalThis, 'document', {value: document, enumerable: true});
+    Object.defineProperty(globalThis, 'window', {value: globalThis, enumerable: true});
+  }
   for (const [name, key] of Object.entries({innerWidth: 'width', innerHeight: 'height', scrollY: 'scrollY', pageYOffset: 'scrollY'})) {
     Object.defineProperty(globalThis, name, {get() { return call('viewport')[key]; }, enumerable: true, configurable: true});
   }
@@ -360,4 +366,5 @@
   // AERO_STYLESHEETS
   // AERO_CUSTOM_ELEMENTS
   // AERO_INPUT
+  // AERO_WORKERS
 })();

@@ -36,6 +36,11 @@ native!(frame_load_queued, false, realm, |ctx| {
     entry.frame_loads = entry.frame_loads.saturating_add_signed(delta as isize);
     Ok(())
 });
+// `isWorker()`: the calling realm is a dedicated worker's global scope.
+native!(is_worker, false, realm, |ctx| Ok(ctx
+    .agent
+    .entry(ctx.realm)?
+    .worker));
 native!(match_media, false, realm, |ctx| {
     let query = ctx.string(0)?;
     let device = ctx.agent.entry(ctx.realm)?.view.borrow().inputs.device();

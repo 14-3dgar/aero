@@ -52,6 +52,8 @@ pub(super) struct DocEntry {
     /// The iframe element (in the parent realm's document) whose browsing
     /// context shows this document.
     pub(super) frame: Option<NodeId>,
+    /// The realm is a dedicated worker's global scope (workers.js).
+    pub(super) worker: bool,
     /// The document's URL once a same-document navigation (history.pushState,
     /// a fragment navigation) changed it; the view's URL otherwise. Resource
     /// loads keep resolving against the view's URL.
@@ -84,6 +86,7 @@ impl DocEntry {
             global: None,
             parent,
             frame: None,
+            worker: false,
             url: None,
             frame_loads: 0,
         }

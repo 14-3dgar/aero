@@ -544,7 +544,7 @@ fn create(cx: &mut JSContext, frame: NodeId, parent: usize) -> bool {
             return true;
         }
     };
-    let realm = match super::realm::create_child(cx, parent, document, view, Some(frame)) {
+    let realm = match super::realm::create_child(cx, parent, document, view, Some(frame), false) {
         Ok(realm) => realm,
         Err(None) => return false,
         Err(Some(error)) => {
@@ -746,14 +746,15 @@ pub(super) fn commit(cx: &mut JSContext, response: DocumentResponse) -> bool {
             return true;
         }
     };
-    let realm = match super::realm::create_child(cx, parent, Document::new(), view, Some(frame)) {
-        Ok(realm) => realm,
-        Err(None) => return false,
-        Err(Some(error)) => {
-            host::report_error(&format!("iframe navigation: {error}"));
-            return true;
-        }
-    };
+    let realm =
+        match super::realm::create_child(cx, parent, Document::new(), view, Some(frame), false) {
+            Ok(realm) => realm,
+            Err(None) => return false,
+            Err(Some(error)) => {
+                host::report_error(&format!("iframe navigation: {error}"));
+                return true;
+            }
+        };
     let switched = with_agent(|agent| {
         if let Some(state) = agent.frames.get_mut(&frame) {
             state.realm = realm;

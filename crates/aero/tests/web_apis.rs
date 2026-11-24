@@ -63,6 +63,7 @@ fn urls_navigation_storage_and_encoding() {
     document_all(&engine);
     title_ignores_svg_titles(&engine);
     image_load_events(&engine);
+    dedicated_workers(&engine);
     encoding_base64_and_crypto(&engine);
     review_edge_cases(&engine);
 }
@@ -534,6 +535,42 @@ fn title_ignores_svg_titles(engine: &ScriptEngine) {
          document.title = saved;",
     );
     assert_eq!(result, "true,page,page,icon");
+}
+
+fn dedicated_workers(engine: &ScriptEngine) {
+    // A blob: worker sees a worker scope, echoes cloned messages, reports
+    // uncaught errors to the Worker and stops on terminate().
+    let result = run_log(
+        engine,
+        "const source = `
+           const facts = [typeof window, typeof document, self === globalThis, String(self), location.protocol,
+             typeof importScripts, typeof setTimeout];
+           importScripts('data:text/javascript,self.imported%20%3D%207');
+           onmessage = e => {
+             if (e.data === 'boom') throw new Error('kaboom');
+             setTimeout(() => postMessage({echo: e.data, facts, imported: self.imported}), 0);
+           };
+         `;
+         const worker = new Worker(URL.createObjectURL(new Blob([source])));
+         const sent = {list: [1, 2]};
+         worker.onmessage = e => {
+           log.push(JSON.stringify(e.data), e.data.echo !== sent);
+           worker.postMessage('boom');
+         };
+         worker.onerror = e => {
+           log.push(e.message);
+           e.preventDefault();
+           worker.terminate();
+           worker.postMessage('after');
+           setTimeout(out, 50);
+         };
+         worker.postMessage(sent);
+         try { new Worker('https://elsewhere.invalid/w.js'); } catch (e) { log.push(e.name); }",
+    );
+    assert_eq!(
+        result,
+        "SecurityError,{\"echo\":{\"list\":[1,2]},\"facts\":[\"undefined\",\"undefined\",true,\"[object DedicatedWorkerGlobalScope]\",\"blob:\",\"function\",\"function\"],\"imported\":7},true,Uncaught Error: kaboom"
+    );
 }
 
 fn image_load_events(engine: &ScriptEngine) {

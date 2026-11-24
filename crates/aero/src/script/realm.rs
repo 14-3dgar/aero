@@ -61,6 +61,7 @@ pub(super) fn realm_source(limits: &super::ScriptLimits) -> Source {
             .replace("// AERO_ENCODING", include_str!("encoding.js"))
             .replace("// AERO_XHR", include_str!("xhr.js"))
             .replace("// AERO_PLATFORM", include_str!("platform.js"))
+            .replace("// AERO_WORKERS", include_str!("workers.js"))
             .replace("// AERO_NODES", include_str!("nodes.js"))
             .replace("// AERO_TRAVERSAL", include_str!("traversal.js"))
             .replace("// AERO_STYLESHEETS", include_str!("stylesheets.js"))
@@ -218,10 +219,13 @@ pub(super) fn create_child(
     document: crate::dom::Document,
     view: super::view::ViewState,
     frame: Option<crate::dom::NodeId>,
+    worker: bool,
 ) -> Result<usize, Option<String>> {
     let (index, agent_global) = super::host::with_agent(|agent| {
         let index = agent.add_document(document, view, parent)?;
-        agent.entry_mut(index)?.frame = frame;
+        let entry = agent.entry_mut(index)?;
+        entry.frame = frame;
+        entry.worker = worker;
         Ok((index, agent.global(0)))
     })
     .map_err(|error| Some(error.to_string()))?;
@@ -287,14 +291,39 @@ pub(super) fn run_in_realm(cx: &mut JSContext, realm: usize, code: &str) -> bool
     true
 }
 
-/// `createRealm(url?)` (test hook, `ScriptLimits::test_hooks`): a child
-/// realm of the calling realm, with an empty HTML document (about:blank
-/// unless a URL is given) in its own arena, in the agent's compartment.
-/// Returns the new global; the caller completes its document.
-pub(super) unsafe extern "C" fn create_realm(
+/// A child realm of `parent` with an empty HTML document at `url`
+/// (about:blank by default), in its own arena and the agent's compartment.
+fn create_blank(
+    cx: &mut JSContext,
+    parent: usize,
+    url: Option<String>,
+    worker: bool,
+) -> Result<usize, Option<String>> {
+    let created = (|| -> anyhow::Result<_> {
+        let document = crate::parser::parse(b"<html><head></head><body></body></html>")?;
+        let view = super::view::ViewState::new(super::ScriptView {
+            width: 300,
+            height: 150,
+            url: url.or_else(|| Some("about:blank".into())),
+            ..Default::default()
+        })?;
+        Ok((document, view))
+    })();
+    match created {
+        Ok((document, view)) => create_child(cx, parent, document, view, None, worker),
+        Err(error) => Err(Some(error.to_string())),
+    }
+}
+
+/// Shared body of the realm-creating natives: the optional string URL
+/// argument, then the new realm (`answer` turns its index into the return
+/// value) or a TypeError.
+unsafe fn blank_realm_native(
     raw: *mut RawJSContext,
     argc: u32,
     vp: *mut Value,
+    worker: bool,
+    answer: fn(usize) -> Value,
 ) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let Some(raw) = NonNull::new(raw) else {
@@ -302,7 +331,7 @@ pub(super) unsafe extern "C" fn create_realm(
         };
         let mut cx = JSContext::from_ptr(raw);
         let args = CallArgs::from_vp(vp, argc);
-        if !super::host::limits().test_hooks() {
+        if !worker && !super::host::limits().test_hooks() {
             mozjs::error::throw_type_error(&mut cx, c"createRealm is a test hook");
             return false;
         }
@@ -316,25 +345,9 @@ pub(super) unsafe extern "C" fn create_realm(
         } else {
             None
         };
-        let created = (|| -> anyhow::Result<_> {
-            let document = crate::parser::parse(b"<html><head></head><body></body></html>")?;
-            let view = super::view::ViewState::new(super::ScriptView {
-                width: 300,
-                height: 150,
-                url: url.or_else(|| Some("about:blank".into())),
-                ..Default::default()
-            })?;
-            Ok((document, view))
-        })();
-        let result = match created {
-            Ok((document, view)) => create_child(&mut cx, parent, document, view, None),
-            Err(error) => Err(Some(error.to_string())),
-        };
-        match result {
+        match create_blank(&mut cx, parent, url, worker) {
             Ok(index) => {
-                let global = super::host::with_agent(|agent| Ok(agent.global(index)))
-                    .unwrap_or(std::ptr::null_mut());
-                args.rval().set(ObjectValue(global));
+                args.rval().set(answer(index));
                 true
             }
             Err(None) => false,
@@ -349,4 +362,34 @@ pub(super) unsafe extern "C" fn create_realm(
         }
     }))
     .unwrap_or_else(crate::script::host::native_panicked)
+}
+
+/// `createRealm(url?)` (test hook, `ScriptLimits::test_hooks`): a child
+/// realm of the calling realm, with an empty HTML document (about:blank
+/// unless a URL is given). Returns the new global; the caller completes its
+/// document.
+pub(super) unsafe extern "C" fn create_realm(
+    raw: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    unsafe {
+        blank_realm_native(raw, argc, vp, false, |index| {
+            ObjectValue(
+                super::host::with_agent(|agent| Ok(agent.global(index)))
+                    .unwrap_or(std::ptr::null_mut()),
+            )
+        })
+    }
+}
+
+/// `createWorkerRealm(url)`: the realm of a dedicated worker created by the
+/// calling realm (workers.js), whose document only gives it a URL and a
+/// script environment; its bootstrap sees `isWorker()`. Returns its index.
+pub(super) unsafe extern "C" fn create_worker_realm(
+    raw: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    unsafe { blank_realm_native(raw, argc, vp, true, |index| Int32Value(index as i32)) }
 }
