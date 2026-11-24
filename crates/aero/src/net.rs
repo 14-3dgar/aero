@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 use std::{sync::Arc, time::Duration};
 
 pub mod cookies;
+mod script_fetch;
 pub use cookies::{CookieAccess, CookieJar};
+pub use script_fetch::{FetchedResponse, ScriptFetch};
 
 /// Sent as `User-Agent`. Sites gate markup on known engines; the `Chrome/` and
 /// `Safari/` tokens get the same pages other Blink-compatible browsers receive.
@@ -39,6 +41,10 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     #[serde(with = "crate::protocol::base64_vec")]
     pub body: Vec<u8>,
+    /// A page's `fetch()` or `XMLHttpRequest`: the browser applies CORS and
+    /// answers with a [`FetchedResponse`] envelope (script_fetch.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptFetch>,
 }
 
 impl HttpRequest {
@@ -92,6 +98,25 @@ fn forbidden_header(name: &str) -> bool {
         )
 }
 
+/// Which requests carry cookies (a page's fetch credentials mode).
+#[derive(Clone)]
+enum CookiePolicy {
+    Always,
+    /// Only to URLs of this origin.
+    SameOriginAs(url::Origin),
+    Never,
+}
+
+impl CookiePolicy {
+    fn allows(&self, url: &url::Url) -> bool {
+        match self {
+            Self::Always => true,
+            Self::SameOriginAs(origin) => url.origin() == *origin,
+            Self::Never => false,
+        }
+    }
+}
+
 /// A request on its way through redirects.
 struct Outgoing<'a> {
     method: ureq::http::Method,
@@ -102,8 +127,12 @@ struct Outgoing<'a> {
     body: Vec<u8>,
     /// The document a subresource load is for, for `Referer`.
     referrer: Option<&'a str>,
-    /// Whether to send `Origin` (requests other than navigations and plain loads).
-    origin: bool,
+    /// The `Origin` header to send, if any.
+    origin: Option<String>,
+    /// Which hops send and store cookies.
+    cookies: CookiePolicy,
+    /// False: a redirect response is returned as it is.
+    follow_redirects: bool,
 }
 
 /// A completed fetch.
@@ -117,6 +146,12 @@ pub struct Response {
     /// The `charset` parameter of `Content-Type`, if any.
     pub charset: Option<String>,
     pub body: Vec<u8>,
+    /// The reason phrase (HTTP/1.1; empty for HTTP/2).
+    pub status_text: String,
+    /// All response headers in order.
+    pub headers: Vec<(String, String)>,
+    /// Whether a redirect was followed.
+    pub redirected: bool,
 }
 
 /// An HTTP client for one browsing session. Its cookie jar is shared by every
@@ -174,7 +209,9 @@ impl Fetcher {
             headers: Vec::new(),
             body: Vec::new(),
             referrer,
-            origin: false,
+            origin: None,
+            cookies: CookiePolicy::Always,
+            follow_redirects: true,
         })
     }
 
@@ -198,17 +235,19 @@ impl Fetcher {
                 .collect(),
             body: request.body.clone(),
             referrer: None,
-            origin: true,
+            origin: url::Url::parse(&request.url)
+                .ok()
+                .map(|url| url.origin().ascii_serialization()),
+            cookies: CookiePolicy::Always,
+            follow_redirects: true,
         })
     }
 
     /// Runs a request, following redirects (at most [`MAX_REDIRECTS`]) and
     /// storing every response's cookies.
     fn execute(&self, mut request: Outgoing<'_>) -> Result<Response> {
-        let first =
+        let mut current =
             url::Url::parse(request.url).with_context(|| format!("invalid URL {}", request.url))?;
-        let origin = first.origin().ascii_serialization();
-        let mut current = first;
         for hop in 0..=MAX_REDIRECTS {
             if !matches!(current.scheme(), "http" | "https") {
                 bail!("unsupported scheme {}", current.scheme());
@@ -221,13 +260,14 @@ impl Fetcher {
             for (name, value) in &request.headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }
-            if request.origin {
+            if let Some(origin) = &request.origin {
                 builder = builder.header("Origin", origin.as_str());
             }
             if let Some(referer) = request.referrer.and_then(|r| referer_header(r, &current)) {
                 builder = builder.header("Referer", referer);
             }
-            if let Some(cookie) = self.cookies.request_header(&current) {
+            let cookies = request.cookies.allows(&current);
+            if cookies && let Some(cookie) = self.cookies.request_header(&current) {
                 builder = builder.header("Cookie", cookie);
             }
             let http = builder
@@ -240,21 +280,25 @@ impl Fetcher {
             };
             let mut response =
                 sent.with_context(|| format!("{} {}", request.method, request.url))?;
-            self.cookies.store_response(
-                &current,
-                response
-                    .headers()
-                    .get_all("set-cookie")
-                    .iter()
-                    .filter_map(|value| value.to_str().ok()),
-            );
+            if cookies {
+                self.cookies.store_response(
+                    &current,
+                    response
+                        .headers()
+                        .get_all("set-cookie")
+                        .iter()
+                        .filter_map(|value| value.to_str().ok()),
+                );
+            }
             let status = response.status().as_u16();
             let location = response
                 .headers()
                 .get("location")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|location| current.join(location).ok());
-            if let (301 | 302 | 303 | 307 | 308, Some(next)) = (status, location) {
+            if let (301 | 302 | 303 | 307 | 308, Some(next), true) =
+                (status, location, request.follow_redirects)
+            {
                 if hop == MAX_REDIRECTS {
                     bail!("too many redirects fetching {}", request.url);
                 }
@@ -272,6 +316,18 @@ impl Fetcher {
                 current = next;
                 continue;
             }
+            let status_text = response
+                .status()
+                .canonical_reason()
+                .unwrap_or_default()
+                .to_owned();
+            let headers = response
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+                })
+                .collect();
             let body = response.body_mut();
             let mime_type = body.mime_type().map(str::to_ascii_lowercase);
             let charset = body.charset().map(str::to_ascii_lowercase);
@@ -286,6 +342,9 @@ impl Fetcher {
                 mime_type,
                 charset,
                 body,
+                status_text,
+                headers,
+                redirected: hop > 0,
             });
         }
         unreachable!("the last hop returns or fails")
@@ -306,6 +365,9 @@ impl Fetcher {
             return self.cookies.access(&access, referrer);
         }
         let result = match HttpRequest::decode(url) {
+            Some(request) if request.script.is_some() => {
+                return self.script_fetch(&request, referrer);
+            }
             Some(request) => self.send(&request),
             None => self.get(url, referrer),
         };
@@ -512,6 +574,7 @@ mod tests {
             url: "https://x.test/a?b=1".into(),
             headers: vec![("content-type".into(), "text/plain".into())],
             body: vec![0, 255, b'x'],
+            script: None,
         };
         assert_eq!(HttpRequest::decode(&request.encode()), Some(request));
         assert_eq!(HttpRequest::decode("https://x.test/"), None);
@@ -521,6 +584,7 @@ mod tests {
                 url: "http://x.test/".into(),
                 headers: Vec::new(),
                 body: Vec::new(),
+                script: None,
             }
             .encode()
         ));
@@ -558,6 +622,7 @@ mod tests {
                     ("Cookie".into(), "stolen=1".into()),
                 ],
                 body: b"name=value".to_vec(),
+                script: None,
             })
             .unwrap();
         assert_eq!(
@@ -586,5 +651,138 @@ mod tests {
         );
         assert_eq!(decode_html("é".as_bytes(), None), "é".as_bytes());
         assert_eq!(decode_html(b"\xe9", None), "é".as_bytes());
+    }
+
+    /// Serves one canned response per connection and records each request head.
+    fn serve_recording(responses: Vec<String>) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let _ = sent.send(String::from_utf8_lossy(&request[..read]).into_owned());
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{address}"), received)
+    }
+
+    fn page_request(
+        url: String,
+        method: &str,
+        headers: &[(&str, &str)],
+        mode: &str,
+        credentials: &str,
+    ) -> String {
+        HttpRequest {
+            method: method.into(),
+            url,
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+            script: Some(ScriptFetch {
+                mode: mode.into(),
+                credentials: credentials.into(),
+                redirect: "follow".into(),
+            }),
+        }
+        .encode()
+    }
+
+    #[test]
+    fn page_requests_follow_the_cors_protocol() {
+        let page = "http://page.test/index.html";
+        let reply = |extra: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Custom: c\r\nX-Hidden: h\r\n{extra}Content-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+        };
+        let (base, requests) = serve_recording(vec![
+            // Allowed, with one exposed header.
+            reply("Access-Control-Allow-Origin: http://page.test\r\nAccess-Control-Expose-Headers: X-Custom\r\n"),
+            // No Access-Control-Allow-Origin.
+            reply(""),
+            // no-cors: opaque.
+            reply(""),
+            // Preflight refusing the header, then nothing else is sent.
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: http://page.test\r\nAccess-Control-Allow-Methods: PUT\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let fetcher = Fetcher::new();
+        let allowed = fetcher
+            .fetch_resource_from(
+                &page_request(format!("{base}/a"), "GET", &[], "cors", "same-origin"),
+                Some(page),
+            )
+            .and_then(|bytes| FetchedResponse::decode(&bytes))
+            .unwrap();
+        assert_eq!(
+            (
+                allowed.kind.as_str(),
+                allowed.status,
+                allowed.body.as_slice()
+            ),
+            ("cors", 200, &b"ok"[..])
+        );
+        let names: Vec<&str> = allowed.headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            names.contains(&"x-custom")
+                && names.contains(&"content-type")
+                && !names.contains(&"x-hidden"),
+            "{names:?}"
+        );
+        assert!(
+            requests
+                .recv()
+                .unwrap()
+                .contains("origin: http://page.test")
+        );
+        assert!(
+            fetcher
+                .fetch_resource_from(
+                    &page_request(format!("{base}/b"), "GET", &[], "cors", "same-origin"),
+                    Some(page)
+                )
+                .is_none()
+        );
+        requests.recv().unwrap();
+        let opaque = fetcher
+            .fetch_resource_from(
+                &page_request(format!("{base}/c"), "GET", &[], "no-cors", "same-origin"),
+                Some(page),
+            )
+            .and_then(|bytes| FetchedResponse::decode(&bytes))
+            .unwrap();
+        assert_eq!(
+            (opaque.kind.as_str(), opaque.status, opaque.body.len()),
+            ("opaque", 0, 0)
+        );
+        requests.recv().unwrap();
+        assert!(
+            fetcher
+                .fetch_resource_from(
+                    &page_request(
+                        format!("{base}/d"),
+                        "PUT",
+                        &[("X-Secret", "1")],
+                        "cors",
+                        "same-origin"
+                    ),
+                    Some(page)
+                )
+                .is_none()
+        );
+        let preflight = requests.recv().unwrap();
+        assert!(preflight.starts_with("OPTIONS /d"), "{preflight}");
+        assert!(
+            preflight
+                .to_ascii_lowercase()
+                .contains("access-control-request-headers: x-secret")
+        );
+        assert!(requests.recv_timeout(Duration::from_millis(200)).is_err());
     }
 }

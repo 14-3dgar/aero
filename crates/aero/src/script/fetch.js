@@ -379,9 +379,11 @@
   }
   bodyMethods(Response, responseState);
 
-  // A fetched response: status 200 with the body, its URL and headers.
-  const fetchedResponse = (url, headers, body, head) => newResponse({type: 'basic', url, redirected: false, status: 200,
-    statusText: 'OK', headers: newHeaders(headers, 'immutable'), body: head ? null : body, used: false, abort: null});
+  // A fetched response as the browser reported it; opaque ones and HEAD
+  // responses have no body.
+  const fetchedResponse = ({url, type, status, statusText, redirected, headers}, body, head) => newResponse({type, url,
+    redirected, status, statusText, headers: newHeaders(headers, 'immutable'),
+    body: head || status === 0 || NULL_BODY.includes(status) ? null : body, used: false, abort: null});
   // Requests in flight in this realm, by fetch id.
   const fetches = new Map();
   const fetch = function fetch(input, init = undefined) {
@@ -389,7 +391,8 @@
       const request = new Request(input, init), state = requestStates.get(request), signal = state.signal;
       if (signal.aborted) { reject(signal.reason); return; }
       const head = state.method === 'HEAD', simple = state.method === 'GET' || head;
-      if (!simple && !/^https?:/i.test(state.url)) {
+      const web = /^https?:/i.test(state.url);
+      if (!simple && !web) {
         reject(new TypeError(`Failed to fetch: ${state.method} requests need an http(s) URL`));
         return;
       }
@@ -408,13 +411,15 @@
       }
       let id;
       try {
-        if (simple || local) id = N.fetchStart(local ? 'data:,' : state.url);
+        if (!web || local) id = N.fetchStart(local ? 'data:,' : state.url);
         else {
-          // Method, headers and body bytes (as code units 0..=255) for the browser.
+          // Method, headers and body bytes (as code units 0..=255) for the
+          // browser, which applies the modes and CORS.
           const bytes = bodyBytes(state.body);
           let latin1 = '';
           for (let index = 0; index < bytes.length; index += 8192) latin1 += String.fromCharCode(...bytes.subarray(index, index + 8192));
-          id = N.fetchStart(state.url, state.method, JSON.stringify(headerStates.get(state.headers).list), latin1);
+          id = N.fetchStart(state.url, state.method, JSON.stringify(headerStates.get(state.headers).list), latin1,
+            state.mode, state.credentials, state.redirect);
           if (state.body !== null) state.used = true;
         }
       } catch (error) { reject(new TypeError(error.message)); return; }
@@ -438,16 +443,18 @@
       let response;
       if (local !== null) {
         if (local.error) { entry.reject(new TypeError('Failed to fetch')); return; }
-        response = fetchedResponse(local.url, local.headers, {text: null, bytes: local.bytes}, false);
+        response = fetchedResponse({url: local.url, type: 'basic', status: 200, statusText: 'OK', redirected: false,
+          headers: local.headers}, {text: null, bytes: local.bytes}, false);
       } else {
         if (result === null) { entry.reject(new TypeError('Failed to fetch')); return; }
-        const [url, type, text, latin1] = result;
+        const [url, type, status, statusText, redirected, headers, text, latin1] = result;
         let bytes = null;
         if (latin1 !== undefined) {
           bytes = new Uint8Array(latin1.length);
           for (let index = 0; index < latin1.length; ++index) bytes[index] = latin1.charCodeAt(index);
         }
-        response = fetchedResponse(url, type ? [['content-type', type]] : [], {text, bytes}, entry.head);
+        response = fetchedResponse({url, type, status: Number(status), statusText, redirected: redirected === '1',
+          headers: JSON.parse(headers)}, {text, bytes}, entry.head);
       }
       const state = responseStates.get(response);
       if (state.body !== null) watchAbort(state, entry.signal);

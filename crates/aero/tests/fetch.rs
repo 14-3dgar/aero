@@ -10,29 +10,63 @@ use std::time::Duration;
 
 const BASE: &str = "https://site.test/app/";
 
+/// A loader request's URL: page requests arrive encoded.
+fn requested_url(asked: &str) -> String {
+    aero::net::HttpRequest::decode(asked).map_or_else(|| asked.to_owned(), |request| request.url)
+}
+
 fn resource(url: &str) -> Option<Vec<u8>> {
-    // Requests with a method other than GET arrive encoded; the echo
-    // endpoint answers with what it received.
-    if let Some(request) = aero::net::HttpRequest::decode(url) {
-        if request.url != "https://site.test/app/echo" {
-            return None;
-        }
+    let Some(request) = aero::net::HttpRequest::decode(url) else {
+        return plain(url);
+    };
+    // The echo endpoint answers with what it received.
+    let body = if request.url == "https://site.test/app/echo" {
         let headers: Vec<String> = request
             .headers
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect();
-        return Some(
-            format!(
-                "{} {} [{}] {}",
-                request.method,
-                request.url,
-                headers.join(";"),
-                String::from_utf8_lossy(&request.body)
-            )
-            .into_bytes(),
-        );
+        format!(
+            "{} {} [{}] {}",
+            request.method,
+            request.url,
+            headers.join(";"),
+            String::from_utf8_lossy(&request.body)
+        )
+        .into_bytes()
+    } else if matches!(request.method.as_str(), "GET" | "HEAD") {
+        plain(&request.url)?
+    } else {
+        return None;
+    };
+    if request.script.is_none() {
+        return Some(body);
     }
+    // A page request is answered with what the browser reports about it.
+    let kind = match request.url.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("txt") => "text/plain",
+        Some("json") => "application/json",
+        _ => "",
+    };
+    Some(
+        aero::net::FetchedResponse {
+            kind: "basic".into(),
+            url: request.url,
+            redirected: false,
+            status: 200,
+            status_text: "OK".into(),
+            headers: if kind.is_empty() {
+                Vec::new()
+            } else {
+                vec![("content-type".into(), kind.into())]
+            },
+            body,
+        }
+        .encode(),
+    )
+}
+
+fn plain(url: &str) -> Option<Vec<u8>> {
     let name = url.strip_prefix("https://site.test/")?;
     Some(match name {
         "app/data/greeting.txt" => b"hello \xc3\xa9".to_vec(),
@@ -182,7 +216,7 @@ fn failures(engine: &ScriptEngine) {
                await outcome('ftp://site.test/x')].join('|'));"
         ),
         "TypeError:Failed to fetch|\
-         TypeError:Failed to fetch: cross-origin requests are not supported (https://other.test/x.json)|\
+         TypeError:Failed to fetch|\
          TypeError:Failed to fetch: POST requests need an http(s) URL|\
          TypeError:Failed to fetch: unsupported URL scheme ftp:"
     );
@@ -412,7 +446,7 @@ fn fetch_through_the_script_process_broker() {
             2000,
             Some(format!("{BASE}index.html")),
             &mut |url| {
-                requested.push(url.to_owned());
+                requested.push(requested_url(url));
                 resource(url)
             },
         )

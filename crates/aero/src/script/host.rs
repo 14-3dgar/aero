@@ -1830,6 +1830,7 @@ impl Agent {
                                 url,
                                 headers: serde_json::from_str(headers)?,
                                 body,
+                                script: None,
                             }
                             .encode()
                         }

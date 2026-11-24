@@ -1,0 +1,299 @@
+//! `fetch()` and `XMLHttpRequest` requests from pages (Fetch Standard, main
+//! fetch, simplified): the browser applies the request's credentials mode,
+//! redirect mode and the CORS protocol (preflight, `Access-Control-Allow-*`
+//! checks, exposed headers) against the page's origin, and answers with a
+//! [`FetchedResponse`] envelope carrying status, headers and final URL.
+//! The renderer is never trusted with the decision.
+//! Reference: https://fetch.spec.whatwg.org/#main-fetch
+use super::{CookiePolicy, Fetcher, HttpRequest, Outgoing, Response, forbidden_header};
+use anyhow::{Result, bail};
+
+/// How a page's request is made; set on [`HttpRequest::script`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScriptFetch {
+    /// `cors`, `no-cors` or `same-origin`.
+    pub mode: String,
+    /// `omit`, `same-origin` or `include`.
+    pub credentials: String,
+    /// `follow`, `error` or `manual`.
+    pub redirect: String,
+}
+
+impl Default for ScriptFetch {
+    fn default() -> Self {
+        Self {
+            mode: "cors".into(),
+            credentials: "same-origin".into(),
+            redirect: "follow".into(),
+        }
+    }
+}
+
+/// A response as the page sees it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FetchedResponse {
+    /// `basic`, `cors`, `opaque` or `opaqueredirect`.
+    pub kind: String,
+    pub url: String,
+    pub redirected: bool,
+    pub status: u16,
+    pub status_text: String,
+    /// The headers the page may read, names lowercase.
+    pub headers: Vec<(String, String)>,
+    #[serde(skip)]
+    pub body: Vec<u8>,
+}
+
+impl FetchedResponse {
+    /// The response as bytes a resource loader carries: the length of the
+    /// JSON head (4 bytes, big endian), the head, then the body.
+    pub fn encode(&self) -> Vec<u8> {
+        let head = serde_json::to_vec(self).expect("response head serializes");
+        let mut bytes = Vec::with_capacity(4 + head.len() + self.body.len());
+        bytes.extend_from_slice(&(head.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&head);
+        bytes.extend_from_slice(&self.body);
+        bytes
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let length = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+        let head = bytes.get(4..4 + length)?;
+        let mut response: Self = serde_json::from_slice(head).ok()?;
+        response.body = bytes[4 + length..].to_vec();
+        Some(response)
+    }
+    fn opaque(kind: &str) -> Self {
+        Self {
+            kind: kind.into(),
+            url: String::new(),
+            redirected: false,
+            status: 0,
+            status_text: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+}
+
+/// Response headers a cross-origin page may always read.
+const SAFELISTED_RESPONSE: [&str; 7] = [
+    "cache-control",
+    "content-language",
+    "content-length",
+    "content-type",
+    "expires",
+    "last-modified",
+    "pragma",
+];
+
+/// Whether a request header needs no preflight (Fetch §2.2.2, simplified:
+/// values are not checked beyond Content-Type's MIME type).
+fn safelisted_request_header(name: &str, value: &str) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "accept" | "accept-language" | "content-language" => true,
+        "content-type" => {
+            let essence = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            matches!(
+                essence.as_str(),
+                "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// The comma-separated tokens of a header, lowercase.
+fn tokens(response: &Response, name: &str) -> Vec<String> {
+    response
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+    response
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
+/// The CORS check (Fetch §4.9): the response allows `origin` to read it.
+fn cors_allows(response: &Response, origin: &str, credentials: bool) -> bool {
+    match header(response, "access-control-allow-origin") {
+        Some("*") if !credentials => true,
+        Some(allowed) if allowed == origin => {
+            !credentials || header(response, "access-control-allow-credentials") == Some("true")
+        }
+        _ => false,
+    }
+}
+
+impl Fetcher {
+    /// Runs a page's request for the document at `page` and returns the
+    /// response envelope, or None for a network error (including a failed
+    /// CORS check).
+    pub(super) fn script_fetch(
+        &self,
+        request: &HttpRequest,
+        page: Option<&str>,
+    ) -> Option<Vec<u8>> {
+        match self.script_fetch_response(request, page) {
+            Ok(response) => Some(response.encode()),
+            Err(error) => {
+                super::trace(&format!("script fetch {}: {error:#}", request.url));
+                None
+            }
+        }
+    }
+
+    fn script_fetch_response(
+        &self,
+        request: &HttpRequest,
+        page: Option<&str>,
+    ) -> Result<FetchedResponse> {
+        let options = request.script.clone().unwrap_or_default();
+        let target = url::Url::parse(&request.url)?;
+        let page = page.and_then(|page| url::Url::parse(page).ok());
+        let origin = page.as_ref().map(|page| page.origin());
+        let same_origin = origin
+            .as_ref()
+            .is_none_or(|origin| *origin == target.origin());
+        let serialized = origin
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization());
+        if !same_origin && options.mode == "same-origin" {
+            bail!("same-origin request to another origin");
+        }
+        let method = request.method.to_ascii_uppercase();
+        let headers: Vec<(String, String)> = request
+            .headers
+            .iter()
+            .filter(|(name, _)| !forbidden_header(name))
+            .cloned()
+            .collect();
+        let no_cors = options.mode == "no-cors";
+        if no_cors && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+            bail!("no-cors requests are GET, HEAD or POST");
+        }
+        let credentials = match options.credentials.as_str() {
+            "include" => CookiePolicy::Always,
+            "omit" => CookiePolicy::Never,
+            _ => origin
+                .clone()
+                .map_or(CookiePolicy::Always, CookiePolicy::SameOriginAs),
+        };
+        let include = options.credentials == "include";
+        // A preflight for what a simple cross-origin request cannot carry.
+        if !same_origin && !no_cors {
+            let unsafe_headers: Vec<String> = headers
+                .iter()
+                .filter(|(name, value)| !safelisted_request_header(name, value))
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect();
+            if !matches!(method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty() {
+                let mut preflight =
+                    vec![("Access-Control-Request-Method".to_owned(), method.clone())];
+                if !unsafe_headers.is_empty() {
+                    preflight.push((
+                        "Access-Control-Request-Headers".to_owned(),
+                        unsafe_headers.join(","),
+                    ));
+                }
+                let answer = self.execute(Outgoing {
+                    method: ureq::http::Method::OPTIONS,
+                    url: &request.url,
+                    accept: "*/*",
+                    headers: preflight,
+                    body: Vec::new(),
+                    referrer: page.as_ref().map(url::Url::as_str),
+                    origin: Some(serialized.clone()),
+                    cookies: CookiePolicy::Never,
+                    follow_redirects: false,
+                })?;
+                if !(200..300).contains(&answer.status)
+                    || !cors_allows(&answer, &serialized, include)
+                {
+                    bail!("preflight refused ({})", answer.status);
+                }
+                let methods = tokens(&answer, "access-control-allow-methods");
+                let wildcard = !include && methods.iter().any(|m| m == "*");
+                if !matches!(method.as_str(), "GET" | "HEAD" | "POST")
+                    && !wildcard
+                    && !methods.iter().any(|m| m.eq_ignore_ascii_case(&method))
+                {
+                    bail!("preflight does not allow {method}");
+                }
+                let allowed = tokens(&answer, "access-control-allow-headers");
+                let any = !include && allowed.iter().any(|h| h == "*");
+                if let Some(missing) = unsafe_headers
+                    .iter()
+                    .find(|name| !any && !allowed.contains(name))
+                {
+                    bail!("preflight does not allow header {missing}");
+                }
+            }
+        }
+        let response = self.execute(Outgoing {
+            method: ureq::http::Method::from_bytes(method.as_bytes())?,
+            url: &request.url,
+            accept: "*/*",
+            headers,
+            body: request.body.clone(),
+            referrer: page.as_ref().map(url::Url::as_str),
+            origin: (!same_origin || !matches!(method.as_str(), "GET" | "HEAD"))
+                .then_some(serialized.clone()),
+            cookies: credentials,
+            follow_redirects: options.redirect == "follow",
+        })?;
+        if (300..400).contains(&response.status) && header(&response, "location").is_some() {
+            if options.redirect == "error" {
+                bail!("redirect with redirect mode error");
+            }
+            return Ok(FetchedResponse::opaque("opaqueredirect"));
+        }
+        // Tainted when the final response comes from another origin.
+        let final_url = url::Url::parse(&response.url)?;
+        let cross = origin
+            .as_ref()
+            .is_some_and(|origin| *origin != final_url.origin());
+        if cross && no_cors {
+            return Ok(FetchedResponse::opaque("opaque"));
+        }
+        if cross && !cors_allows(&response, &serialized, include) {
+            bail!("CORS check failed for {}", response.url);
+        }
+        let exposed = tokens(&response, "access-control-expose-headers");
+        let expose_all = !include && exposed.iter().any(|h| h == "*");
+        let headers = response
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .filter(|(name, _)| name != "set-cookie" && name != "set-cookie2")
+            .filter(|(name, _)| {
+                !cross
+                    || expose_all
+                    || SAFELISTED_RESPONSE.contains(&name.as_str())
+                    || exposed.contains(name)
+            })
+            .collect();
+        Ok(FetchedResponse {
+            kind: if cross { "cors" } else { "basic" }.into(),
+            url: response.url,
+            redirected: response.redirected,
+            status: response.status,
+            status_text: response.status_text,
+            headers,
+            body: response.body,
+        })
+    }
+}

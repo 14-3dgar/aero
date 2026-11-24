@@ -452,6 +452,9 @@ mod tests {
             mime_type: Some(mime.into()),
             charset: Some("windows-1252".into()),
             body: b"<body>caf\xe9".to_vec(),
+            status_text: String::new(),
+            headers: Vec::new(),
+            redirected: false,
         };
         assert_eq!(
             LoadedDocument::from_response(response("text/html"))

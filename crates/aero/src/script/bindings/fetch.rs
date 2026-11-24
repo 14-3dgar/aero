@@ -38,6 +38,8 @@ struct State {
     cancels: Vec<u32>,
     /// Ids queued or started and not yet delivered or cancelled.
     live: HashMap<u32, usize>,
+    /// Requests answered with a `net::FetchedResponse` envelope.
+    envelopes: HashSet<u32>,
     /// Delivered bodies (realm, URL, bytes or None for a network error)
     /// until the completion task takes them.
     bodies: HashMap<u32, (usize, String, Option<Vec<u8>>)>,
@@ -179,42 +181,43 @@ fn content_type(url: &str) -> &'static str {
     }
 }
 
-// `fetchStart(url, method?, headers?, body?)`: queues a request for the
-// absolute URL `url` and returns its fetch id: a GET, or with `method`, the
-// header list as JSON and the body as code units 0..=255. Throws a TypeError
-// for a URL this agent may not fetch: another origin or a scheme other than
-// http(s), file or data.
+// `fetchStart(url, method, headers, body, mode, credentials, redirect)`:
+// queues a request for the absolute URL `url` and returns its fetch id. An
+// http(s) request goes to the browser as a page request (`net::ScriptFetch`:
+// the browser applies CORS and answers with a `net::FetchedResponse`), with
+// the header list as JSON and the body as code units 0..=255. `data:` URLs
+// answer at once and `file:` URLs only the realm's own origin (a plain
+// load). Throws a TypeError for other schemes.
 native!(fetch_start, false, realm, |ctx| {
     let text = ctx.string(0)?;
-    let method = if ctx.argc() > 1 {
-        Some(ctx.string(1)?)
+    let url =
+        url::Url::parse(&text).map_err(|_| anyhow::anyhow!("Failed to fetch: invalid URL"))?;
+    let wire = if matches!(url.scheme(), "http" | "https") {
+        let headers: Vec<(String, String)> = serde_json::from_str(&ctx.string(2)?)
+            .map_err(|_| anyhow::anyhow!("Failed to fetch: invalid headers"))?;
+        let body: Vec<u8> = ctx
+            .string(3)?
+            .chars()
+            .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+            .collect();
+        anyhow::ensure!(
+            body.len() <= crate::net::MAX_REQUEST_BODY,
+            "Failed to fetch: request body too large"
+        );
+        Some(crate::net::HttpRequest {
+            method: ctx.string(1)?,
+            url: text.clone(),
+            headers,
+            body,
+            script: Some(crate::net::ScriptFetch {
+                mode: ctx.string(4)?,
+                credentials: ctx.string(5)?,
+                redirect: ctx.string(6)?,
+            }),
+        })
     } else {
         None
     };
-    let wire = match method {
-        Some(method) => {
-            let headers: Vec<(String, String)> = serde_json::from_str(&ctx.string(2)?)
-                .map_err(|_| anyhow::anyhow!("Failed to fetch: invalid headers"))?;
-            let body: Vec<u8> = ctx
-                .string(3)?
-                .chars()
-                .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
-                .collect();
-            anyhow::ensure!(
-                body.len() <= crate::net::MAX_REQUEST_BODY,
-                "Failed to fetch: request body too large"
-            );
-            Some(crate::net::HttpRequest {
-                method,
-                url: text.clone(),
-                headers,
-                body,
-            })
-        }
-        None => None,
-    };
-    let url =
-        url::Url::parse(&text).map_err(|_| anyhow::anyhow!("Failed to fetch: invalid URL"))?;
     let realm = ctx.realm;
     // The origin of the realm: its document's, or an about:blank or
     // about:srcdoc document's creator's.
@@ -230,7 +233,8 @@ native!(fetch_start, false, realm, |ctx| {
     };
     let immediate = match url.scheme() {
         "data" => Some(crate::subresource::decode_data_url(url.as_str())),
-        "http" | "https" | "file" => {
+        "http" | "https" => None,
+        "file" => {
             anyhow::ensure!(
                 origin
                     .as_ref()
@@ -250,6 +254,9 @@ native!(fetch_start, false, realm, |ctx| {
             .unwrap_or(1);
         let id = state.next;
         state.live.insert(id, realm);
+        if wire.is_some() {
+            state.envelopes.insert(id);
+        }
         let mut url = url;
         url.set_fragment(None);
         let request = Request {
@@ -388,26 +395,61 @@ native!(fetch_cancel, false, realm, |ctx| {
     Ok(())
 });
 // `fetchTake(id)`: the delivered response of request `id`: null for a network
-// error, else [url, content type, text] when the body is UTF-8 (the text is
-// then exactly its bytes), or [url, content type, text, bytes] with the bytes
-// as code units 0..=255 when it is not.
+// error, else [url, type, status, statusText, redirected ('1' or ''), headers
+// as JSON pairs, text] when the body is UTF-8 (the text is then exactly its
+// bytes), plus the bytes as code units 0..=255 when it is not. Local and
+// data: responses are type basic, status 200, with a guessed content type.
 native!(fetch_take, false, realm, |ctx| {
     let id = ctx.int(0)? as u32;
-    let Some((_, url, bytes)) = STATE.with(|state| state.borrow_mut().bodies.remove(&id)) else {
+    let Some((_, url, bytes, envelope)) = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let envelope = state.envelopes.remove(&id);
+        let (realm, url, bytes) = state.bodies.remove(&id)?;
+        Some((realm, url, bytes, envelope))
+    }) else {
         return Ok(None);
     };
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    let kind = content_type(&url).to_owned();
-    Ok(Some(Strings(match String::from_utf8(bytes) {
-        Ok(text) => vec![url, kind, text],
+    let response = if envelope {
+        let Some(response) = crate::net::FetchedResponse::decode(&bytes) else {
+            return Ok(None);
+        };
+        response
+    } else {
+        let kind = content_type(&url);
+        crate::net::FetchedResponse {
+            kind: "basic".into(),
+            url,
+            redirected: false,
+            status: 200,
+            status_text: "OK".into(),
+            headers: if kind.is_empty() {
+                Vec::new()
+            } else {
+                vec![("content-type".into(), kind.into())]
+            },
+            body: bytes,
+        }
+    };
+    let mut record = vec![
+        response.url,
+        response.kind,
+        response.status.to_string(),
+        response.status_text,
+        if response.redirected { "1" } else { "" }.into(),
+        serde_json::to_string(&response.headers)?,
+    ];
+    match String::from_utf8(response.body) {
+        Ok(text) => record.push(text),
         Err(error) => {
             let bytes = error.into_bytes();
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            vec![url, kind, text, bytes.into_iter().map(char::from).collect()]
+            record.push(String::from_utf8_lossy(&bytes).into_owned());
+            record.push(bytes.into_iter().map(char::from).collect());
         }
-    })))
+    }
+    Ok(Some(Strings(record)))
 });
 
 #[cfg(test)]
