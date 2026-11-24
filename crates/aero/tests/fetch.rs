@@ -132,6 +132,35 @@ fn fetch_api() {
     load_event_and_discarded_realms(&engine);
     unhandled_rejections(&engine);
     queueing_blobs_and_conformance(&engine);
+    xml_http_requests(&engine);
+}
+
+fn xml_http_requests(engine: &ScriptEngine) {
+    // XMLHttpRequest over the same page requests: readyState and progress
+    // events in order, response types, echoed bodies, network errors, abort.
+    assert_eq!(
+        log(
+            engine,
+            "const request = (setup) => new Promise(resolve => {\
+               const xhr = new XMLHttpRequest(), events = [];\
+               xhr.onreadystatechange = () => events.push(xhr.readyState);\
+               for (const type of ['loadstart', 'progress', 'load', 'error', 'abort', 'loadend']) xhr.addEventListener(type, () => events.push(type));\
+               xhr.addEventListener('loadend', () => resolve([xhr, events.join()]));\
+               setup(xhr);\
+             });\
+             const [json, jsonEvents] = await request(xhr => { xhr.open('GET', 'data/value.json'); xhr.responseType = 'json'; xhr.send(); });\
+             const [echo] = await request(xhr => { xhr.open('POST', 'echo'); xhr.setRequestHeader('X-A', '1'); xhr.send('hi'); });\
+             const [missing, missingEvents] = await request(xhr => { xhr.open('GET', 'missing.txt'); xhr.send(); });\
+             const [aborted, abortEvents] = await request(xhr => { xhr.open('GET', 'slow.txt'); xhr.send(); xhr.abort(); });\
+             let sync; try { const xhr = new XMLHttpRequest(); xhr.open('GET', 'data/value.json', false); xhr.send(); } catch (error) { sync = error.name; }\
+             done([json.status, json.response.answer, json.getResponseHeader('Content-Type'), json.responseURL, jsonEvents,\
+               echo.responseText, missing.status, missingEvents, aborted.readyState, abortEvents, sync,\
+               XMLHttpRequest.DONE, Object.prototype.toString.call(json.upload)].join('|'));"
+        ),
+        "200|42|application/json|https://site.test/app/data/value.json|1,loadstart,2,3,progress,4,load,loadend|\
+         POST https://site.test/app/echo [x-a=1;Content-Type=text/plain;charset=UTF-8] hi|0|1,loadstart,4,error,loadend|\
+         0|1,loadstart,4,abort,loadend|NetworkError|4|[object XMLHttpRequestUpload]"
+    );
 }
 
 fn text_and_json(engine: &ScriptEngine) {

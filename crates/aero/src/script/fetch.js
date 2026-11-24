@@ -1,7 +1,9 @@
   // The Fetch API: fetch(), Headers, Request and Response. Requests go out
-  // through the agent's resource loader (same-origin and data: URLs; blob:
-  // URLs answer from this agent's Blob store); other methods than GET carry
-  // their headers and body to the browser process. Bodies are
+  // through the agent's resource loader: http(s) requests go to the browser
+  // process with their method, headers, body and modes, which applies CORS
+  // and reports status and headers (net/script_fetch.rs); data: URLs, file:
+  // URLs of the realm's origin and blob: URLs (this agent's Blob store)
+  // answer locally. Bodies are
   // whole buffers: there is no ReadableStream, so `body` is null.
   // Reference: https://fetch.spec.whatwg.org/
   const headerStates = K.table('headers'), requestStates = K.table('requests'), responseStates = K.table('responses');
@@ -438,6 +440,8 @@
       const entry = fetches.get(id);
       if (entry === undefined) return;
       fetches.delete(id);
+      // An XMLHttpRequest (xhr.js) takes the result itself.
+      if (entry.deliver) { entry.deliver(N.fetchTake(id)); return; }
       removeAbortAlgorithm(entry.signal, entry.abort);
       const result = N.fetchTake(id), {local} = entry;
       let response;
