@@ -432,6 +432,26 @@
     visibilityState: {get() { documentThis(this); return 'visible'; }},
     hidden: {get() { documentThis(this); return false; }},
     referrer: {get() { documentThis(this); return ''; }},
+    // The host of the document's origin ('' without a browsing context or
+    // for an opaque origin). Setting it (to relax the same-origin policy
+    // between subdomains) is accepted for the current host or a parent
+    // domain of it and has no effect: documents of one agent already share
+    // script access.
+    domain: {
+      get() {
+        documentThis(this);
+        if (this !== document || N.origin() === 'null') return '';
+        return N.urlParse(documentURL(), null)?.[6] ?? '';
+      },
+      set(value) {
+        documentThis(this);
+        const host = this === document ? (N.urlParse(documentURL(), null)?.[6] ?? '') : '';
+        value = String(value).toLowerCase();
+        const suffix = value.includes('.') && host.endsWith('.' + value);
+        if (host === '' || (host !== value && !suffix))
+          throw new DOMException(`Failed to set the 'domain' property on 'Document': '${value}' is not a suffix of '${host}'.`, 'SecurityError');
+      },
+    },
     cookie: {
       get() { documentThis(this); return this === document ? readCookies() : ''; },
       set(value) { documentThis(this); if (this === document) writeCookie(String(value)); },

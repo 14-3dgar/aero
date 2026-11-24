@@ -44,6 +44,9 @@ fn document_cookie_reads_and_writes_the_browser_jar() {
             document.cookie = 'theme=; Max-Age=0; Path=/';
             document.cookie = 'hidden=1; HttpOnly';
             window.second = document.cookie;
+            window.domain = document.domain;
+            document.domain = 'example.test';
+            try { document.domain = 'other.test'; } catch (error) { window.domainError = error.name; }
             </script>"#
                 .to_vec(),
             2000,
@@ -69,7 +72,7 @@ fn document_cookie_reads_and_writes_the_browser_jar() {
     };
     check(
         &mut client,
-        "first === 'theme=dark' && second === 'consent=yes'",
+        "first === 'theme=dark' && second === 'consent=yes' && domain === 'example.test' && domainError === 'SecurityError'",
     );
     // The writes reach the jar once the renderer's loader turns run.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
