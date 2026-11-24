@@ -5903,10 +5903,17 @@ pub(crate) fn layout_document_memo<'a>(
             0,
         )?;
         content_height = top + out.height + out.margin_bottom.value();
-        // Boxes whose containing block is the initial containing block.
-        let deferred = std::mem::take(&mut layout.positioned[0]);
-        for d in layout.place_deferred(deferred, 0) {
-            layout.absolute(d, viewport, 0, 1)?;
+        // Boxes whose containing block is the initial containing block. Laying
+        // them out can defer more (fixed descendants of absolutely positioned
+        // boxes go to this frame too), so repeat until none are left.
+        loop {
+            let deferred = std::mem::take(&mut layout.positioned[0]);
+            if deferred.is_empty() {
+                break;
+            }
+            for d in layout.place_deferred(deferred, 0) {
+                layout.absolute(d, viewport, 0, 1)?;
+            }
         }
         let mut chunks = layout.stacking.pop().unwrap_or_default();
         chunks.sort_by_key(|c| (c.z, c.order));
@@ -6102,6 +6109,28 @@ mod cache_tests {
                 let at = json.find(&format!("\"{word}\"")).expect(word);
                 assert!(at > red2, "{word} paints above the covers");
             }
+        }
+    }
+
+    #[test]
+    fn fixed_boxes_inside_absolutely_positioned_boxes_are_laid_out() {
+        // The absolutely positioned box is laid out when the initial
+        // containing block's boxes are placed, and only then defers its fixed
+        // descendant to that same frame (an app shell's fixed header).
+        let html = br#"<!doctype html><style>
+            body { margin: 0; font: 14px/18px "DejaVu Sans" }
+            .app { position: absolute; inset: 0 }
+            .bar { position: fixed; top: 10px; width: 100%; height: 20px; background: rgb(0, 0, 255) }
+        </style>
+        <div class="app"><div><div class="bar">fixedbar</div></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        for caching in [true, false] {
+            LAYOUT_CACHING.with(|c| c.set(caching));
+            let list = layout_viewport(&document, 400, 300).unwrap();
+            LAYOUT_CACHING.with(|c| c.set(true));
+            let json = serde_json::to_string(&list.items).unwrap();
+            assert!(json.contains("[0,0,255,255]"), "bar painted");
+            assert!(json.contains("\"fixedbar\""), "bar text painted");
         }
     }
 
