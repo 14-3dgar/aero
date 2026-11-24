@@ -10,6 +10,40 @@
 // owns the node's document. The completion value is the kernel object.
 (() => {
   'use strict';
+  // The builtins as they were at bootstrap: a page script that declares a
+  // global of the same name (`var Map`, `function Set() {}`) or assigns
+  // one must not change what the engine's own code uses.
+  const {Array, WeakRef, FinalizationRegistry, Promise,
+    Symbol, String, Number, Boolean, BigInt, Error, TypeError, RangeError, SyntaxError,
+    Proxy, Date, RegExp, ArrayBuffer, DataView, Uint8Array, Uint8ClampedArray, Int8Array, Uint16Array,
+    Int16Array, Uint32Array, Int32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+    Function, Iterator, isFinite, isNaN, parseInt, parseFloat, encodeURIComponent,
+    decodeURIComponent} = globalThis;
+  const Object = globalThis.Object.freeze(globalThis.Object.create(null, globalThis.Object.getOwnPropertyDescriptors(globalThis.Object)));
+  // Private copies of the static namespaces: a page that replaces
+  // `Object.defineProperty` or `Reflect.apply` does not reach the engine.
+  // (`Object` is never called as a function here, only for its statics.)
+  const privateStatics = source => Object.freeze(Object.create(null, Object.getOwnPropertyDescriptors(source)));
+  const Reflect = privateStatics(globalThis.Reflect), JSON = privateStatics(globalThis.JSON);
+  const Math = privateStatics(globalThis.Math);
+  // Engine-private collection classes: their prototypes hold frozen copies
+  // of the builtin methods, so a page that patches `WeakMap.prototype.get`
+  // or `Map.prototype.set` does not reach the engine's tables. `instanceof`
+  // still recognizes the page's own collections.
+  const privateCollection = Base => {
+    const Private = class extends Base {
+      static [Symbol.hasInstance](value) { return value instanceof Base; }
+    };
+    for (const key of Reflect.ownKeys(Base.prototype)) {
+      if (key !== 'constructor') {
+        Object.defineProperty(Private.prototype, key, Object.getOwnPropertyDescriptor(Base.prototype, key));
+      }
+    }
+    Object.freeze(Private.prototype);
+    return Object.freeze(Private);
+  };
+  const Map = privateCollection(globalThis.Map), Set = privateCollection(globalThis.Set);
+  const WeakMap = privateCollection(globalThis.WeakMap), WeakSet = privateCollection(globalThis.WeakSet);
   // This realm's native table; realm.js removes the global property.
   const N = globalThis.__aeroNative;
   // Kind codes from N.nodeKind keep the realm index in their low bits.

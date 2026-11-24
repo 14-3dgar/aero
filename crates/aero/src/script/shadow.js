@@ -41,7 +41,7 @@ class HTMLSlotElement extends HTMLElement {
     return call('assignedNodes', handle, flatten).map(wrap);
   }
   assignedElements(options) {
-    return HTMLSlotElement.prototype.assignedNodes.call(this, options).filter(node => node.nodeType === 1);
+    return Reflect.apply(HTMLSlotElement.prototype.assignedNodes, this, [options]).filter(node => node.nodeType === 1);
   }
 }
 Object.defineProperties(Element.prototype, {

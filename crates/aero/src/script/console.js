@@ -28,7 +28,7 @@ const consoleInspect = (value, depth, seen) => {
     case 'boolean': return String(value);
     case 'function': {
       const name = value.name ? `: ${value.name}` : ' (anonymous)';
-      return /^class[\s{]/.test(Function.prototype.toString.call(value)) ? `[class${name}]` : `[Function${name}]`;
+      return /^class[\s{]/.test(Reflect.apply(Function.prototype.toString, value, [])) ? `[class${name}]` : `[Function${name}]`;
     }
   }
   if (value === null) return 'null';

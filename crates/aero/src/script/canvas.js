@@ -816,7 +816,7 @@
     for (const name of ['width', 'height']) {
       const descriptor = Object.getOwnPropertyDescriptor(CanvasElement.prototype, name);
       const set = descriptor.set;
-      descriptor.set = Object.getOwnPropertyDescriptor({set [name](value) { set.call(this, value); resized(this); }}, name).set;
+      descriptor.set = Object.getOwnPropertyDescriptor({set [name](value) { Reflect.apply(set, this, [value]); resized(this); }}, name).set;
       Object.defineProperty(CanvasElement.prototype, name, descriptor);
     }
     // Attribute changes through the Element API reset the bitmap too. The

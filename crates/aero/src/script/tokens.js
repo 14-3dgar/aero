@@ -81,7 +81,7 @@ class DOMTokenList {
   forEach(callback, thisArg) {
     tokenOwner(this);
     if (typeof callback !== 'function') throw new TypeError('Callback must be callable');
-    for (let i = 0; i < this.length; ++i) callback.call(thisArg, this.item(i), i, this);
+    for (let i = 0; i < this.length; ++i) Reflect.apply(callback, thisArg, [this.item(i), i, this]);
   }
 }
 Object.defineProperty(DOMTokenList.prototype, Symbol.toStringTag, {value: 'DOMTokenList', configurable: true});

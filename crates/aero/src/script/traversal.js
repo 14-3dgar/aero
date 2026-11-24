@@ -27,7 +27,7 @@
     state.active = true;
     try {
       const filter = state.filter;
-      const result = typeof filter === 'function' ? filter.call(undefined, wrap(handle)) : filter.acceptNode(wrap(handle));
+      const result = typeof filter === 'function' ? Reflect.apply(filter, undefined, [wrap(handle)]) : filter.acceptNode(wrap(handle));
       return Number(result) & 0xFFFF;
     } finally { state.active = false; }
   };

@@ -216,7 +216,7 @@ const dispatchEventInternal = (receiver, event, trusted) => {
       if (listener.once) removeRegisteredListener(target, listener);
       s.passive = listener.passive;
       try {
-        if (typeof listener.callback === 'function') listener.callback.call(target, event);
+        if (typeof listener.callback === 'function') Reflect.apply(listener.callback, target, [event]);
         else listener.callback.handleEvent(event);
       } catch (error) {
         reportCallbackException(listener, error);
