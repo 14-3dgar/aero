@@ -86,9 +86,12 @@ enum Source {
 /// Renders through an isolated renderer, serving subresources from `source`.
 fn render_child(request: &mut RenderRequest, source: &Source) -> Result<protocol::Frame> {
     let mut client = aero::client::RendererClient::spawn(&std::env::current_exe()?)?;
+    let page = request.url.clone();
     client.render_with_resources(request, &mut |url| match source {
         Source::Local(root) => aero::subresource::fetch_local(root, url),
-        Source::Network(fetcher) if aero::net::is_network_url(url) => fetcher.fetch_resource(url),
+        Source::Network(fetcher) if aero::net::is_network_url(url) => {
+            fetcher.fetch_resource_from(url, page.as_deref())
+        }
         Source::Network(_) => None,
     })
 }

@@ -133,18 +133,27 @@ impl Fetcher {
 
     /// Fetches an `http:` or `https:` URL with a GET request.
     pub fn fetch(&self, url: &str) -> Result<Response> {
+        self.get(url, None)
+    }
+
+    /// A GET request with the `Referer` a browser sends for a load from `referrer`'s document.
+    fn get(&self, url: &str, referrer: Option<&str>) -> Result<Response> {
         let parsed = url::Url::parse(url).with_context(|| format!("invalid URL {url}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             bail!("unsupported scheme {}", parsed.scheme());
         }
-        let mut response = self
+        let mut request = self
             .agent
             .get(parsed.as_str())
             .header(
                 "Accept",
                 "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             )
-            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Language", "en-US,en;q=0.9");
+        if let Some(referer) = referrer.and_then(|r| referer_header(r, &parsed)) {
+            request = request.header("Referer", referer);
+        }
+        let mut response = request
             .call()
             .with_context(|| format!("fetching {url}"))?;
         let status = response.status().as_u16();
@@ -220,9 +229,16 @@ impl Fetcher {
     /// successful response, or `None` (failed requests and error statuses render as
     /// missing resources, as browsers treat failed loads).
     pub fn fetch_resource(&self, url: &str) -> Option<Vec<u8>> {
+        self.fetch_resource_from(url, None)
+    }
+
+    /// `fetch_resource` for a subresource of the document at `referrer`: sends the
+    /// `Referer` header browsers send by default (some servers refuse loads
+    /// without one, such as some web font hosts).
+    pub fn fetch_resource_from(&self, url: &str, referrer: Option<&str>) -> Option<Vec<u8>> {
         let result = match HttpRequest::decode(url) {
             Some(request) => self.send(&request),
-            None => self.fetch(url),
+            None => self.get(url, referrer),
         };
         match result {
             Ok(response) if (200..300).contains(&response.status) => Some(response.body),
@@ -301,6 +317,29 @@ fn trace(message: &str) {
 
 /// Whether `url` is fetched over the network (as opposed to `file:` or
 /// `data:`); an encoded request counts by the URL it is for.
+/// The `Referer` for a request to `target` from a document at `referrer` under the
+/// default `strict-origin-when-cross-origin` policy: the full URL (without
+/// fragment or credentials) same-origin, only the origin cross-origin, nothing
+/// from https to http.
+pub fn referer_header(referrer: &str, target: &url::Url) -> Option<String> {
+    let referrer = HttpRequest::decode(referrer).map_or_else(|| referrer.to_owned(), |r| r.url);
+    let mut from = url::Url::parse(&referrer).ok()?;
+    if !matches!(from.scheme(), "http" | "https") {
+        return None;
+    }
+    if from.scheme() == "https" && target.scheme() != "https" {
+        return None;
+    }
+    from.set_fragment(None);
+    let _ = from.set_username("");
+    let _ = from.set_password(None);
+    if from.origin() == target.origin() {
+        Some(from.to_string())
+    } else {
+        Some(format!("{}/", from.origin().ascii_serialization()))
+    }
+}
+
 pub fn is_network_url(url: &str) -> bool {
     if let Some(request) = HttpRequest::decode(url) {
         return is_network_url(&request.url);
@@ -348,6 +387,38 @@ mod tests {
         assert_eq!(fetcher.fetch_resource(&format!("{base}/missing")), None);
         assert!(fetcher.fetch("ftp://example.com/").is_err());
         assert!(is_network_url("https://example.com/") && !is_network_url("file:///x"));
+    }
+
+    #[test]
+    fn referer_follows_strict_origin_when_cross_origin() {
+        let target = |u: &str| url::Url::parse(u).unwrap();
+        let page = "https://user:pw@www.site.test/shop/?q=1#top";
+        assert_eq!(
+            referer_header(page, &target("https://www.site.test/a.css")).as_deref(),
+            Some("https://www.site.test/shop/?q=1")
+        );
+        assert_eq!(
+            referer_header(page, &target("https://cdn.test/f.woff")).as_deref(),
+            Some("https://www.site.test/")
+        );
+        assert_eq!(referer_header(page, &target("http://www.site.test/x")), None);
+        assert_eq!(referer_header("file:///x.html", &target("https://a.test/")), None);
+        // The header reaches the server.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            String::from_utf8_lossy(&request[..n]).to_ascii_lowercase()
+        });
+        let base = format!("http://{address}");
+        let body = Fetcher::new().fetch_resource_from(&format!("{base}/font"), Some(&format!("{base}/page")));
+        assert_eq!(body.as_deref(), Some(&b"ok"[..]));
+        assert!(server.join().unwrap().contains(&format!("referer: {base}/page")));
     }
 
     #[test]

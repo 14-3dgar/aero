@@ -6071,7 +6071,7 @@ mod cache_tests {
 
     /// Positioned and z-indexed descendants of flex and grid items paint in the
     /// enclosing stacking context, not in the item's in-flow content: a later
-    /// absolutely positioned sibling of the container (apple.com's hero image) must
+    /// absolutely positioned sibling of the container (a hero image, say) must
     /// not cover them. `z-index` also applies to unpositioned flex and grid items.
     #[test]
     fn flex_and_grid_item_layers_paint_above_later_positioned_boxes() {

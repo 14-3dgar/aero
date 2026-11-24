@@ -467,7 +467,9 @@ impl Browser {
         let fetcher = self.fetcher.clone();
         Arc::new(move |url| match &location {
             Location::File(..) => aero::subresource::fetch_local(&root, url),
-            Location::Web(_) if aero::net::is_network_url(url) => fetcher.fetch_resource(url),
+            Location::Web(page) if aero::net::is_network_url(url) => {
+                fetcher.fetch_resource_from(url, Some(page))
+            }
             Location::Web(_) => None,
         })
     }
