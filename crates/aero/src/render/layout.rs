@@ -6169,6 +6169,39 @@ mod cache_tests {
     }
 
     #[test]
+    fn spanning_items_size_flexible_tracks_under_max_content() {
+        // A grid whose items span several fr columns has a max-content width
+        // from those items (CSS Grid §11.7.1), so min-width: fit-content fills
+        // the available width past a smaller max-width.
+        let html = br#"<!doctype html><style>
+            body { margin: 0 }
+            .outer { display: grid; grid-template-columns: repeat(4, 1fr); width: 800px }
+            .inner { grid-column: 1 / span 2; width: 100%; max-width: 300px; min-width: fit-content;
+                     display: grid; grid-template-columns: repeat(4, 1fr); column-gap: 16px;
+                     background: rgb(0, 128, 0) }
+            .inner > div { grid-column: span 2 }
+            .wide { display: inline-block; width: 500px; height: 10px }
+        </style>
+        <div class="outer"><div class="inner"><div><span class="wide"></span></div></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 1000, 300).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap();
+        fn green_width(value: &serde_json::Value) -> Option<f64> {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.get("color") == Some(&serde_json::json!([0, 128, 0, 255])) {
+                        return map.get("rect")?.get("width")?.as_f64();
+                    }
+                    map.values().find_map(green_width)
+                }
+                serde_json::Value::Array(items) => items.iter().find_map(green_width),
+                _ => None,
+            }
+        }
+        assert_eq!(green_width(&json), Some(400.));
+    }
+
+    #[test]
     fn column_flex_items_shrink_to_the_container_max_height() {
         // A dialog: max-height clamps the auto-height column container and its
         // scrolling body shrinks, keeping the footer inside (CSS Flexbox §9.2).

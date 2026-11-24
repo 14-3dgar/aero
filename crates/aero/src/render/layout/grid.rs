@@ -411,18 +411,28 @@ fn size_tracks(
                 }
             }
             None => {
-                // Indefinite: each flexible track's max-content contribution per fr sets the unit.
-                let unit = (0..count)
+                // Indefinite (§11.7.1): the unit is the largest of each flexible track's
+                // base size per fr and, for each item crossing a flexible track, the
+                // space its max-content contribution leaves past the inflexible tracks
+                // and gaps it spans, per fr spanned (a flex sum below 1 counts as 1).
+                let tracks = (0..count)
                     .filter(|&i| flex[i] > 0.)
-                    .map(|i| {
-                        let max_c = contributions
-                            .iter()
-                            .filter(|c| c.0 == (i, i + 1))
-                            .map(|c| c.3)
-                            .fold(0., f32::max);
-                        max_c.max(base[i]) / flex[i].max(1.)
-                    })
-                    .fold(0., f32::max);
+                    .map(|i| base[i] / flex[i].max(1.));
+                let items = contributions.iter().filter_map(|&((s, e), _, _, max_c)| {
+                    let range = s..e.min(count);
+                    let fr: f32 = range.clone().map(|i| flex[i]).sum();
+                    if fr <= 0. {
+                        return None;
+                    }
+                    let fixed: f32 = range
+                        .clone()
+                        .filter(|&i| flex[i] == 0.)
+                        .map(|i| sizes[i])
+                        .sum();
+                    let span_gaps = gap * range.len().saturating_sub(1) as f32;
+                    Some((max_c - fixed - span_gaps).max(0.) / fr.max(1.))
+                });
+                let unit = tracks.chain(items).fold(0., f32::max);
                 for i in 0..count {
                     if flex[i] > 0. {
                         sizes[i] = (flex[i] * unit).max(base[i]);
