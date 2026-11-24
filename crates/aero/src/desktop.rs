@@ -186,6 +186,17 @@ impl Browser {
         Ok(())
     }
 
+    /// The URL the address bar shows: the document's after redirects once
+    /// it has loaded, else the location being loaded.
+    fn shown_url(&self) -> String {
+        match &self.location {
+            Location::Web(_) => self
+                .document_url()
+                .map_or_else(|| self.location.label(), String::from),
+            Location::File(..) => self.location.label(),
+        }
+    }
+
     /// The current document's URL (after redirects, for web pages).
     fn document_url(&self) -> Option<url::Url> {
         match &self.location {
@@ -316,7 +327,7 @@ impl Browser {
     }
 
     fn edit_address(&mut self, window: &mut Window) {
-        self.address = Some(address::LineEdit::selected(self.location.label()));
+        self.address = Some(address::LineEdit::selected(self.shown_url()));
         window.focus(&self.address_focus);
     }
 
@@ -439,7 +450,7 @@ impl Browser {
             )
             .on_key_down(cx.listener(Self::address_key));
         let Some(edit) = self.address.as_ref().filter(|_| focused) else {
-            return field.child(div().truncate().child(self.location.label()));
+            return field.child(div().truncate().child(self.shown_url()));
         };
         let range = edit.selection();
         let caret = || div().w(px(1.)).h(px(18.)).flex_none().bg(rgb(0x202934));
