@@ -1805,8 +1805,36 @@ impl Agent {
             "requestNavigation" => {
                 // Only the top-level document navigates the window; child
                 // browsing contexts navigate through their iframe (iframe.js).
+                // With a method, headers (JSON) and a body (code units
+                // 0..=255): a form submission that sends a body.
                 if realm == 0 {
-                    self.navigation = Some(request.text(0)?.to_owned());
+                    let url = request.text(0)?.to_owned();
+                    self.navigation = Some(match request.args.get(1).and_then(Json::as_str) {
+                        Some(method) => {
+                            let headers =
+                                request.args.get(2).and_then(Json::as_str).unwrap_or("[]");
+                            let body: Vec<u8> = request
+                                .args
+                                .get(3)
+                                .and_then(Json::as_str)
+                                .unwrap_or("")
+                                .chars()
+                                .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+                                .collect();
+                            anyhow::ensure!(
+                                body.len() <= crate::net::MAX_REQUEST_BODY,
+                                "form submission too large"
+                            );
+                            crate::net::HttpRequest {
+                                method: method.to_owned(),
+                                url,
+                                headers: serde_json::from_str(headers)?,
+                                body,
+                            }
+                            .encode()
+                        }
+                        None => url,
+                    });
                 }
                 return Ok(Json::Null);
             }

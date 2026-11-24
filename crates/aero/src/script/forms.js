@@ -601,10 +601,40 @@
     const action = attribute('action');
     const parsed = N.urlParse(action === null || action === '' ? N.documentUrl() : action, nodeBaseURL(handle));
     if (parsed === null) return;
-    if (method !== 'get') {
-      consoleEmit('warn', `Aero: ${method.toUpperCase()} form submission to ${parsed[HREF]} is not supported yet`);
+    if (method === 'post') {
+      if (record.parent !== null) {
+        consoleEmit('warn', `Aero: POST form submission in a frame to ${parsed[HREF]} is not supported yet`);
+        return;
+      }
+      // HTML §4.10.21.3 "submit as entity body": the entry list encoded by
+      // the form's enctype (files are sent by name only: no file inputs yet).
+      const entries = entryList(form, submitter === form ? null : submitter);
+      const enctype = (attribute('enctype') ?? '').toLowerCase();
+      let type, body;
+      if (enctype === 'multipart/form-data') {
+        const boundary = '----AeroFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+        const escape = text => text.replace(/\r\n|\r|\n/g, '\r\n').replace(/"/g, '%22');
+        body = '';
+        for (const [name, value] of entries) {
+          body += `--${boundary}\r\nContent-Disposition: form-data; name="${escape(name)}"\r\n\r\n${value.replace(/\r\n|\r|\n/g, '\r\n')}\r\n`;
+        }
+        body += `--${boundary}--\r\n`;
+        type = `multipart/form-data; boundary=${boundary}`;
+      } else if (enctype === 'text/plain') {
+        body = entries.map(([name, value]) => `${name}=${value}\r\n`).join('');
+        type = 'text/plain';
+      } else {
+        body = new URLSearchParams(entries).toString();
+        type = 'application/x-www-form-urlencoded';
+      }
+      // UTF-8 bytes as code units 0..=255 for the host.
+      const bytes = new TextEncoder().encode(body);
+      let latin1 = '';
+      for (let index = 0; index < bytes.length; index += 8192) latin1 += String.fromCharCode(...bytes.subarray(index, index + 8192));
+      call('requestNavigation', 0, parsed[HREF], 'POST', JSON.stringify([['content-type', type]]), latin1);
       return;
     }
+    if (method !== 'get') return;
     const query = new URLSearchParams(entryList(form, submitter === form ? null : submitter)).toString();
     const url = N.urlSet(parsed[HREF], 'search', query);
     record.navigate(url === null ? parsed[HREF] : url[HREF], false);

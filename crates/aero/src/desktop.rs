@@ -42,9 +42,16 @@ impl Location {
     fn label(&self) -> String {
         match self {
             Location::File(path, suffix) => format!("file://{}{suffix}", path.display()),
-            Location::Web(url) => url.clone(),
+            Location::Web(url) => web_url(url),
         }
     }
+}
+
+/// The URL a web location shows: a form submission (an encoded
+/// `net::HttpRequest`) shows the URL it was sent to.
+fn web_url(location: &str) -> String {
+    aero::net::HttpRequest::decode(location)
+        .map_or_else(|| location.to_owned(), |request| request.url)
 }
 
 struct Browser {
@@ -144,7 +151,18 @@ impl Browser {
             },
         )?;
         if remember {
-            self.history.push(self.location.clone());
+            // A submitted form is remembered as a plain visit of the page it
+            // led to: going back does not send the form again.
+            let entry = match &self.location {
+                Location::Web(url) if aero::net::HttpRequest::decode(url).is_some() => {
+                    Location::Web(
+                        self.document_url()
+                            .map_or_else(|| web_url(url), String::from),
+                    )
+                }
+                location => location.clone(),
+            };
+            self.history.push(entry);
             self.forward.clear();
         }
         self.location = location;
@@ -178,7 +196,7 @@ impl Browser {
                     .as_ref()
                     .and_then(|load| load.poll().ok().flatten())
                     .map(|document| document.url.clone());
-                url::Url::parse(fetched.as_deref().unwrap_or(url)).ok()
+                url::Url::parse(&fetched.unwrap_or_else(|| web_url(url))).ok()
             }
         }
     }
@@ -186,6 +204,17 @@ impl Browser {
     /// Follows a link (relative to the current document) or a navigation a
     /// page requested.
     fn follow_link(&mut self, href: String) {
+        // A form submission with a body (POST): the page's renderer built it.
+        if let Some(request) = aero::net::HttpRequest::decode(&href) {
+            if !aero::net::is_network_url(&request.url) {
+                self.status = format!("Form submission to {} is not supported", request.url);
+                return;
+            }
+            if let Err(error) = self.navigate(Location::Web(href), true) {
+                self.status = format!("Navigation refused: {error:#}");
+            }
+            return;
+        }
         let Some(target) = self
             .document_url()
             .and_then(|base| base.join(href.trim()).ok())

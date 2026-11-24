@@ -170,7 +170,12 @@ impl Drop for Inner {
 pub struct NavigationLoader(Arc<Inner>);
 impl NavigationLoader {
     pub fn http(fetcher: Arc<crate::net::Fetcher>) -> Self {
-        Self::new(move |url| LoadedDocument::from_response(fetcher.fetch(url)?))
+        Self::new(move |url| {
+            LoadedDocument::from_response(match crate::net::HttpRequest::decode(url) {
+                Some(request) => fetcher.send(&request)?,
+                None => fetcher.fetch(url)?,
+            })
+        })
     }
     pub fn new(fetch: impl Fn(&str) -> Result<LoadedDocument> + Send + Sync + 'static) -> Self {
         let fetch: Arc<Fetch> = Arc::new(fetch);

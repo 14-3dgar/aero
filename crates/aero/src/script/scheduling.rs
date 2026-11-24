@@ -428,6 +428,8 @@ impl<'a> Scheduler<'a> {
     fn complete(&mut self, reply: ResourceCompletion) -> Result<()> {
         if let Some((realm, id, url)) = self.fetches.remove(&reply.id) {
             anyhow::ensure!(url == reply.url, "fetch completion URL mismatch");
+            // The response's URL is the request's, not its encoding.
+            let url = crate::net::HttpRequest::decode(&url).map_or(url, |request| request.url);
             self.fetch_ready.push_back((realm, id, url, reply.bytes));
             self.wait_deadline = None;
             return Ok(());
@@ -541,6 +543,7 @@ impl<'a> Scheduler<'a> {
                 realm,
                 id,
                 url,
+                wire,
                 immediate,
             } = request;
             let Some(loader) = self.loader.as_deref_mut().filter(|_| immediate.is_none()) else {
@@ -551,11 +554,17 @@ impl<'a> Scheduler<'a> {
             let request = NEXT_REQUEST
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| anyhow::anyhow!("resource request ids exhausted"))?;
-            match loader.start(request, &url) {
+            // An encoded request is tracked by what the loader was asked for.
+            let asked = wire.unwrap_or(url);
+            match loader.start(request, &asked) {
                 Ok(()) => {
-                    self.fetches.insert(request, (realm, id, url));
+                    self.fetches.insert(request, (realm, id, asked));
                 }
-                Err(_) => self.fetch_ready.push_back((realm, id, url, None)),
+                Err(_) => {
+                    let url = crate::net::HttpRequest::decode(&asked)
+                        .map_or(asked, |request| request.url);
+                    self.fetch_ready.push_back((realm, id, url, None))
+                }
             }
         }
         Ok(())

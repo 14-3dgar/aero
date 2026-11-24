@@ -11,6 +11,28 @@ use std::time::Duration;
 const BASE: &str = "https://site.test/app/";
 
 fn resource(url: &str) -> Option<Vec<u8>> {
+    // Requests with a method other than GET arrive encoded; the echo
+    // endpoint answers with what it received.
+    if let Some(request) = aero::net::HttpRequest::decode(url) {
+        if request.url != "https://site.test/app/echo" {
+            return None;
+        }
+        let headers: Vec<String> = request
+            .headers
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        return Some(
+            format!(
+                "{} {} [{}] {}",
+                request.method,
+                request.url,
+                headers.join(";"),
+                String::from_utf8_lossy(&request.body)
+            )
+            .into_bytes(),
+        );
+    }
     let name = url.strip_prefix("https://site.test/")?;
     Some(match name {
         "app/data/greeting.txt" => b"hello \xc3\xa9".to_vec(),
@@ -70,6 +92,7 @@ fn fetch_api() {
     text_and_json(&engine);
     headers_requests_and_responses(&engine);
     failures(&engine);
+    requests_with_bodies(&engine);
     relative_urls(&engine);
     aborts(&engine);
     load_event_and_discarded_realms(&engine);
@@ -155,13 +178,32 @@ fn failures(engine: &ScriptEngine) {
                try { await fetch(...args); return 'resolved'; } catch (error) { return error.constructor.name + ':' + error.message; }\
              };\
              done([await outcome('missing.json'), await outcome('https://other.test/x.json'),\
-               await outcome('data/value.json', {method: 'POST', body: '{}'}),\
+               await outcome('data:,x', {method: 'POST', body: '{}'}),\
                await outcome('ftp://site.test/x')].join('|'));"
         ),
         "TypeError:Failed to fetch|\
          TypeError:Failed to fetch: cross-origin requests are not supported (https://other.test/x.json)|\
-         TypeError:Failed to fetch: POST requests are not supported|\
+         TypeError:Failed to fetch: POST requests need an http(s) URL|\
          TypeError:Failed to fetch: unsupported URL scheme ftp:"
+    );
+}
+
+fn requests_with_bodies(engine: &ScriptEngine) {
+    // Methods, headers and bodies reach the browser side; the response URL is
+    // the request's.
+    assert_eq!(
+        log(
+            engine,
+            "const post = await fetch('echo', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-A': '1'},\
+               body: JSON.stringify({n: 1})});\
+             const put = await fetch('echo', {method: 'put', body: new URLSearchParams({a: 'b c'})});\
+             const bytes = await fetch('echo', {method: 'PATCH', body: new Uint8Array([104, 105])});\
+             done([await post.text(), post.url, await put.text(), await bytes.text()].join('|'));"
+        ),
+        "POST https://site.test/app/echo [content-type=application/json;x-a=1] {\"n\":1}|\
+         https://site.test/app/echo|\
+         PUT https://site.test/app/echo [content-type=application/x-www-form-urlencoded;charset=UTF-8] a=b+c|\
+         PATCH https://site.test/app/echo [] hi"
     );
 }
 

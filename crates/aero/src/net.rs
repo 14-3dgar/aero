@@ -22,6 +22,74 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Largest request body a page may send.
+pub const MAX_REQUEST_BODY: usize = 16 << 20;
+/// Prefix of a request that is not a plain GET, as the renderer passes it
+/// to the browser in place of a URL.
+const REQUEST_PREFIX: &str = "aero-request:";
+
+/// A request with a method, headers and a body (`fetch()` with a method
+/// other than GET, or a form submission).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(with = "crate::protocol::base64_vec")]
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    /// The request as a string a resource loader carries in place of a URL.
+    pub fn encode(&self) -> String {
+        use base64::Engine as _;
+        let json = serde_json::to_vec(self).expect("request serializes");
+        format!(
+            "{REQUEST_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        )
+    }
+    /// The request `text` encodes, or None when it is a plain URL.
+    pub fn decode(text: &str) -> Option<Self> {
+        use base64::Engine as _;
+        let encoded = text.strip_prefix(REQUEST_PREFIX)?;
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .ok()?;
+        serde_json::from_slice(&json).ok()
+    }
+}
+
+/// Request headers a page may not set; the browser sets or omits them.
+fn forbidden_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("sec-")
+        || name.starts_with("proxy-")
+        || matches!(
+            name.as_str(),
+            "accept-charset"
+                | "accept-encoding"
+                | "access-control-request-headers"
+                | "access-control-request-method"
+                | "connection"
+                | "content-length"
+                | "cookie"
+                | "cookie2"
+                | "date"
+                | "dnt"
+                | "expect"
+                | "host"
+                | "keep-alive"
+                | "origin"
+                | "referer"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "via"
+        )
+}
+
 /// A completed fetch.
 #[derive(Debug)]
 pub struct Response {
@@ -98,11 +166,65 @@ impl Fetcher {
         })
     }
 
+    /// Sends `request` (any method but CONNECT, TRACE and TRACK) to an
+    /// `http:` or `https:` URL.
+    pub fn send(&self, request: &HttpRequest) -> Result<Response> {
+        let parsed = url::Url::parse(&request.url)
+            .with_context(|| format!("invalid URL {}", request.url))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("unsupported scheme {}", parsed.scheme());
+        }
+        let method = ureq::http::Method::from_bytes(request.method.as_bytes())
+            .with_context(|| format!("invalid method {}", request.method))?;
+        if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+            bail!("method {method} is not allowed");
+        }
+        let mut builder = ureq::http::Request::builder()
+            .method(method)
+            .uri(parsed.as_str())
+            .header("Accept", "*/*")
+            .header("Accept-Language", "en-US,en;q=0.9");
+        for (name, value) in &request.headers {
+            if !forbidden_header(name) {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+        }
+        builder = builder.header("Origin", parsed.origin().ascii_serialization());
+        let http = builder
+            .body(request.body.clone())
+            .with_context(|| format!("building request to {}", request.url))?;
+        let mut response = self
+            .agent
+            .run(http)
+            .with_context(|| format!("{} {}", request.method, request.url))?;
+        let status = response.status().as_u16();
+        let final_url = response.get_uri().to_string();
+        let body = response.body_mut();
+        let mime_type = body.mime_type().map(str::to_ascii_lowercase);
+        let charset = body.charset().map(str::to_ascii_lowercase);
+        let body = body
+            .with_config()
+            .limit(MAX_RESOURCE_BYTES)
+            .read_to_vec()
+            .with_context(|| format!("reading {}", request.url))?;
+        Ok(Response {
+            url: final_url,
+            status,
+            mime_type,
+            charset,
+            body,
+        })
+    }
+
     /// Subresource fetch for `client::render_with_resources`: the body of a
     /// successful response, or `None` (failed requests and error statuses render as
     /// missing resources, as browsers treat failed loads).
     pub fn fetch_resource(&self, url: &str) -> Option<Vec<u8>> {
-        match self.fetch(url) {
+        let result = match HttpRequest::decode(url) {
+            Some(request) => self.send(&request),
+            None => self.fetch(url),
+        };
+        match result {
             Ok(response) if (200..300).contains(&response.status) => Some(response.body),
             Ok(response) => {
                 trace(&format!("{} {url}", response.status));
@@ -177,8 +299,12 @@ fn trace(message: &str) {
     }
 }
 
-/// Whether `url` is fetched over the network (as opposed to `file:` or `data:`).
+/// Whether `url` is fetched over the network (as opposed to `file:` or
+/// `data:`); an encoded request counts by the URL it is for.
 pub fn is_network_url(url: &str) -> bool {
+    if let Some(request) = HttpRequest::decode(url) {
+        return is_network_url(&request.url);
+    }
     url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
@@ -222,6 +348,72 @@ mod tests {
         assert_eq!(fetcher.fetch_resource(&format!("{base}/missing")), None);
         assert!(fetcher.fetch("ftp://example.com/").is_err());
         assert!(is_network_url("https://example.com/") && !is_network_url("file:///x"));
+    }
+
+    #[test]
+    fn requests_with_bodies_round_trip_and_reach_the_server() {
+        let request = HttpRequest {
+            method: "POST".into(),
+            url: "https://x.test/a?b=1".into(),
+            headers: vec![("content-type".into(), "text/plain".into())],
+            body: vec![0, 255, b'x'],
+        };
+        assert_eq!(HttpRequest::decode(&request.encode()), Some(request));
+        assert_eq!(HttpRequest::decode("https://x.test/"), None);
+        assert!(is_network_url(
+            &HttpRequest {
+                method: "POST".into(),
+                url: "http://x.test/".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+            .encode()
+        ));
+        // The server sees the method, the page's headers (not forbidden
+        // ones) and the body.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !String::from_utf8_lossy(&received).contains("name=value") {
+                let n = stream.read(&mut buffer).unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..n]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .unwrap();
+            String::from_utf8_lossy(&received).into_owned()
+        });
+        let response = Fetcher::new()
+            .send(&HttpRequest {
+                method: "POST".into(),
+                url: format!("http://{address}/form"),
+                headers: vec![
+                    (
+                        "Content-Type".into(),
+                        "application/x-www-form-urlencoded".into(),
+                    ),
+                    ("Cookie".into(), "stolen=1".into()),
+                ],
+                body: b"name=value".to_vec(),
+            })
+            .unwrap();
+        assert_eq!(
+            (response.status, response.body.as_slice()),
+            (201, &b"ok"[..])
+        );
+        let received = server.join().unwrap().to_ascii_lowercase();
+        assert!(received.starts_with("post /form http/1.1"), "{received}");
+        assert!(received.contains("content-type: application/x-www-form-urlencoded"));
+        assert!(!received.contains("stolen"), "{received}");
+        assert!(received.ends_with("name=value"));
     }
 
     #[test]

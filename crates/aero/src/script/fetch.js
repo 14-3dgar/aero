@@ -1,6 +1,7 @@
-  // The Fetch API: fetch(), Headers, Request and Response. Only GET and HEAD
-  // requests go out, through the agent's resource loader (same-origin and
-  // data: URLs; blob: URLs answer from this agent's Blob store). Bodies are
+  // The Fetch API: fetch(), Headers, Request and Response. Requests go out
+  // through the agent's resource loader (same-origin and data: URLs; blob:
+  // URLs answer from this agent's Blob store); other methods than GET carry
+  // their headers and body to the browser process. Bodies are
   // whole buffers: there is no ReadableStream, so `body` is null.
   // Reference: https://fetch.spec.whatwg.org/
   const headerStates = K.table('headers'), requestStates = K.table('requests'), responseStates = K.table('responses');
@@ -387,11 +388,11 @@
     return new Promise((resolve, reject) => {
       const request = new Request(input, init), state = requestStates.get(request), signal = state.signal;
       if (signal.aborted) { reject(signal.reason); return; }
-      if (state.method !== 'GET' && state.method !== 'HEAD') {
-        reject(new TypeError(`Failed to fetch: ${state.method} requests are not supported`));
+      const head = state.method === 'HEAD', simple = state.method === 'GET' || head;
+      if (!simple && !/^https?:/i.test(state.url)) {
+        reject(new TypeError(`Failed to fetch: ${state.method} requests need an http(s) URL`));
         return;
       }
-      const head = state.method === 'HEAD';
       // A blob: URL answers from this agent's Blob store (GET only), in a
       // networking task like any other response: the request goes out as an
       // empty data: URL and its completion takes this response instead.
@@ -406,7 +407,17 @@
         }
       }
       let id;
-      try { id = N.fetchStart(local ? 'data:,' : state.url); } catch (error) { reject(new TypeError(error.message)); return; }
+      try {
+        if (simple || local) id = N.fetchStart(local ? 'data:,' : state.url);
+        else {
+          // Method, headers and body bytes (as code units 0..=255) for the browser.
+          const bytes = bodyBytes(state.body);
+          let latin1 = '';
+          for (let index = 0; index < bytes.length; index += 8192) latin1 += String.fromCharCode(...bytes.subarray(index, index + 8192));
+          id = N.fetchStart(state.url, state.method, JSON.stringify(headerStates.get(state.headers).list), latin1);
+          if (state.body !== null) state.used = true;
+        }
+      } catch (error) { reject(new TypeError(error.message)); return; }
       const abort = () => {
         fetches.delete(id);
         N.fetchCancel(id);

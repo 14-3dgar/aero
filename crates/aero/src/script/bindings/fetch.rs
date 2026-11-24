@@ -19,6 +19,9 @@ pub(in crate::script) struct Request {
     pub realm: usize,
     pub id: u32,
     pub url: String,
+    /// What the loader is asked for when it is not a plain GET of `url`: an
+    /// encoded `net::HttpRequest`.
+    pub wire: Option<String>,
     pub immediate: Option<Option<Vec<u8>>>,
 }
 
@@ -130,11 +133,40 @@ fn content_type(url: &str) -> &'static str {
     }
 }
 
-// `fetchStart(url)`: queues a GET of the absolute URL `url` and returns its
-// fetch id. Throws a TypeError for a URL this agent may not fetch: another
-// origin or a scheme other than http(s), file or data.
+// `fetchStart(url, method?, headers?, body?)`: queues a request for the
+// absolute URL `url` and returns its fetch id: a GET, or with `method`, the
+// header list as JSON and the body as code units 0..=255. Throws a TypeError
+// for a URL this agent may not fetch: another origin or a scheme other than
+// http(s), file or data.
 native!(fetch_start, false, realm, |ctx| {
     let text = ctx.string(0)?;
+    let method = if ctx.argc() > 1 {
+        Some(ctx.string(1)?)
+    } else {
+        None
+    };
+    let wire = match method {
+        Some(method) => {
+            let headers: Vec<(String, String)> = serde_json::from_str(&ctx.string(2)?)
+                .map_err(|_| anyhow::anyhow!("Failed to fetch: invalid headers"))?;
+            let body: Vec<u8> = ctx
+                .string(3)?
+                .chars()
+                .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+                .collect();
+            anyhow::ensure!(
+                body.len() <= crate::net::MAX_REQUEST_BODY,
+                "Failed to fetch: request body too large"
+            );
+            Some(crate::net::HttpRequest {
+                method,
+                url: text.clone(),
+                headers,
+                body,
+            })
+        }
+        None => None,
+    };
     let url =
         url::Url::parse(&text).map_err(|_| anyhow::anyhow!("Failed to fetch: invalid URL"))?;
     let realm = ctx.realm;
@@ -177,6 +209,10 @@ native!(fetch_start, false, realm, |ctx| {
         let request = Request {
             realm,
             id,
+            wire: wire.map(|mut wire| {
+                wire.url = url.to_string();
+                wire.encode()
+            }),
             url: url.into(),
             immediate,
         };
