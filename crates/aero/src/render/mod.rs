@@ -767,6 +767,26 @@ pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + 
 /// Collapsible vertical margins: the maximum positive plus the most negative.
 pub(crate) mod canvas;
 mod counters;
+
+/// `AERO_VERIFY_MEMO` bookkeeping: how many kept results (layout memo, kept
+/// styles, kept inline SVGs) were checked against a fresh computation, and
+/// how many differed. Tests run with verification on and require zero
+/// mismatches.
+pub mod memo_check {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+    static MISMATCHES: AtomicUsize = AtomicUsize::new(0);
+    pub fn checked() {
+        CHECKS.fetch_add(1, Relaxed);
+    }
+    pub fn mismatch() {
+        MISMATCHES.fetch_add(1, Relaxed);
+    }
+    /// (checks, mismatches) so far in this process.
+    pub fn counts() -> (usize, usize) {
+        (CHECKS.load(Relaxed), MISMATCHES.load(Relaxed))
+    }
+}
 mod font_cache;
 mod images;
 mod layout;

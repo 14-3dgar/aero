@@ -296,11 +296,13 @@ fn verify_memo(
     };
     let fresh_styles = style_map(fresh.styled);
     let fresh = fresh.display_list;
+    crate::render::memo_check::checked();
     let differing = fresh_styles
         .iter()
         .filter(|(owner, style)| styles.get(owner).is_none_or(|kept| kept != *style))
         .count();
     if differing > 0 || fresh_styles.len() != styles.len() {
+        crate::render::memo_check::mismatch();
         eprintln!(
             "AERO_VERIFY_MEMO style mismatch: {differing} differing, {} vs {} fresh",
             styles.len(),
@@ -335,6 +337,7 @@ fn verify_memo(
     };
     let (a, b) = (show(list), show(&fresh));
     if a != b {
+        crate::render::memo_check::mismatch();
         let first = a.0.iter().zip(&b.0).position(|(x, y)| x != y);
         eprintln!(
             "AERO_VERIFY_MEMO mismatch: items {} vs {} fresh, boxes {} vs {}, height {} vs {}, first differing item {first:?}: {:?} vs {:?}",

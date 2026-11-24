@@ -892,7 +892,9 @@ pub(crate) fn load_inline_svgs_kept(
                     if verify {
                         let fresh =
                             load_inline_svgs_kept(&mut ImageCache::default(), doc, styled, None);
+                        super::memo_check::checked();
                         if fresh.entries.get(&id).map(|(_, f)| &f.svg.xml) != Some(&image.svg.xml) {
+                            super::memo_check::mismatch();
                             eprintln!("svg memo mismatch: {id:?}");
                         }
                     }
@@ -1003,7 +1005,9 @@ pub(crate) fn load_inline_svgs_kept(
                 v.sort_by_key(|(id, _)| (id.arena_index(), id.generation()));
                 v
             };
+            super::memo_check::checked();
             if xml(&fresh_cache) != xml(cache) || fresh.entries.len() != memo.entries.len() {
+                super::memo_check::mismatch();
                 eprintln!("svg prune mismatch");
             }
         }
