@@ -22,14 +22,19 @@ impl LoadedDocument {
             response.body.len() <= crate::parser::MAX_HTML_BYTES,
             "HTML exceeds input size limit"
         );
-        if let Some(mime) = response.mime_type.as_deref() {
-            ensure!(
-                matches!(mime, "text/html" | "application/xhtml+xml" | "text/plain"),
-                "cannot display {mime} documents"
-            );
-        }
+        let html = match response.mime_type.as_deref().map(viewer) {
+            None | Some(Viewer::Html) => {
+                crate::net::decode_html(&response.body, response.charset.as_deref())
+            }
+            Some(Viewer::Text) => text_document(&response),
+            Some(Viewer::Image) => image_document(&response.url),
+            Some(Viewer::None) => bail!(
+                "cannot display {} documents",
+                response.mime_type.as_deref().unwrap_or_default()
+            ),
+        };
         let document = Self {
-            html: crate::net::decode_html(&response.body, response.charset.as_deref()),
+            html,
             url: response.url,
         };
         document.validate()?;
@@ -46,6 +51,91 @@ impl LoadedDocument {
         );
         Ok(())
     }
+}
+
+/// How a response of a MIME type is shown.
+enum Viewer {
+    Html,
+    /// As preformatted text (plain text, JSON, XML, scripts, styles).
+    Text,
+    /// The image alone, centered.
+    Image,
+    None,
+}
+
+fn viewer(mime: &str) -> Viewer {
+    match mime {
+        "text/html" | "application/xhtml+xml" => Viewer::Html,
+        _ if mime.starts_with("image/") => Viewer::Image,
+        _ if mime.starts_with("text/")
+            || mime.ends_with("+json")
+            || mime.ends_with("+xml")
+            || matches!(
+                mime,
+                "application/json"
+                    | "application/xml"
+                    | "application/javascript"
+                    | "application/x-javascript"
+                    | "application/ecmascript"
+                    | "application/manifest+json"
+            ) =>
+        {
+            Viewer::Text
+        }
+        _ => Viewer::None,
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+/// The last path segment of a URL, as a viewer document's title.
+fn file_name(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| {
+            url.path_segments()?
+                .rev()
+                .find(|segment| !segment.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| url.to_owned())
+}
+
+/// A text response shown like browsers do: one wrapped `<pre>`.
+fn text_document(response: &crate::net::Response) -> Vec<u8> {
+    let bytes = crate::net::decode_html(&response.body, response.charset.as_deref());
+    let text = String::from_utf8_lossy(&bytes);
+    format!(
+        "<!doctype html><meta charset=utf-8><meta name=color-scheme content=\"light dark\"><title>{}</title>\
+         <pre style=\"word-wrap: break-word; white-space: pre-wrap\">{}</pre>",
+        escape_html(&file_name(&response.url)),
+        escape_html(&text)
+    )
+    .into_bytes()
+}
+
+/// An image response: the image centered on a dark page.
+fn image_document(url: &str) -> Vec<u8> {
+    format!(
+        "<!doctype html><meta charset=utf-8><title>{}</title>\
+         <body style=\"margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0e0e0e\">\
+         <img src=\"{}\" style=\"max-width: 100%; max-height: 100vh\"></body>",
+        escape_html(&file_name(url)),
+        escape_html(url)
+    )
+    .into_bytes()
 }
 
 enum Delivery {
@@ -463,10 +553,22 @@ mod tests {
             "<body>café".as_bytes()
         );
         assert!(
-            LoadedDocument::from_response(response("image/png"))
+            LoadedDocument::from_response(response("application/octet-stream"))
                 .unwrap_err()
                 .to_string()
                 .contains("cannot display")
         );
+        // Text is shown escaped in a <pre>, images in an image document.
+        let text = |mime: &str, body: &[u8]| {
+            let mut response = response(mime);
+            response.body = body.to_vec();
+            response.charset = None;
+            String::from_utf8(LoadedDocument::from_response(response).unwrap().html).unwrap()
+        };
+        let json = text("application/json", br#"{"a": "<b>"}"#);
+        assert!(json.contains("<title>final</title>"), "{json}");
+        assert!(json.contains("{&quot;a&quot;: &quot;&lt;b&gt;&quot;}</pre>"), "{json}");
+        assert!(text("text/plain", b"x < y").contains(">x &lt; y</pre>"));
+        assert!(text("image/png", b"").contains("<img src=\"http://fixture/final\""));
     }
 }
