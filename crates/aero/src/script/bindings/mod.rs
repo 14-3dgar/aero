@@ -674,6 +674,28 @@ unsafe extern "C" fn realm(raw: *mut RawJSContext, argc: u32, vp: *mut Value) ->
         true
     }
 }
+/// The class of `document.all`: an object that is falsy, has typeof
+/// "undefined" and loosely equals null and undefined ([[IsHTMLDDA]]).
+static HTML_DDA: jsapi::JSClass = jsapi::JSClass {
+    name: c"HTMLAllCollection".as_ptr(),
+    flags: jsapi::JSCLASS_EMULATES_UNDEFINED,
+    cOps: std::ptr::null(),
+    spec: std::ptr::null(),
+    ext: std::ptr::null(),
+    oOps: std::ptr::null(),
+};
+/// `htmlDDA()`: a new [[IsHTMLDDA]] object; script gives it its prototype.
+unsafe extern "C" fn html_dda(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
+    unsafe {
+        let args = CallArgs::from_vp(vp, argc);
+        let object = jsapi::JS_NewObject(raw, &HTML_DDA);
+        if object.is_null() {
+            return false;
+        }
+        args.rval().set(ObjectValue(object));
+        true
+    }
+}
 /// `takeReactions()`: the custom element reactions recorded in every realm
 /// document, flat: `kind, handle` (0 created, 1 connected, 2 disconnected)
 /// or `3, handle, local, namespace, old, value` for an attribute change.
@@ -803,6 +825,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"init", Some(init), 1),
     // Realms of the agent (script/realm.rs).
     (c"realm", Some(realm), 0),
+    (c"htmlDDA", Some(html_dda), 0),
     (c"takeReactions", Some(take_reactions), 0),
     (c"parentRealm", Some(agent::parent_realm), 0),
     (c"frameRealm", Some(agent::frame_realm), 1),

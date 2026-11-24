@@ -60,6 +60,7 @@ fn urls_navigation_storage_and_encoding() {
     web_storage(&engine);
     platform_interfaces(&engine);
     focus_scrolls_into_view(&engine);
+    document_all(&engine);
     encoding_base64_and_crypto(&engine);
     review_edge_cases(&engine);
 }
@@ -475,7 +476,13 @@ fn platform_interfaces(engine: &ScriptEngine) {
     parts.sort_unstable();
     assert_eq!(
         parts,
-        ["aGk=", "data:text/plain;base64", "geo 1", "prompt", "task 7"]
+        [
+            "aGk=",
+            "data:text/plain;base64",
+            "geo 1",
+            "prompt",
+            "task 7"
+        ]
     );
 }
 
@@ -495,4 +502,19 @@ fn focus_scrolls_into_view(engine: &ScriptEngine) {
          log.push(box.scrollTop > 500);",
     );
     assert_eq!(result, "0,true,true");
+}
+
+fn document_all(engine: &ScriptEngine) {
+    // document.all is falsy and typeof "undefined" yet distinct from undefined.
+    let result = run_log(
+        engine,
+        "const all = document.all;
+         log.push(typeof all, !all, all == null, all === undefined, undefined === all, all === document.all);
+         log.push(all.length === document.getElementsByTagName('*').length, all[0] === undefined, all.item(0) === document.documentElement);
+         log.push(Object.prototype.toString.call(all));",
+    );
+    assert_eq!(
+        result,
+        "undefined,true,true,false,false,true,true,true,true,[object HTMLAllCollection]"
+    );
 }

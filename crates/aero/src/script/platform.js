@@ -324,6 +324,46 @@
     exposeMembers(constructor);
     Object.defineProperty(constructor.prototype, Symbol.toStringTag, {value: constructor.name, configurable: true});
   }
+
+  // document.all: an HTMLAllCollection of the document's elements in tree
+  // order. It is an [[IsHTMLDDA]] object (falsy, typeof "undefined", == null),
+  // so legacy `if (document.all)` checks take the standards path while
+  // `value === document.all` still tells it apart from undefined.
+  const allCollections = new WeakMap();
+  const allElements = collection => N.queryAll(allCollections.get(collection), '*');
+  const allNamed = (collection, name) => {
+    const found = allElements(collection).filter(handle => N.getAttribute(handle, 'id') === name
+      || (N.getAttribute(handle, 'name') === name && /^(a|button|embed|form|frame|frameset|iframe|img|input|map|meta|object|select|textarea)$/.test(wrap(handle).localName)));
+    if (found.length === 0) return null;
+    return found.length === 1 ? wrap(found[0]) : found.map(wrap);
+  };
+  function HTMLAllCollection() { throw new TypeError('Illegal constructor'); }
+  Object.defineProperties(HTMLAllCollection.prototype, {
+    length: {get() { return allElements(this).length; }, configurable: true},
+    item: {value(index) {
+      if (index === undefined) return null;
+      const number = Number(index);
+      if (String(index) === String(number >>> 0)) return wrap(allElements(this)[number] ?? null);
+      return allNamed(this, String(index));
+    }, writable: true, configurable: true},
+    namedItem: {value(name) { return allNamed(this, String(name)); }, writable: true, configurable: true},
+    [Symbol.iterator]: {value() { return allElements(this).map(wrap)[Symbol.iterator](); }, writable: true, configurable: true},
+    [Symbol.toStringTag]: {value: 'HTMLAllCollection', configurable: true},
+  });
+  const documentAll = new WeakMap();
+  Object.defineProperty(Document.prototype, 'all', {
+    get() {
+      let collection = documentAll.get(this);
+      if (collection === undefined) {
+        collection = Object.setPrototypeOf(N.htmlDDA(), HTMLAllCollection.prototype);
+        allCollections.set(collection, id(this));
+        documentAll.set(this, collection);
+      }
+      return collection;
+    },
+    enumerable: true, configurable: true,
+  });
+  platformInterfaces.HTMLAllCollection = HTMLAllCollection;
   Object.assign(globalThis, platformInterfaces);
   Object.defineProperties(globalThis, {
     Audio: {value: Audio, writable: true, configurable: true},
