@@ -33,6 +33,7 @@ browser's environment, so a variable set for `aero open` reaches both.
 | `AERO_TRACE` | Network failures and statuses, render statistics, font fallback choices. |
 | `AERO_TRACE_CALLS` | Every JSON host call from the bindings. |
 | `AERO_LIVE_TRACE=1` | One line per paint and raster in the live driver. |
+| `AERO_FRAME_DUMP=<file.png>` | The live driver writes the newest page frame (the page area, without browser UI) to the file, at most twice a second. |
 | `AERO_LIVE_PROBE=<expression>` | The live driver evaluates the expression in the page periodically and prints the result. |
 | `AERO_LAYOUT_TIMINGS` | Per-phase layout and style statistics. |
 | `AERO_STYLE_TIMINGS` | Reports when the style skip pass falls back. |

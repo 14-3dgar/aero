@@ -53,6 +53,33 @@ fn trace() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("AERO_LIVE_TRACE").is_some_and(|v| v == "1"))
 }
 
+/// `AERO_FRAME_DUMP=<file.png>` writes the newest page frame there, at most
+/// twice a second (a view of the page that does not depend on the window
+/// being visible on screen).
+fn dump_frame(width: u32, height: u32, pixels: &[u8]) {
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("AERO_FRAME_DUMP").map(PathBuf::from))
+    else {
+        return;
+    };
+    {
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let Some(image) = image::RgbaImage::from_raw(width, height, pixels.to_vec()) else {
+        return;
+    };
+    // Written beside the target and renamed, so readers never see half a file.
+    let partial = path.with_extension("partial.png");
+    if image.save(&partial).is_ok() {
+        let _ = std::fs::rename(&partial, path);
+    }
+}
+
 /// Where a document comes from: called on the driver thread, so a web
 /// document can be awaited there. Returns (HTML, document URL).
 pub type DocumentSource = Box<dyn FnOnce() -> Result<(Vec<u8>, Option<String>)> + Send>;
@@ -382,6 +409,7 @@ impl Driver {
                 if frame.frame_id < accept_from.load(Ordering::Acquire) {
                     return;
                 }
+                dump_frame(frame.width, frame.height, &frame.pixels);
                 if let Ok(mut shared) = shared.lock() {
                     shared.frame = Some(LiveFrame {
                         epoch: frame_epoch.load(Ordering::Acquire),
