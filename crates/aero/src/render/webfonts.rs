@@ -11,19 +11,6 @@ pub fn load_web_fonts(
     styled: &StyledDocument<'_>,
     resources: &mut Subresources<'_>,
 ) {
-    // Characters present in the document decide which unicode-range subsets are needed.
-    let mut chars: HashSet<char> = HashSet::new();
-    let mut pending = vec![doc.root];
-    while let Some(id) = pending.pop() {
-        if let crate::dom::NodeKind::Text(t) = &doc.node(id).kind {
-            chars.extend(t.chars());
-        }
-        let mut child = doc.node(id).last_child;
-        while let Some(c) = child {
-            pending.push(c);
-            child = doc.node(c).previous_sibling;
-        }
-    }
     // (family, weight, italic) combinations in use; only their best-matching faces are fetched.
     let mut used: HashSet<(String, u16, bool)> = HashSet::new();
     for style in styled
@@ -85,16 +72,20 @@ pub fn load_web_fonts(
     // available source fails to decode then tries its later sources in turn.
     let mut rules = Vec::new();
     let mut first = Vec::new();
+    // Characters present in the document decide which unicode-range subsets
+    // are needed (collected only when a wanted face has a range).
+    let chars = wanted
+        .iter()
+        .any(|&i| !styled.font_faces[i].unicode_range.is_empty())
+        .then(|| DocumentChars::collect(doc));
     for (index, rule) in styled.font_faces.iter().enumerate() {
         if !wanted.contains(&index) {
             continue;
         }
         let needed = rule.unicode_range.is_empty()
-            || chars.iter().any(|c| {
-                rule.unicode_range
-                    .iter()
-                    .any(|(a, b)| (*a..=*b).contains(&(*c as u32)))
-            });
+            || chars
+                .as_ref()
+                .is_some_and(|chars| rule.unicode_range.iter().any(|&(a, b)| chars.any_in(a, b)));
         if !needed {
             continue;
         }
@@ -135,4 +126,68 @@ pub fn load_web_fonts(
         }
     }
     super::text::set_web_faces(faces);
+}
+
+/// The characters of a document's rendered text: a bitset over the Basic
+/// Multilingual Plane and a set for the rest.
+struct DocumentChars {
+    bmp: Vec<u64>,
+    astral: HashSet<u32>,
+}
+
+impl DocumentChars {
+    fn collect(doc: &crate::dom::Document) -> Self {
+        let mut chars = Self {
+            bmp: vec![0; 0x10000 / 64],
+            astral: HashSet::new(),
+        };
+        let mut pending = vec![doc.root];
+        while let Some(id) = pending.pop() {
+            match &doc.node(id).kind {
+                crate::dom::NodeKind::Text(t) => {
+                    for c in t.chars() {
+                        let c = c as u32;
+                        if c < 0x10000 {
+                            chars.bmp[(c / 64) as usize] |= 1 << (c % 64);
+                        } else {
+                            chars.astral.insert(c);
+                        }
+                    }
+                }
+                // Text that never renders (scripts can be megabytes).
+                crate::dom::NodeKind::Element(e)
+                    if matches!(&*e.name.local, "script" | "style" | "noscript" | "template") =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            let mut child = doc.node(id).last_child;
+            while let Some(c) = child {
+                pending.push(c);
+                child = doc.node(c).previous_sibling;
+            }
+        }
+        chars
+    }
+
+    /// Whether a character in `[start, end]` occurs.
+    fn any_in(&self, start: u32, end: u32) -> bool {
+        if start < 0x10000 {
+            let last = end.min(0xffff);
+            let mut c = start;
+            while c <= last {
+                let word = self.bmp[(c / 64) as usize];
+                if word == 0 {
+                    c = (c / 64 + 1) * 64;
+                    continue;
+                }
+                if word & (1 << (c % 64)) != 0 {
+                    return true;
+                }
+                c += 1;
+            }
+        }
+        end >= 0x10000 && self.astral.iter().any(|&c| (start..=end).contains(&c))
+    }
 }
