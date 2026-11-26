@@ -796,7 +796,7 @@ pub use images::{
     ImageCache, ImageLoad, decode as decode_image, image_load, load_css_images,
     load_document_images, load_document_images_for, load_inline_svgs,
 };
-pub(crate) use images::{SvgMemo, load_inline_svgs_kept};
+pub(crate) use images::{ImageData, SvgMemo, load_inline_svgs_kept};
 mod geometry;
 pub use geometry::{BoxFragment, BoxMetrics, BoxPseudo};
 pub(crate) use layout::{LayoutMemo, layout_document_memo};
@@ -810,7 +810,7 @@ pub fn layout_block_calls() -> usize {
 }
 
 mod raster;
-pub use raster::{rasterize, rasterize_scrolled};
+pub use raster::{image_rows, rasterize, rasterize_scrolled, rerasterize_rows};
 
 #[cfg(test)]
 mod tests {

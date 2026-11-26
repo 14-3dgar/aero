@@ -57,6 +57,7 @@ pub(super) fn realm_source(limits: &super::ScriptLimits) -> Source {
             .replace("// AERO_ELEMENTS", include_str!("elements.js"))
             .replace("// AERO_FORMS", include_str!("forms.js"))
             .replace("// AERO_CANVAS", include_str!("canvas.js"))
+            .replace("// AERO_MEDIA", include_str!("media.js"))
             .replace("// AERO_IFRAME", include_str!("iframe.js"))
             .replace("// AERO_STORAGE", include_str!("storage.js"))
             .replace("// AERO_ENCODING", include_str!("encoding.js"))

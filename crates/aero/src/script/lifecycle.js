@@ -86,6 +86,7 @@
       else applyCallback(entry.callback, globalThis, entry.args);
     } catch (error) { reportException(error); }
     if (realm.checkImages) realm.checkImages();
+    if (realm.checkMedia) realm.checkMedia();
   };
   Object.assign(globalThis, {
     setTimeout: (handler, timeout = 0, ...args) => addTimer(handler, timeout, args, false),
@@ -118,6 +119,7 @@
   const lifecycle = {
     interactive() {
       if (realm.checkImages) realm.checkImages();
+      if (realm.checkMedia) realm.checkMedia();
       // Reactions to the last parsed elements run before the document
       // becomes interactive.
       processReactions([], true);

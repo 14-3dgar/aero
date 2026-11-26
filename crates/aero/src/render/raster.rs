@@ -1295,7 +1295,16 @@ fn rasterize_in_bands(
 /// its untransformed content, a blur or drop shadow filter spreads it).
 fn band_count(list: &DisplayList, height: u32) -> usize {
     const MIN_BAND_HEIGHT: u32 = 64;
-    let local = list.items.iter().all(|item| match item {
+    if !rows_local(list) {
+        return 1;
+    }
+    super::cores().min((height / MIN_BAND_HEIGHT).max(1) as usize)
+}
+
+/// Whether any range of viewport rows rasterizes on its own (no item reads
+/// pixels painted outside the rows).
+fn rows_local(list: &DisplayList) -> bool {
+    list.items.iter().all(|item| match item {
         DisplayItem::PushTransform { .. } => false,
         DisplayItem::PushFilter { filters } => !filters.iter().any(|filter| {
             matches!(
@@ -1304,11 +1313,70 @@ fn band_count(list: &DisplayList, height: u32) -> usize {
             )
         }),
         _ => true,
-    });
-    if !local {
-        return 1;
+    })
+}
+
+/// The viewport rows `[top, bottom)` showing the images `changed` picks,
+/// or None when one of them moves at raster time (inside a transform,
+/// scroll container or sticky box) or the list cannot raster by rows.
+pub fn image_rows(
+    list: &DisplayList,
+    height: u32,
+    page_scroll: f32,
+    changed: impl Fn(usize) -> bool,
+) -> Option<Vec<(u32, u32)>> {
+    if !rows_local(list) {
+        return None;
     }
-    super::cores().min((height / MIN_BAND_HEIGHT).max(1) as usize)
+    // Open boxes that move their content: 0 none, else a count; fixed boxes
+    // do not scroll with the page.
+    let (mut moving, mut fixed) = (0u32, Vec::<bool>::new());
+    let mut rows = Vec::new();
+    for item in &list.items {
+        match item {
+            DisplayItem::PushTransform { .. } | DisplayItem::PushScroll { .. } => moving += 1,
+            DisplayItem::PopTransform | DisplayItem::PopScroll => moving = moving.saturating_sub(1),
+            DisplayItem::PushSticky { .. } => fixed.push(false),
+            DisplayItem::PushFixed => fixed.push(true),
+            DisplayItem::PopSticky => {
+                fixed.pop();
+            }
+            DisplayItem::Image { rect, image } if changed(*image) => {
+                if moving > 0 || fixed.iter().any(|f| !f) {
+                    return None;
+                }
+                let scroll = if fixed.is_empty() { page_scroll } else { 0. };
+                let top = (rect.y - scroll).floor().clamp(0., height as f32) as u32;
+                let bottom = (rect.y + rect.height - scroll)
+                    .ceil()
+                    .clamp(0., height as f32) as u32;
+                if bottom > top {
+                    rows.push((top, bottom));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(rows)
+}
+
+/// Rasterizes only the rows `[top, bottom)` of `image` (a raster of
+/// `list` at this scroll) again, as when only images in them changed.
+pub fn rerasterize_rows(
+    list: &DisplayList,
+    image: &mut RgbaImage,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+    (top, bottom): (u32, u32),
+) {
+    let height = image.height();
+    let bottom = bottom.min(height);
+    if top >= bottom || image.width() != list.width {
+        return;
+    }
+    let part = rasterize_band(list, height, page_scroll, offsets, top, bottom - top);
+    let row = list.width as usize * 4;
+    image.as_mut()[top as usize * row..bottom as usize * row].copy_from_slice(part.as_raw());
 }
 
 /// Rasterizes the rows `[top, top + rows)` of the viewport (`height` tall).

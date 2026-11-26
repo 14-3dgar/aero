@@ -3,6 +3,7 @@ pub mod client;
 pub mod dom;
 #[cfg(feature = "script")]
 pub mod live;
+pub mod media;
 pub mod navigation;
 pub mod net;
 pub mod page;

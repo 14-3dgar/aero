@@ -490,6 +490,12 @@ native!(has_images, false, |ctx| {
     ctx.node(0)?;
     Ok(ctx.document.has_img_elements())
 });
+// `hasMedia(node)`: whether the node's document ever created an HTML
+// video or audio element.
+native!(has_media, false, |ctx| {
+    ctx.node(0)?;
+    Ok(ctx.document.has_media_elements())
+});
 // `imageState(img)`: `[url, state, width, height]`, state 0 without a
 // source, 1 loading, 2 loaded (with its natural size), 3 broken.
 native!(image_state, false, |ctx| {

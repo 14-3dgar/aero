@@ -532,23 +532,7 @@
   defineInterface('HTMLEmbedElement', ['embed'], {reflect: {src: ['url'], type: ['string'], width: ['string'], height: ['string']}});
   defineInterface('HTMLObjectElement', ['object'], {reflect: {data: ['url'], type: ['string'], name: ['string'],
     width: ['string'], height: ['string']}});
-  // Media elements load nothing yet: no source is ever selected.
-  const HTMLMediaElement = defineInterface('HTMLMediaElement', [], {members: {
-    get paused() { htmlHandle(this, ['audio', 'video']); return true; },
-    get currentTime() { htmlHandle(this, ['audio', 'video']); return 0; },
-    set currentTime(value) { htmlHandle(this, ['audio', 'video']); },
-    get duration() { htmlHandle(this, ['audio', 'video']); return NaN; },
-    get readyState() { htmlHandle(this, ['audio', 'video']); return 0; },
-    play() { htmlHandle(this, ['audio', 'video']); return Promise.reject(new DOMException('Media playback is not supported', 'NotSupportedError')); },
-    pause() { htmlHandle(this, ['audio', 'video']); },
-    load() { htmlHandle(this, ['audio', 'video']); },
-    canPlayType() { htmlHandle(this, ['audio', 'video']); return ''; },
-  }, reflect: {src: ['url'], autoplay: ['boolean'], loop: ['boolean'], controls: ['boolean'], muted: ['boolean'],
-    preload: ['string'], crossOrigin: ['string', 'crossorigin']}});
-  defineInterface('HTMLAudioElement', ['audio'], {parent: HTMLMediaElement});
-  defineInterface('HTMLVideoElement', ['video'], {parent: HTMLMediaElement, reflect: {width: ['unsigned', 'width', 0],
-    height: ['unsigned', 'height', 0], poster: ['url'], playsInline: ['boolean', 'playsinline']},
-    members: {get videoWidth() { htmlHandle(this, ['video']); return 0; }, get videoHeight() { htmlHandle(this, ['video']); return 0; }}});
+  // HTMLMediaElement, HTMLAudioElement and HTMLVideoElement are media.js.
   defineInterface('HTMLTrackElement', ['track'], {reflect: {kind: ['string'], src: ['url'], srclang: ['string'],
     label: ['string'], default: ['boolean']}});
 

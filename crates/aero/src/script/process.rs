@@ -409,9 +409,21 @@ struct RasterJob {
     layout_us: u64,
 }
 
+/// How often the raster thread looks for new video pictures while one plays.
+const PICTURE_POLL: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// What the raster thread does next.
+enum Job {
+    /// Rasterize a laid-out frame.
+    Full(RasterJob),
+    /// Only video pictures changed since the last frame: swap them into its
+    /// display list and rasterize the rows they cover.
+    Pictures { frame_id: u64, revision: u64 },
+}
+
 #[derive(Default)]
 struct RasterSlot {
-    job: Option<RasterJob>,
+    job: Option<Job>,
     closed: bool,
 }
 
@@ -431,6 +443,10 @@ impl Rasterizer {
             .name("aero-raster".into())
             .spawn(move || {
                 let (lock, ready) = &*shared;
+                // The last full frame and its pixels, for picture updates,
+                // and the video pictures generation it shows.
+                let mut last: Option<(RasterJob, image::RgbaImage)> = None;
+                let mut shown = 0;
                 loop {
                     let job = {
                         let Ok(mut slot) = lock.lock() else {
@@ -443,13 +459,36 @@ impl Rasterizer {
                             if slot.closed {
                                 return;
                             }
+                            // While video plays, new pictures reach the window
+                            // without waiting for the page's thread (which may
+                            // be busy running script for a long time).
+                            if let Some((job, _)) = &last
+                                && crate::media::active()
+                            {
+                                let Ok((next, timeout)) = ready.wait_timeout(slot, PICTURE_POLL)
+                                else {
+                                    return;
+                                };
+                                slot = next;
+                                if timeout.timed_out()
+                                    && slot.job.is_none()
+                                    && crate::media::generation() != shown
+                                {
+                                    break Job::Pictures {
+                                        frame_id: job.frame_id,
+                                        revision: job.revision,
+                                    };
+                                }
+                                continue;
+                            }
                             let Ok(next) = ready.wait(slot) else {
                                 return;
                             };
                             slot = next;
                         }
                     };
-                    if let Err(error) = raster_job(&output, job) {
+                    shown = crate::media::generation();
+                    if let Err(error) = raster_job(&output, job, &mut last) {
                         eprintln!("raster thread: {error:#}");
                     }
                 }
@@ -459,7 +498,7 @@ impl Rasterizer {
             thread: Some(thread),
         })
     }
-    fn submit(&self, job: RasterJob) {
+    fn submit(&self, job: Job) {
         let (lock, ready) = &*self.slot;
         if let Ok(mut slot) = lock.lock() {
             slot.job = Some(job);
@@ -480,14 +519,60 @@ impl Drop for Rasterizer {
     }
 }
 
-fn raster_job(output: &SharedOutput, job: RasterJob) -> Result<()> {
+fn raster_job(
+    output: &SharedOutput,
+    job: Job,
+    last: &mut Option<(RasterJob, image::RgbaImage)>,
+) -> Result<()> {
     let start = std::time::Instant::now();
-    let image = crate::render::rasterize_scrolled(
-        &job.list,
-        job.viewport.height,
-        job.viewport.scroll_y,
-        &job.offsets,
-    )?;
+    let job = match job {
+        Job::Full(job) => {
+            let image = crate::render::rasterize_scrolled(
+                &job.list,
+                job.viewport.height,
+                job.viewport.scroll_y,
+                &job.offsets,
+            )?;
+            *last = Some((job, image));
+            last.as_ref().expect("just stored")
+        }
+        Job::Pictures { frame_id, revision } => {
+            let Some((job, image)) = last.as_mut() else {
+                return Ok(());
+            };
+            job.frame_id = frame_id;
+            job.revision = revision;
+            job.layout_us = 0;
+            let newer = crate::media::newer_pictures(&job.list.images);
+            let (height, scroll) = (job.viewport.height, job.viewport.scroll_y);
+            let rows = crate::render::image_rows(&job.list, height, scroll, |index| {
+                newer.iter().any(|(i, _)| *i == index)
+            });
+            for (index, picture) in newer {
+                job.list.images[index] = picture;
+            }
+            match rows {
+                Some(rows) => {
+                    for range in rows {
+                        crate::render::rerasterize_rows(
+                            &job.list,
+                            image,
+                            scroll,
+                            &job.offsets,
+                            range,
+                        );
+                    }
+                }
+                None => {
+                    *image =
+                        crate::render::rasterize_scrolled(&job.list, height, scroll, &job.offsets)?;
+                }
+            }
+            last.as_ref().expect("checked above")
+        }
+    };
+    let (job, image) = job;
+    let image = image.clone();
     let raster_us = start.elapsed().as_micros() as u64;
     let (width, height) = image.dimensions();
     let pixels = image.into_raw();
@@ -516,7 +601,7 @@ fn raster_job(output: &SharedOutput, job: RasterJob) -> Result<()> {
 fn ready(errors: Vec<String>) -> Reply {
     Reply::Ready {
         errors,
-        revision: super::host::revision(),
+        revision: super::host::paint_revision(),
         loading: super::host::is_loading(),
         console: super::console::take(),
         next_deadline: super::event_loop::next_deadline(),
@@ -532,6 +617,18 @@ fn page_state() -> PageState {
     }
 }
 
+/// What the last paint handed to the raster thread was made from.
+#[derive(Clone, Copy)]
+struct LastPaint {
+    revision: u64,
+    pictures: u64,
+    viewport: (u32, u32, u32),
+    width: u32,
+    content_height: f32,
+    display_items: usize,
+}
+thread_local! { static LAST_PAINT: Cell<Option<LastPaint>> = const { Cell::new(None) }; }
+
 /// Lays out and rasterizes the document for a `Paint` command: the reply
 /// and its RGBA pixels (none when the raster thread takes the frame).
 fn paint(
@@ -539,12 +636,41 @@ fn paint(
     frame_id: u64,
     rasterizer: Option<&Rasterizer>,
 ) -> Result<(Reply, Vec<u8>)> {
+    // Only video pictures changed since the last frame: no layout, the
+    // raster thread updates the rows they cover.
+    if let Some(rasterizer) = rasterizer.filter(|_| frame_id != 0)
+        && let Some(last) = LAST_PAINT.with(Cell::get)
+        && last.revision == super::host::revision()
+        && last.viewport == (viewport.width, viewport.height, viewport.scroll_y.to_bits())
+        && last.pictures != crate::media::generation()
+    {
+        let pictures = crate::media::generation();
+        LAST_PAINT.with(|cell| cell.set(Some(LastPaint { pictures, ..last })));
+        let revision = super::host::paint_revision();
+        rasterizer.submit(Job::Pictures { frame_id, revision });
+        let reply = Reply::Painted {
+            revision,
+            loading: super::host::is_loading(),
+            console: super::console::take(),
+            width: last.width,
+            height: viewport.height,
+            scroll_y: viewport.scroll_y,
+            content_height: last.content_height,
+            display_items: last.display_items,
+            missing: Vec::new(),
+            bytes: 0,
+            layout_us: 0,
+            raster_us: 0,
+            title: super::host::title(),
+        };
+        return Ok((reply, Vec::new()));
+    }
     let start = std::time::Instant::now();
     super::host::update_viewport(viewport)?;
     let (list, offsets, missing) = super::host::paint()?;
     let layout_us = start.elapsed().as_micros() as u64;
     if let Some(rasterizer) = rasterizer.filter(|_| frame_id != 0) {
-        let revision = super::host::revision();
+        let revision = super::host::paint_revision();
         let reply = Reply::Painted {
             revision,
             loading: super::host::is_loading(),
@@ -560,14 +686,24 @@ fn paint(
             raster_us: 0,
             title: super::host::title(),
         };
-        rasterizer.submit(RasterJob {
+        LAST_PAINT.with(|last| {
+            last.set(Some(LastPaint {
+                revision: super::host::revision(),
+                pictures: crate::media::generation(),
+                viewport: (viewport.width, viewport.height, viewport.scroll_y.to_bits()),
+                width: list.width,
+                content_height: list.content_height,
+                display_items: list.items.len(),
+            }))
+        });
+        rasterizer.submit(Job::Full(RasterJob {
             frame_id,
             list,
             offsets,
             viewport,
             revision,
             layout_us,
-        });
+        }));
         return Ok((reply, Vec::new()));
     }
     let start = std::time::Instant::now();
@@ -578,7 +714,7 @@ fn paint(
     let pixels = image.into_raw();
     Ok((
         Reply::Painted {
-            revision: super::host::revision(),
+            revision: super::host::paint_revision(),
             loading: super::host::is_loading(),
             console: super::console::take(),
             width,
@@ -777,7 +913,7 @@ fn serve_with(
                     let allowed = super::host::take_input_result().unwrap_or(false);
                     Reply::Clicked {
                         errors: errors.to_vec(),
-                        revision: super::host::revision(),
+                        revision: super::host::paint_revision(),
                         default_prevented: !allowed,
                         href: if allowed {
                             link_target(document, target)
@@ -790,7 +926,7 @@ fn serve_with(
                 } else if let Some(target) = input_target.take() {
                     Reply::Input {
                         errors: errors.to_vec(),
-                        revision: super::host::revision(),
+                        revision: super::host::paint_revision(),
                         loading: super::host::is_loading(),
                         console: super::console::take(),
                         default_prevented: super::host::take_input_result() == Some(false),
@@ -877,7 +1013,7 @@ fn serve_with(
                                     if retained {
                                         Reply::Rendered {
                                             frame: Box::new(f),
-                                            revision: super::host::revision(),
+                                            revision: super::host::paint_revision(),
                                             loading: super::host::is_loading(),
                                             console: super::console::take(),
                                         }

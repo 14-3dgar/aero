@@ -34,6 +34,7 @@ mod document;
 mod element;
 pub(super) mod fetch;
 mod forms;
+mod media;
 mod node;
 mod observers;
 mod query;
@@ -56,6 +57,10 @@ thread_local! {
 /// Bitmap bytes held by live canvas contexts.
 pub(super) fn canvas_bitmap_bytes() -> usize {
     canvas::bitmap_bytes_live()
+}
+/// Stops media players and forgets source buffers (a new document starts).
+pub(super) fn reset_media() {
+    media::reset();
 }
 /// Forgets decoded canvas images (a new document starts).
 pub(super) fn reset_canvas_images() {
@@ -168,6 +173,28 @@ impl Ctx<'_> {
             return Ok(None);
         }
         self.node(i).map(Some)
+    }
+    /// The bytes of a Uint8Array argument, borrowed in place: the caller
+    /// must not run script or collect garbage while it holds them.
+    pub fn bytes(&self, i: u32) -> anyhow::Result<&[u8]> {
+        let value = self.arg(i);
+        anyhow::ensure!(value.is_object(), "expected a Uint8Array");
+        let (mut length, mut shared, mut data) = (0usize, false, std::ptr::null_mut());
+        // SAFETY: The array is rooted by the call frame and the slice ends
+        // with the borrow of `self`, inside the native call.
+        unsafe {
+            let object = jsapi::JS_GetObjectAsUint8Array(
+                value.to_object(),
+                &mut length,
+                &mut shared,
+                &mut data,
+            );
+            anyhow::ensure!(!object.is_null(), "expected a Uint8Array");
+            if length == 0 || data.is_null() {
+                return Ok(&[]);
+            }
+            Ok(std::slice::from_raw_parts(data, length))
+        }
     }
     /// A string argument. The bootstrap performs WebIDL conversion first. The
     /// JSON bridge's per-request size limit applies to each string here too.
@@ -881,6 +908,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"scrollOffset", Some(element::scroll_offset), 1),
     (c"imageState", Some(element::image_state), 1),
     (c"hasImages", Some(element::has_images), 1),
+    (c"hasMedia", Some(element::has_media), 1),
     (c"setScrollOffset", Some(element::set_scroll_offset), 4),
     (c"clientRects", Some(element::client_rects), 1),
     (c"elementFromPoint", Some(element::element_from_point), 3),
@@ -964,6 +992,31 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"documentStorage", Some(fetch::document_storage), 1),
     (c"storageWrite", Some(fetch::storage_write), 3),
     (c"fetchTake", Some(fetch::fetch_take), 1),
+    // Media elements and Media Source Extensions (script/bindings/media.rs).
+    (c"mediaCanPlay", Some(media::media_can_play), 2),
+    (c"mediaPlayerUrl", Some(media::media_player_url), 2),
+    (c"mediaPlayerSource", Some(media::media_player_source), 2),
+    (c"mediaPlayerFree", Some(media::media_player_free), 1),
+    (c"mediaPlayerPlay", Some(media::media_player_play), 2),
+    (c"mediaPlayerSeek", Some(media::media_player_seek), 2),
+    (c"mediaPlayerVolume", Some(media::media_player_volume), 3),
+    (c"mediaPlayerRate", Some(media::media_player_rate), 2),
+    (c"mediaPlayerState", Some(media::media_player_state), 1),
+    (c"mediaResized", Some(media::media_resized), 1),
+    (c"mediaSourceNew", Some(media::media_source_new), 1),
+    (c"mediaSourceAppend", Some(media::media_source_append), 2),
+    (c"mediaSourceEvict", Some(media::media_source_evict), 3),
+    (
+        c"mediaSourceBuffered",
+        Some(media::media_source_buffered),
+        2,
+    ),
+    (c"mediaSourceRemove", Some(media::media_source_remove), 3),
+    (c"mediaSourceAbort", Some(media::media_source_abort), 1),
+    (c"mediaSourceSet", Some(media::media_source_set), 3),
+    (c"mediaSourceOffset", Some(media::media_source_offset), 1),
+    (c"mediaSourceEnded", Some(media::media_source_ended), 2),
+    (c"mediaSourceFree", Some(media::media_source_free), 1),
     // Form controls and focus (script/bindings/forms.rs).
     (c"inputType", Some(forms::input_type), 1),
     (c"controlValue", Some(forms::control_value), 1),

@@ -1223,7 +1223,17 @@ impl<'a> Layout<'a> {
         // A canvas's natural size is its bitmap's: the `width` and `height`
         // attributes, 300x150 by default (HTML §4.12.5).
         let canvas = e.local_name() == "canvas";
+        let video = e.local_name() == "video";
         let (iw, ih) = match self.images.get(e.id) {
+            // A video's natural size is its picture's, else its poster's,
+            // else 300x150 (HTML §4.8.9).
+            _ if video => match crate::media::snapshot(e.id) {
+                Some(frame) => (frame.width() as f32, frame.height() as f32),
+                None => match self.images.get(e.id) {
+                    Some(poster) => (poster.width() as f32, poster.height() as f32),
+                    None => (300., 150.),
+                },
+            },
             _ if canvas => {
                 let (w, h) = super::canvas::attribute_size(
                     e.element.attr("width"),
@@ -1261,7 +1271,9 @@ impl<'a> Layout<'a> {
             (Some(w), None) => (w, if ratio > 0. { w / ratio } else { ih }),
             (None, Some(h)) => (h * ratio, h),
             // An SVG with only a viewBox fills the available width (margins aside).
-            (None, None) if cb_width > 0. && !canvas && !self.images.svg_natural_width(e.id) => {
+            (None, None)
+                if cb_width > 0. && !canvas && !video && !self.images.svg_natural_width(e.id) =>
+            {
                 let margins = s.margin[LEFT].resolve(cb_width).unwrap_or(0.)
                     + s.margin[RIGHT].resolve(cb_width).unwrap_or(0.);
                 let w = (cb_width - fh - margins).max(0.);
@@ -1719,7 +1731,8 @@ impl<'a> Layout<'a> {
         let Some(e) = DomElement::new(self.doc, id) else {
             return true;
         };
-        // Drawing changes a canvas without touching its node.
+        // Drawing changes a canvas without touching its node. (A video's
+        // picture size changes touch it; new pictures are swapped in at paint.)
         if e.local_name() == "canvas" {
             return false;
         }
@@ -2105,6 +2118,10 @@ impl<'a> Layout<'a> {
             let image = match self.images.get(e.id) {
                 // A canvas paints its bitmap, once a rendering context drew it.
                 _ if e.local_name() == "canvas" => super::canvas::snapshot(e.id),
+                // A video paints its current picture, else its poster.
+                image if e.local_name() == "video" => {
+                    crate::media::snapshot(e.id).or_else(|| image.cloned())
+                }
                 Some(image) => Some(image.clone()),
                 None => self.images.svg_bitmap(e.id, h.content_width, image_height),
             };
@@ -2967,7 +2984,7 @@ impl<'a> Layout<'a> {
                 || s.height.resolve(0.).is_some()
                 || self.images.get(e.id).is_some()
                 || self.images.svg_size(e.id).is_some()
-                || e.local_name() == "canvas");
+                || matches!(e.local_name(), "canvas" | "video"));
         if !(inline_block || sized_replaced) {
             return Ok(None);
         }

@@ -160,6 +160,8 @@ pub struct Document {
     /// Some HTML `img` element was created in this arena (script then
     /// watches image loads).
     img_elements: bool,
+    /// An HTML video or audio element was created (script watches them).
+    media_elements: bool,
     /// Some `canvas` element was created in this arena (drawing changes how
     /// it paints without touching it).
     canvas_elements: bool,
@@ -1064,6 +1066,7 @@ impl Document {
             form_controls: false,
             base_elements: false,
             img_elements: false,
+            media_elements: false,
             canvas_elements: false,
             ids: Default::default(),
             summaries: Vec::new(),
@@ -1172,6 +1175,12 @@ impl Document {
             && element.name.ns == html5ever::ns!(html)
         {
             self.img_elements = true;
+        }
+        if let NodeKind::Element(element) = &kind
+            && matches!(&*element.name.local, "video" | "audio")
+            && element.name.ns == html5ever::ns!(html)
+        {
+            self.media_elements = true;
         }
         if let NodeKind::Element(element) = &kind
             && &*element.name.local == "canvas"
@@ -1743,6 +1752,11 @@ impl Document {
     /// Whether an HTML `img` element was ever created in this arena.
     pub fn has_img_elements(&self) -> bool {
         self.img_elements
+    }
+
+    /// Whether an HTML `video` or `audio` element was ever created in this arena.
+    pub fn has_media_elements(&self) -> bool {
+        self.media_elements
     }
 
     /// The first HTML element named `local` under `root`, in tree order.

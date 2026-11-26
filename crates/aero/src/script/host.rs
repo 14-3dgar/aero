@@ -257,6 +257,7 @@ impl AgentGuard {
             debug_assert!(agent.is_none(), "one agent per session thread");
             POISONED.with(|poisoned| poisoned.set(false));
             super::bindings::reset_canvas_images();
+            super::bindings::reset_media();
             *agent = Some(Agent::new(document, view, allow_async, limits));
             Ok(Self)
         })
@@ -264,6 +265,8 @@ impl AgentGuard {
 }
 impl Drop for AgentGuard {
     fn drop(&mut self) {
+        // The document's media stops playing with it.
+        super::bindings::reset_media();
         AGENT.with(|slot| {
             let taken = slot.try_borrow_mut().ok().and_then(|mut slot| slot.take());
             if let Some(agent) = taken {
@@ -564,6 +567,12 @@ pub(super) fn mark_parser_progress() {
             }
         }
     });
+}
+
+/// The revision the browser repaints on: the render revision plus the
+/// video pictures decoded since (they change pixels, not the document).
+pub(super) fn paint_revision() -> u64 {
+    revision().wrapping_add(crate::media::generation())
 }
 
 pub(super) fn revision() -> u64 {
