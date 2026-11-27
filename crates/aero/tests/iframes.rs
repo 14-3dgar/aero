@@ -22,7 +22,9 @@ window.addEventListener('message', event => {
   event.source.postMessage({got: event.data, origin: event.origin, fromParent: event.source === parent,
     topIsParent: top === parent, parentDocument, frameElement: frameElement, url: location.href}, '*');
 });
-parent.postMessage('ready', '*');
+let named = 'missing';
+try { named = parent.sibling === parent.frames[1] && parent.sibling.self === parent.frames[1] ? 'sibling' : 'other'; } catch (error) { named = error.name; }
+parent.postMessage('ready:' + named, '*');
 </script>"#;
 
 fn fixture(url: &str) -> Option<Vec<u8>> {
@@ -97,8 +99,8 @@ fn cross_origin_frames(engine: &ScriptEngine) {
         frame.src = 'https://other.test/frame.html';
         addEventListener('message', event => {
           const child = frame.contentWindow;
-          if (event.data === 'ready') {
-            trace.push('ready:' + event.origin + ':' + (event.source === child));
+          if (String(event.data).startsWith('ready')) {
+            trace.push(event.data + ':' + event.origin + ':' + (event.source === child));
             trace.push('contentDocument:' + frame.contentDocument);
             try { child.document; } catch (error) { trace.push('document:' + error.name); }
             try { child.foo = 1; } catch (error) { trace.push('set:' + error.name); }
@@ -116,13 +118,16 @@ fn cross_origin_frames(engine: &ScriptEngine) {
           }
         });
         document.body.append(frame);
+        const sibling = document.createElement('iframe');
+        sibling.name = 'sibling';
+        document.body.append(sibling);
         </script>"#,
     );
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     assert_eq!(
         body_attribute(&result, "data-trace").as_deref(),
         Some(concat!(
-            "ready:https://other.test:true|contentDocument:null|document:SecurityError|set:SecurityError|",
+            "ready:sibling:https://other.test:true|contentDocument:null|document:SecurityError|set:SecurityError|",
             "self:true,top:true,parent:true,length:0,proto:null,same:true|",
             r#"reply:{"got":"hi","origin":"null","fromParent":true,"topIsParent":true,"#,
             r#""parentDocument":"SecurityError","frameElement":null,"url":"https://other.test/frame.html"}:https://other.test|"#,

@@ -24,7 +24,8 @@
   // cross-origin window object of this realm, one per window, that exposes
   // only the cross-origin properties (window, self, frames, location,
   // closed, length, top, parent, opener, postMessage, close, focus, blur and
-  // the child windows by index) and throws a SecurityError for the rest.
+  // the child windows by index and name) and throws a SecurityError for the
+  // rest.
   // Its location only navigates (href setter, replace).
   // Reference: https://html.spec.whatwg.org/#cross-origin-objects.
   realm.origin = () => N.origin();
@@ -33,11 +34,14 @@
     `Blocked a frame with origin "${realm.origin()}" from accessing a cross-origin frame (${typeof key === 'symbol' ? key.toString() : key}).`,
     'SecurityError');
   const crossOriginKeys = ['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
-  const crossOriginObject = (properties, setters, indexed = () => undefined, count = () => 0) => {
+  const crossOriginObject = (properties, setters, indexed = () => undefined, count = () => 0, named = () => undefined) => {
     const own = key => {
       if (Object.hasOwn(properties, key)) return {value: properties[key]()};
       const index = typeof key === 'string' && /^(?:0|[1-9][0-9]*)$/.test(key) ? Number(key) : -1;
       if (index >= 0 && index < count()) return {value: indexed(index)};
+      // Child windows by their browsing context name.
+      const child = typeof key === 'string' ? named(key) : undefined;
+      if (child !== undefined) return {value: child};
       return undefined;
     };
     return new Proxy(Object.create(null), {
@@ -106,7 +110,11 @@
       focus: () => methods.focus, blur: () => methods.blur,
     }, {location: value => { (location ??= crossOriginLocation(record)).href = value; }},
     index => live() ? realm.viewWindow(record.childRecord(index)) : undefined,
-    () => live() ? record.frameCount() : 0);
+    () => live() ? record.frameCount() : 0,
+    name => {
+      const child = live() ? record.childRecordNamed?.(name) : null;
+      return child === null || child === undefined ? undefined : realm.viewWindow(child);
+    });
     crossOriginWindows.set(record, view);
     return view;
   };

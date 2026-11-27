@@ -43,6 +43,14 @@
   // For cross-origin window objects of this window (window.js).
   realm.frameCount = () => N.frameList().length;
   realm.childRecord = index => { const frames = N.frameList(); return index < frames.length ? contentRealm(frames[index]) : null; };
+  realm.childRecordNamed = name => {
+    if (typeof name !== 'string' || name === '') return null;
+    for (const handle of N.frameList()) {
+      const child = contentRealm(handle);
+      if (child !== null && child.global.name === name) return child;
+    }
+    return null;
+  };
   // A discarded realm runs no more callbacks: its timers, animation frames
   // and idle callbacks are cancelled, its posted tasks dropped and new ones
   // never registered (lifecycle.js). The kernel forgets the wrappers of the
