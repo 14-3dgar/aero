@@ -115,6 +115,10 @@ pub(super) struct ViewState {
     /// The inputs of the last stylesheet pass (document version, resource
     /// generation, viewport) and whether a parser stylesheet blocked then.
     style_sync: Option<((u64, u64, u32, u32), bool)>,
+    /// Set once the document could render with a body and no blocking
+    /// stylesheet pending: later parser stylesheets no longer hold back
+    /// painting (only scripts).
+    rendering: bool,
     /// The URL each stylesheet link fired `load`/`error` for (a link fires
     /// again when its URL changes).
     link_events: std::collections::HashMap<crate::dom::NodeId, String>,
@@ -137,8 +141,24 @@ impl ViewState {
             resource_generation: 0,
             fallback_base: None,
             style_sync: None,
+            rendering: false,
             link_events: std::collections::HashMap::new(),
         })
+    }
+
+    /// Whether painting waits for parser-inserted stylesheets still loading
+    /// (render-blocking, as in browsers: no flash of unstyled content).
+    /// Rendering starts for good once the document has a body and nothing
+    /// blocks.
+    pub fn render_blocked(&mut self, has_body: impl FnOnce() -> bool) -> bool {
+        if self.rendering {
+            return false;
+        }
+        let blocking = self.style_sync.is_some_and(|(_, blocking)| blocking);
+        if !blocking && has_body() {
+            self.rendering = true;
+        }
+        blocking
     }
 
     /// The URL the document's subresources resolve against (before any

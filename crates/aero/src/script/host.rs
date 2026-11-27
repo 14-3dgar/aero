@@ -1023,6 +1023,17 @@ impl Agent {
         // `AERO_PAINT_TIMINGS=1`: per-realm layout and display-list copy times.
         static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let timing = *TIMING.get_or_init(|| std::env::var_os("AERO_PAINT_TIMINGS").is_some());
+        if self.render_blocked(realm) {
+            // Nothing of the document shows until its stylesheets are in.
+            let width = self.entry(realm).ok()?.view.borrow().inputs.width;
+            return Some(crate::render::DisplayList {
+                items: Vec::new(),
+                boxes: Vec::new(),
+                content_height: 0.,
+                width,
+                images: Vec::new(),
+            });
+        }
         let start = std::time::Instant::now();
         self.observe(realm, |_, _| ()).ok()?;
         let layout = start.elapsed();
@@ -1053,6 +1064,18 @@ impl Agent {
             }
         }
         Some(list)
+    }
+    /// Whether realm `realm`'s document still waits for render-blocking
+    /// stylesheets before it shows.
+    fn render_blocked(&self, realm: usize) -> bool {
+        let Ok(entry) = self.entry(realm) else {
+            return false;
+        };
+        let document = &entry.document;
+        entry
+            .view
+            .borrow_mut()
+            .render_blocked(|| document.borrow().find_element("body").is_some())
     }
     /// The realm's global (null before it was attached).
     pub(super) fn global(&self, realm: usize) -> *mut JSObject {

@@ -219,3 +219,46 @@ fn leaving_an_unresponsive_page_ends_its_renderer() {
         start.elapsed()
     );
 }
+
+#[test]
+fn pages_stay_blank_until_their_head_stylesheets_load() {
+    // A parser stylesheet still loading blocks rendering: no flash of the
+    // unstyled page (as in browsers).
+    let (release, released) = mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
+    let page = br#"<!doctype html><link rel=stylesheet href="slow.css"><body style="margin:0">
+        <div style="width:50px;height:50px;background:rgb(200,0,0)"></div>"#;
+    let errors = client
+        .open_progressive_with_loader(
+            page.to_vec(),
+            2000,
+            ScriptView {
+                width: 200,
+                height: 100,
+                url: Some("file:///fixture/index.html".into()),
+                ..Default::default()
+            },
+            Box::new(ThreadedResources::new(move |url| {
+                url.ends_with("slow.css").then(|| {
+                    let _ = released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                    b"body { background: rgb(0, 0, 255) }".to_vec()
+                })
+            })),
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    client.advance_with_viewport(0., Some(viewport())).unwrap();
+    let frame = client.paint(viewport()).unwrap();
+    assert_eq!(pixel(&frame, 10, 10), [255, 255, 255]);
+    release.send(()).unwrap();
+    while client.is_loading() {
+        client.advance_with_viewport(0., Some(viewport())).unwrap();
+    }
+    let frame = client.paint(viewport()).unwrap();
+    assert_eq!(pixel(&frame, 10, 10), [200, 0, 0]);
+    assert_eq!(pixel(&frame, 100, 80), [0, 0, 255]);
+}
