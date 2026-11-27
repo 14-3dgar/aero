@@ -254,9 +254,21 @@ impl Fetcher {
             }
             let mut builder = ureq::http::Request::builder()
                 .method(request.method.clone())
-                .uri(current.as_str())
-                .header("Accept", request.accept)
-                .header("Accept-Language", "en-US,en;q=0.9");
+                .uri(current.as_str());
+            // Defaults only where the page set none (a second `Accept` makes
+            // some servers answer 400).
+            let has = |header: &str| {
+                request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(header))
+            };
+            if !has("accept") {
+                builder = builder.header("Accept", request.accept);
+            }
+            if !has("accept-language") {
+                builder = builder.header("Accept-Language", "en-US,en;q=0.9");
+            }
             for (name, value) in &request.headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }
@@ -620,6 +632,7 @@ mod tests {
                         "application/x-www-form-urlencoded".into(),
                     ),
                     ("Cookie".into(), "stolen=1".into()),
+                    ("Accept".into(), "application/json".into()),
                 ],
                 body: b"name=value".to_vec(),
                 script: None,
@@ -634,6 +647,12 @@ mod tests {
         assert!(received.contains("content-type: application/x-www-form-urlencoded"));
         assert!(!received.contains("stolen"), "{received}");
         assert!(received.ends_with("name=value"));
+        // The page's Accept replaces the default one.
+        let accepts: Vec<&str> = received
+            .lines()
+            .filter(|line| line.starts_with("accept:"))
+            .collect();
+        assert_eq!(accepts, ["accept: application/json"], "{received}");
     }
 
     #[test]
