@@ -783,6 +783,16 @@ fn evaluate_turn(
                 drain_dynamic(runtime, global, value, next_source, errors, budget)?;
             }
         }
+        SessionAction::EvaluateIn(sources) => {
+            for (realm, source) in sources {
+                let mut source = Source::inline(source);
+                source.realm = Some(realm);
+                evaluate_source(runtime, global, value, source, errors, budget);
+            }
+            if !turn.loading {
+                drain_dynamic(runtime, global, value, next_source, errors, budget)?;
+            }
+        }
         SessionAction::Query(expression) => {
             anyhow::ensure!(
                 expression.len() <= host::limits().script_bytes,
@@ -1240,6 +1250,9 @@ pub type SessionDriver<'a> = dyn FnMut(&Document, &[String]) -> Result<Option<Se
 
 pub enum SessionAction {
     Evaluate(String),
+    /// Evaluate each source in its realm, in order (input routed into the
+    /// documents of iframes).
+    EvaluateIn(Vec<(usize, String)>),
     Advance(f64),
     /// Evaluate an expression and keep its JSON value (or thrown error) for
     /// `take_query_result` in the next driver call.

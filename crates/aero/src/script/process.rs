@@ -872,7 +872,7 @@ fn serve_with(
         let mut clicked = None;
         // The element under the pointer of an input turn (Some(None): a
         // keyboard event or nothing hit).
-        let mut input_target: Option<Option<crate::dom::NodeId>> = None;
+        let mut input_target: Option<Option<(usize, crate::dom::NodeId)>> = None;
         // Resources can be requested during parsing or later retained turns. The
         // current request id binds each reply; callbacks release transport/DOM
         // borrows before evaluation or loading resumes.
@@ -930,9 +930,10 @@ fn serve_with(
                         loading: super::host::is_loading(),
                         console: super::console::take(),
                         default_prevented: super::host::take_input_result() == Some(false),
-                        cursor: target
-                            .filter(|&node| connected(document, node))
-                            .map_or_else(|| "default".to_owned(), |node| cursor(document, node)),
+                        cursor: target.map_or_else(
+                            || "default".to_owned(),
+                            |(realm, node)| cursor(document, realm, node),
+                        ),
                         clipboard: super::host::take_clipboard(),
                         page: page_state(),
                     }
@@ -1050,7 +1051,7 @@ fn serve_with(
                             continue;
                         }
                         let target = target.unwrap();
-                        let handle = super::host::input_handle(target)?;
+                        let handle = super::host::input_handle(0, target)?;
                         pending.set(Some(id));
                         clicked = Some(target);
                         return Ok(Some(
@@ -1060,11 +1061,11 @@ fn serve_with(
                             .into(),
                         ));
                     }
-                    Command::Input(event) => match input_source(document, &event) {
-                        Ok((source, target)) => {
+                    Command::Input(event) => match input_source(&event) {
+                        Ok((action, target)) => {
                             pending.set(Some(id));
                             input_target = Some(target);
-                            return Ok(Some(source.into()));
+                            return Ok(Some(action));
                         }
                         Err(error) => respond(output, id, Err(error))?,
                     },
@@ -1186,34 +1187,72 @@ fn element_target(
         node = current.parent?;
     }
 }
+/// The realm that receives key events: the one the last press went to
+/// (a pointer press in an iframe focuses its document), and the realm the
+/// pointer was last over (it gets `leave` when the pointer moves to
+/// another document).
+#[derive(Default)]
+struct InputRealms {
+    keys: usize,
+    pointer: usize,
+}
+thread_local! {
+    static INPUT_REALMS: RefCell<InputRealms> = RefCell::new(InputRealms::default());
+}
+
 /// The script that dispatches `event` (`input.js`) and the element under
-/// the pointer, hit-tested in the current layout (the body when nothing is).
+/// the pointer, hit-tested in the current layout through the iframes it
+/// is over (the body when nothing is). Each realm's own input.js runs it,
+/// so a document never dispatches trusted events into another one.
 fn input_source(
-    document: &crate::dom::Document,
     event: &InputEvent,
-) -> Result<(String, Option<crate::dom::NodeId>)> {
+) -> Result<(super::SessionAction, Option<(usize, crate::dom::NodeId)>)> {
     const INPUT: &str = "globalThis[Symbol.for('aero.input')]";
-    let hit = |x: f32, y: f32| -> Result<(u32, Option<crate::dom::NodeId>)> {
+    let alive = |realm: usize| super::host::realm_alive(realm);
+    // Pointer events: the realm hit, plus a leave in the realm the pointer
+    // was over before when it changed.
+    let pointer = |x: f32,
+                   y: f32,
+                   down: bool,
+                   call: &dyn Fn(u32, f32, f32) -> String|
+     -> Result<(super::SessionAction, Option<(usize, crate::dom::NodeId)>)> {
         anyhow::ensure!(x.is_finite() && y.is_finite(), "invalid input point");
-        let target = super::host::hit_test(x, y)?
-            .or_else(|| {
-                document
-                    .find_element("body")
-                    .or_else(|| document.find_element("html"))
-            })
-            .filter(|&node| connected(document, node))
-            .and_then(|node| element_target(document, node));
-        Ok((target.map_or(Ok(0), super::host::input_handle)?, target))
+        let hit = super::host::hit_test_frames(x, y)?;
+        let handle = hit
+            .element
+            .map_or(Ok(0), |node| super::host::input_handle(hit.realm, node))?;
+        let mut sources = Vec::new();
+        INPUT_REALMS.with(|realms| {
+            let mut realms = realms.borrow_mut();
+            if realms.pointer != hit.realm && alive(realms.pointer) {
+                sources.push((
+                    realms.pointer,
+                    format!("{INPUT}.pointer('leave', 0, 0, 0, 0, 0, 0)"),
+                ));
+            }
+            realms.pointer = hit.realm;
+            if down {
+                realms.keys = hit.realm;
+            }
+        });
+        sources.push((hit.realm, call(handle, hit.x, hit.y)));
+        Ok((
+            super::SessionAction::EvaluateIn(sources),
+            hit.element.map(|node| (hit.realm, node)),
+        ))
+    };
+    let keys = |code: String| {
+        let realm = INPUT_REALMS.with(|realms| realms.borrow().keys);
+        let realm = if alive(realm) { realm } else { 0 };
+        (super::SessionAction::EvaluateIn(vec![(realm, code)]), None)
     };
     let text = |value: &str| serde_json::to_string(value).expect("strings serialize");
     Ok(match event {
         InputEvent::PointerMove { x, y, modifiers } => {
-            let (handle, target) = hit(*x, *y)?;
             let bits = modifiers.bits();
-            (
-                format!("{INPUT}.pointer('move', {handle}, {x}, {y}, 0, 0, {bits})"),
-                target,
-            )
+            pointer(*x, *y, false, &|handle, x, y| {
+                format!("{INPUT}.pointer('move', {handle}, {x}, {y}, 0, 0, {bits})")
+            })?
         }
         InputEvent::PointerDown {
             x,
@@ -1229,21 +1268,25 @@ fn input_source(
             clicks,
             modifiers,
         } => {
-            let (handle, target) = hit(*x, *y)?;
-            let kind = if matches!(event, InputEvent::PointerDown { .. }) {
-                "down"
-            } else {
-                "up"
-            };
+            let down = matches!(event, InputEvent::PointerDown { .. });
+            let kind = if down { "down" } else { "up" };
             let bits = modifiers.bits();
+            pointer(*x, *y, down, &|handle, x, y| {
+                format!("{INPUT}.pointer('{kind}', {handle}, {x}, {y}, {button}, {clicks}, {bits})")
+            })?
+        }
+        InputEvent::PointerLeave => {
+            let realm =
+                INPUT_REALMS.with(|realms| std::mem::take(&mut realms.borrow_mut().pointer));
+            let realm = if alive(realm) { realm } else { 0 };
             (
-                format!(
-                    "{INPUT}.pointer('{kind}', {handle}, {x}, {y}, {button}, {clicks}, {bits})"
-                ),
-                target,
+                super::SessionAction::EvaluateIn(vec![(
+                    realm,
+                    format!("{INPUT}.pointer('leave', 0, 0, 0, 0, 0, 0)"),
+                )]),
+                None,
             )
         }
-        InputEvent::PointerLeave => (format!("{INPUT}.pointer('leave', 0, 0, 0, 0, 0, 0)"), None),
         InputEvent::Wheel {
             x,
             y,
@@ -1252,12 +1295,10 @@ fn input_source(
             modifiers,
         } => {
             anyhow::ensure!(dx.is_finite() && dy.is_finite(), "invalid wheel delta");
-            let (handle, target) = hit(*x, *y)?;
             let bits = modifiers.bits();
-            (
-                format!("{INPUT}.wheel({handle}, {x}, {y}, {dx}, {dy}, {bits})"),
-                target,
-            )
+            pointer(*x, *y, false, &|handle, x, y| {
+                format!("{INPUT}.wheel({handle}, {x}, {y}, {dx}, {dy}, {bits})")
+            })?
         }
         InputEvent::KeyDown {
             key,
@@ -1267,38 +1308,36 @@ fn input_source(
             modifiers,
         } => {
             let typed = typed.as_deref().map_or("null".to_owned(), text);
-            (
-                format!(
-                    "{INPUT}.key('down', {}, {}, {typed}, {repeat}, {})",
-                    text(key),
-                    text(code),
-                    modifiers.bits()
-                ),
-                None,
-            )
+            keys(format!(
+                "{INPUT}.key('down', {}, {}, {typed}, {repeat}, {})",
+                text(key),
+                text(code),
+                modifiers.bits()
+            ))
         }
         InputEvent::KeyUp {
             key,
             code,
             modifiers,
-        } => (
-            format!(
-                "{INPUT}.key('up', {}, {}, null, false, {})",
-                text(key),
-                text(code),
-                modifiers.bits()
-            ),
-            None,
-        ),
-        InputEvent::Paste { text: pasted } => (format!("{INPUT}.paste({})", text(pasted)), None),
+        } => keys(format!(
+            "{INPUT}.key('up', {}, {}, null, false, {})",
+            text(key),
+            text(code),
+            modifiers.bits()
+        )),
+        InputEvent::Paste { text: pasted } => keys(format!("{INPUT}.paste({})", text(pasted))),
     })
 }
 
 /// The cursor over element `node`: its computed CSS `cursor`, where `auto`
 /// shows a pointing hand over links and a text cursor over text fields.
-fn cursor(document: &crate::dom::Document, node: crate::dom::NodeId) -> String {
-    match super::host::computed_cursor(node) {
+fn cursor(document: &crate::dom::Document, realm: usize, node: crate::dom::NodeId) -> String {
+    match super::host::computed_cursor(realm, node) {
         Some(keyword) if !keyword.is_empty() && keyword != "auto" => keyword,
+        // `auto` in a child document: its links and fields are not looked
+        // up (only the top-level document is at hand here).
+        _ if realm != 0 => "default".to_owned(),
+        _ if !connected(document, node) => "default".to_owned(),
         _ => auto_cursor(document, node).to_owned(),
     }
 }

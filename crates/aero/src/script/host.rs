@@ -544,21 +544,75 @@ pub(super) fn paint() -> anyhow::Result<(
     })
 }
 
-/// The computed `cursor` keyword of an element of the top-level document.
-pub(super) fn computed_cursor(node: NodeId) -> Option<String> {
-    with_agent(|agent| agent.observe(0, |_, snapshot| snapshot.resolved(node, "", "cursor"))).ok()
+/// The computed `cursor` keyword of an element of realm `realm`'s document.
+pub(super) fn computed_cursor(realm: usize, node: NodeId) -> Option<String> {
+    with_agent(|agent| agent.observe(realm, |_, snapshot| snapshot.resolved(node, "", "cursor")))
+        .ok()
 }
 
-/// The node of the top-level document under viewport point (`x`, `y`).
-pub(super) fn hit_test(x: f32, y: f32) -> anyhow::Result<Option<NodeId>> {
+/// Where a pointer at top-level viewport point (`x`, `y`) lands: the
+/// innermost browsing context whose iframe content box holds it (child
+/// documents paint unscrolled at their iframe's content box), the element
+/// hit there (the body, else the root element, when nothing is) and the
+/// point in that document's viewport.
+pub(super) fn realm_alive(realm: usize) -> bool {
+    with_agent(|agent| Ok(agent.entry(realm).is_ok())).unwrap_or(false)
+}
+pub(super) struct PointerHit {
+    pub realm: usize,
+    pub element: Option<NodeId>,
+    pub x: f32,
+    pub y: f32,
+}
+pub(super) fn hit_test_frames(x: f32, y: f32) -> anyhow::Result<PointerHit> {
     with_agent(|agent| {
-        let (scroll, height) = {
-            let view = agent.top().view.borrow();
-            (view.inputs.scroll_y, view.inputs.height as f32)
-        };
-        agent.observe(0, |document, snapshot| {
-            snapshot.node_at(document, x, y, scroll, height)
-        })
+        let (mut realm, mut x, mut y) = (0, x, y);
+        loop {
+            let (scroll, height) = {
+                let view = agent.entry(realm)?.view.borrow();
+                (view.inputs.scroll_y, view.inputs.height as f32)
+            };
+            let hit = agent.observe(realm, |document, snapshot| {
+                snapshot.node_at(document, x, y, scroll, height)
+            })?;
+            let document = Rc::clone(&agent.entry(realm)?.document);
+            let element = {
+                let document = document.borrow();
+                let mut node = hit;
+                while let Some(id) = node
+                    && !matches!(document.node(id).kind, NodeKind::Element(_))
+                {
+                    node = document.node(id).parent;
+                }
+                node.filter(|&id| document.is_connected(id)).or_else(|| {
+                    document
+                        .find_element("body")
+                        .or_else(|| document.find_element("html"))
+                })
+            };
+            if let Some(frame) = element
+                && let Some(child) = agent.frames.get(&frame).map(|frame| frame.realm)
+                && agent.entry(child).is_ok()
+                && let Some(content) =
+                    agent.observe(realm, |_, snapshot| snapshot.content_box(frame))?
+            {
+                let (local_x, local_y) = (x - content.x, y - (content.y - scroll));
+                if local_x >= 0.
+                    && local_y >= 0.
+                    && local_x < content.width
+                    && local_y < content.height
+                {
+                    (realm, x, y) = (child, local_x, local_y);
+                    continue;
+                }
+            }
+            return Ok(PointerHit {
+                realm,
+                element,
+                x,
+                y,
+            });
+        }
     })
 }
 
@@ -624,7 +678,7 @@ pub(super) fn revision() -> u64 {
     })
 }
 
-pub(super) fn input_handle(node: NodeId) -> anyhow::Result<u32> {
+pub(super) fn input_handle(realm: usize, node: NodeId) -> anyhow::Result<u32> {
     AGENT.with(|slot| {
         let mut slot = slot
             .try_borrow_mut()
@@ -633,7 +687,7 @@ pub(super) fn input_handle(node: NodeId) -> anyhow::Result<u32> {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
         anyhow::ensure!(
-            agent.top().document.borrow().get(node).is_some(),
+            agent.entry(realm)?.document.borrow().get(node).is_some(),
             "stale input target"
         );
         agent.input_result = None;

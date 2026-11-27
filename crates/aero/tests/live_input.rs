@@ -558,3 +558,54 @@ fn sliders_follow_the_pointer_and_arrow_keys() {
     );
     client.close().unwrap();
 }
+
+#[test]
+fn pointer_and_key_input_reach_the_documents_of_iframes() {
+    // The child document gets the events at its own coordinates and the
+    // focus for keys; the parent sees neither, and gets them back once the
+    // pointer presses outside the frame.
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0 }
+        iframe { position: absolute; left: 50px; top: 40px; width: 200px; height: 100px; border: 0 }
+        #outside { position: absolute; left: 300px; top: 40px; width: 60px; height: 20px; margin: 0 }</style>
+        <iframe srcdoc="<style>body { margin: 0 } #check { position: absolute; left: 10px; top: 10px; width: 20px; height: 20px; margin: 0 }
+          #field { position: absolute; left: 10px; top: 50px; width: 100px; height: 20px; margin: 0 }</style>
+          <input id=check type=checkbox><input id=field>
+          <script>window.log = []; for (const type of ['pointerenter', 'click', 'pointerleave'])
+            addEventListener(type, e => log.push(e.type + ':' + (e.target.id || e.target.nodeName) + ':' + e.clientX + ',' + e.clientY + ':' + e.isTrusted), true);</script>"></iframe>
+        <input id=outside><script>
+          window.log = [];
+          for (const type of ['click', 'keydown']) addEventListener(type, e => log.push(e.type + ':' + (e.target.id || e.target.nodeName)), true);
+        </script>"#,
+    );
+    advance(&mut client);
+    click(&mut client, 50. + 15., 40. + 15.);
+    check(&mut client, "log.length === 0");
+    check(
+        &mut client,
+        "frames[0].document.getElementById('check').checked",
+    );
+    check(
+        &mut client,
+        "frames[0].log.filter(entry => entry.startsWith('click')).join() === 'click:check:15,15:true'",
+    );
+    click(&mut client, 50. + 20., 40. + 60.);
+    key(&mut client, "a", Some("a"), NONE);
+    check(
+        &mut client,
+        "frames[0].document.getElementById('field').value === 'a'",
+    );
+    check(&mut client, "log.length === 0");
+    click(&mut client, 310., 50.);
+    key(&mut client, "b", Some("b"), NONE);
+    check(
+        &mut client,
+        "outside.value === 'b' && log.join() === 'click:outside,keydown:outside'",
+    );
+    // Leaving the frame for the parent fires pointerleave in the child.
+    check(
+        &mut client,
+        "frames[0].log.at(-1).startsWith('pointerleave')",
+    );
+    client.close().unwrap();
+}
