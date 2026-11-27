@@ -227,14 +227,11 @@ pub fn web_face(family: &str, weight: u16, italic: bool) -> Option<FontId> {
                 let subset_penalty = if f.covers_basic_latin() { 0 } else { 1 };
                 style_penalty + u32::from(distance) * 2 + subset_penalty
             })
-            .map(|f| {
-                // A weight range (variable font): the instance at the requested weight.
-                if f.weight.0 < f.weight.1 {
-                    variation_instance(f.id, weight.clamp(f.weight.0, f.weight.1))
-                } else {
-                    f.id
-                }
-            })
+            // A variable font is used at the requested weight clamped to the
+            // face's `font-weight` (CSS Fonts 4 §5.2), a single value included:
+            // Google Fonts serves one variable file for every weight it lists.
+            // Static fonts have no `wght` axis and stay as they are.
+            .map(|f| variation_instance(f.id, weight.clamp(f.weight.0, f.weight.1)))
     })
 }
 
@@ -1484,6 +1481,35 @@ mod tests {
             out[entry + 16..entry + 20].copy_from_slice(checksum);
         }
         out
+    }
+
+    #[test]
+    fn single_weight_faces_of_a_variable_font_use_their_weight() {
+        // Google Fonts lists one face per weight, all with the same variable file.
+        let paths = [
+            "/usr/share/fonts/inter/InterVariable.ttf",
+            "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+        ];
+        let Some(data) = paths.iter().find_map(|path| std::fs::read(path).ok()) else {
+            eprintln!("no variable font installed");
+            return;
+        };
+        let id = register_font_data(&data).expect("the font decodes");
+        let face = |weight| WebFace {
+            family: "Var".into(),
+            weight: (weight, weight),
+            italic: false,
+            unicode_range: vec![],
+            id,
+        };
+        set_web_faces(vec![face(400), face(700)]);
+        let regular = web_face("Var", 400, false).expect("a face");
+        let bold = web_face("Var", 700, false).expect("a face");
+        assert_ne!(regular, bold);
+        assert_eq!(bold, variation_instance(id, 700));
+        let width = |id| shape("Me at the zoo", Face::Web(id), 20.).width;
+        assert!(width(bold) > width(regular));
+        set_web_faces(Vec::new());
     }
 
     #[test]
