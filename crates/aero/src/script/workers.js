@@ -213,9 +213,11 @@
     realm.workerClose = () => {
       if (closing) return;
       closing = true;
-      // Tasks already queued are dropped with the realm's other callbacks.
+      // Tasks already queued are dropped with the realm's other callbacks;
+      // the realm and its document go once its code returned.
       postTask(POSTED_MESSAGE_SOURCE, () => {});
       discardRealm(realm.index);
+      N.workerClosed();
     };
     realm.workerStart = (worker, parentRecord, name, source, url) => {
       owner = worker; ownerRealm = parentRecord; workerName = name; workerURL = url;

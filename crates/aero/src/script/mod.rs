@@ -1199,6 +1199,7 @@ fn run_task(
         host::update_rendering();
     }
     event_loop::end_task();
+    browsing_context::discard_closed_workers(runtime.cx());
     sweep_wrappers(runtime, global);
 }
 

@@ -872,6 +872,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"frameList", Some(agent::frame_list), 0),
     (c"takeAdopted", Some(agent::take_adopted), 0),
     (c"takeDiscarded", Some(agent::take_discarded), 0),
+    (c"workerClosed", Some(agent::worker_closed), 0),
     (c"sweepGroups", Some(agent::sweep_groups), 0),
     (c"releaseHandle", Some(agent::release_handle), 1),
     (c"sweepCollect", Some(sweep_collect), 0),

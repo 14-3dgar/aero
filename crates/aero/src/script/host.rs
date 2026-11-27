@@ -1934,6 +1934,15 @@ impl Agent {
                         .collect::<Vec<_>>()
                 ));
             }
+            "observersLive" => {
+                // Observers that still observe a node of some document: the
+                // others only had registrations in discarded documents.
+                let mut observers =
+                    self.each_document(|document| document.observers.observers().collect())?;
+                observers.sort_unstable();
+                observers.dedup();
+                return Ok(json!(observers));
+            }
             "observerDisconnect" => {
                 let observer = request.number(0)?;
                 self.each_document(|document| {

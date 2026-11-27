@@ -51,6 +51,15 @@
     }
     return null;
   };
+  // The kernel holds every observing MutationObserver (observers.js) until
+  // it disconnects; those whose registrations were all in discarded
+  // documents observe nothing any more and would keep their realms alive.
+  const forgetDeadObservers = () => {
+    const objects = K.observers.objects;
+    if (objects.size === 0) return;
+    const live = new Set(call('observersLive'));
+    for (const identity of [...objects.keys()]) if (!live.has(identity)) objects.delete(identity);
+  };
   // A discarded realm runs no more callbacks: its timers, animation frames
   // and idle callbacks are cancelled, its posted tasks dropped and new ones
   // never registered (lifecycle.js). The kernel forgets the wrappers of the
@@ -67,7 +76,14 @@
       else if (entry.kind === FRAME) N.frameCancel(id);
       else if (entry.kind === IDLE) N.idleCancel(id);
     }
+    // Blob URLs die with the document that made them (File API, "unloading
+    // document cleanup steps").
+    for (const url of record.blobURLs ?? []) {
+      K.stores.get('blob')?.delete(url);
+      K.stores.get('mediaSource')?.delete(url);
+    }
     K.realms[index] = undefined;
+    forgetDeadObservers();
   };
   // Named access on the Window: window[name] (and a bare `name`) is the
   // first child window in tree order whose name is `name`, else the first

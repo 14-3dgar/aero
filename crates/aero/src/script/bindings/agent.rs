@@ -36,6 +36,14 @@ native!(frame_load_queued, false, realm, |ctx| {
     entry.frame_loads = entry.frame_loads.saturating_add_signed(delta as isize);
     Ok(())
 });
+// `workerClosed()`: the calling worker realm closed; it is discarded once
+// its code returned (browsing_context::discard_closed_workers).
+native!(worker_closed, false, realm, |ctx| {
+    if ctx.agent.entry(ctx.realm)?.worker {
+        crate::script::browsing_context::worker_closed(ctx.realm);
+    }
+    Ok(())
+});
 // `isWorker()`: the calling realm is a dedicated worker's global scope.
 native!(is_worker, false, realm, |ctx| Ok(ctx
     .agent

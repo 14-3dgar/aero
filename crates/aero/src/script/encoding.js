@@ -280,6 +280,8 @@
       let urls = blobURLs.get('blob');
       if (urls === undefined) blobURLs.set('blob', urls = new Map());
       urls.set(url, blob);
+      // Revoked when this realm's document goes (iframe.js discardRealm).
+      (realm.blobURLs ??= new Set()).add(url);
       return url;
     }, writable: true, enumerable: true, configurable: true},
     revokeObjectURL: {value: function revokeObjectURL(url) { blobURLs.get('blob')?.delete(String(url)); }, writable: true, enumerable: true, configurable: true},

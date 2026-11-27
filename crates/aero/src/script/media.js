@@ -947,6 +947,7 @@
           let urls = K.stores.get('mediaSource');
           if (urls === undefined) K.stores.set('mediaSource', urls = new Map());
           urls.set(url, object);
+          (realm.blobURLs ??= new Set()).add(url);
           return url;
         }
         return Reflect.apply(blobObjectURL, this, arguments);

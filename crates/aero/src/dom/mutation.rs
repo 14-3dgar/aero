@@ -141,6 +141,15 @@ impl MutationObservers {
         }
         named
     }
+    /// Every observer with a registration (transient ones included) or
+    /// queued records in this document.
+    pub fn observers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.registrations
+            .values()
+            .flatten()
+            .map(|registration| registration.observer)
+            .chain(self.records.keys().copied())
+    }
     /// Whether some registration (transient ones included) targets `node`.
     pub fn observes(&self, node: NodeId) -> bool {
         self.count > 0 && self.registrations.contains_key(&node)

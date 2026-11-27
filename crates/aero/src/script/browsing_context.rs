@@ -342,6 +342,9 @@ struct State {
     requests: VecDeque<Request>,
     discarded: Vec<usize>,
     discarded_frames: Vec<NodeId>,
+    /// Worker realms that closed (`close()`, `terminate()`), discarded at
+    /// the next update: their own code may still be running.
+    closed_workers: Vec<usize>,
 }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 
@@ -608,6 +611,20 @@ fn discard_realm(cx: &mut JSContext, realm: usize) -> bool {
             return false;
         }
     }
+    // Its dedicated workers go with it.
+    let workers: Vec<usize> = with_agent(|agent| {
+        Ok(agent
+            .realms()
+            .filter(|(_, entry)| entry.worker && entry.parent == Some(realm))
+            .map(|(index, _)| index)
+            .collect())
+    })
+    .unwrap_or_default();
+    for worker in workers {
+        if !discard_worker(cx, worker) {
+            return false;
+        }
+    }
     with_state(|state| {
         state.loads.retain(|load| load.loader.realm != realm);
         state.discarded.push(realm);
@@ -617,6 +634,42 @@ fn discard_realm(cx: &mut JSContext, realm: usize) -> bool {
         agent.remove_document(realm);
         Ok(())
     });
+    true
+}
+
+/// Discards the realm of a dedicated worker (closed, or its owner went):
+/// its document, then the owner's records of it. False when the VM was
+/// terminated.
+fn discard_worker(cx: &mut JSContext, realm: usize) -> bool {
+    let owner = with_agent(|agent| {
+        Ok(agent
+            .entry(realm)
+            .ok()
+            .filter(|entry| entry.worker)
+            .and_then(|entry| entry.parent))
+    })
+    .ok()
+    .flatten();
+    let Some(owner) = owner else {
+        return true;
+    };
+    discard_realm(cx, realm) && frames_hook(cx, owner, &format!("discarded({realm})"))
+}
+
+/// Queues the discard of a worker realm that closed (`workerClosed`).
+pub(super) fn worker_closed(realm: usize) {
+    with_state(|state| state.closed_workers.push(realm));
+}
+
+/// Discards the worker realms that closed since the last call (between
+/// tasks and before browsing context updates). False when the VM was
+/// terminated.
+pub(super) fn discard_closed_workers(cx: &mut JSContext) -> bool {
+    for worker in with_state(|state| std::mem::take(&mut state.closed_workers)) {
+        if !discard_worker(cx, worker) {
+            return false;
+        }
+    }
     true
 }
 
@@ -685,6 +738,9 @@ pub(super) fn update(cx: &mut JSContext) -> bool {
         Ok(changes)
     })
     .unwrap_or_default();
+    if !discard_closed_workers(cx) {
+        return false;
+    }
     for change in changes {
         let ok = match change {
             Change::Create(frame, parent) => create(cx, frame, parent),
