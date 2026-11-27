@@ -668,6 +668,9 @@ impl<'a> Layout<'a> {
         {
             Display::None => {}
             Display::Contents if depth < MAX_DEPTH => self.flat_children(child, out, depth + 1),
+            Display::Inline if depth < MAX_DEPTH && self.splits_around_blocks(child, depth) => {
+                self.flat_children(child, out, depth + 1)
+            }
             _ => out.push(Flow::Box(child)),
         };
         let s = self.style(b);
@@ -705,6 +708,57 @@ impl<'a> Layout<'a> {
         if let Some(after) = self.pseudo_box(b.element, PseudoElement::After) {
             push_box(after, out);
         }
+    }
+
+    /// An inline box that holds in-flow blocks and draws nothing of its own
+    /// (no border, padding, margin, background, offset or effect): it is
+    /// split around its blocks (CSS 2 §9.2.1.1) into empty anonymous pieces
+    /// that margins collapse through, so it lays out as its contents.
+    /// Links keep their own path, which carries their target.
+    fn splits_around_blocks(&self, b: BoxRef<'a>, depth: usize) -> bool {
+        if b.pseudo.is_some()
+            || depth >= MAX_DEPTH
+            || matches!(
+                b.local_name(),
+                "a" | "img"
+                    | "video"
+                    | "canvas"
+                    | "iframe"
+                    | "embed"
+                    | "object"
+                    | "input"
+                    | "select"
+                    | "textarea"
+                    | "button"
+                    | "br"
+            )
+        {
+            return false;
+        }
+        let s = self.style(b);
+        // Resolved against a nonzero width, so percentages count.
+        let plain = s.position == aero_style::Position::Static
+            && s.border_width.iter().all(|w| *w == 0.)
+            && s.padding.iter().all(|p| lp(*p, 100.) == 0.)
+            && s.margin.iter().all(|m| m.resolve(100.) == Some(0.))
+            && s.background_color.a == 0
+            && s.background_image.is_empty()
+            && s.opacity == 1.
+            && s.transform.is_empty()
+            && s.filter.is_empty()
+            && s.outline_width == 0.
+            && matches!(
+                s.vertical_align,
+                aero_style::ComputedVerticalAlign::Keyword(
+                    aero_style::VerticalAlignKeyword::Baseline
+                )
+            );
+        if !plain {
+            return false;
+        }
+        let mut children = Vec::new();
+        self.flat_children(b, &mut children, depth + 1);
+        children.iter().any(|&f| self.is_in_flow_block(f))
     }
 
     fn is_in_flow_block(&self, flow: Flow<'a>) -> bool {
@@ -6468,6 +6522,22 @@ mod cache_tests {
             json.contains(
                 r#"{"Rect":{"rect":{"x":0.0,"y":19.600000381469727,"width":800.0,"height":10.0}"#
             ),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn margins_collapse_through_plain_inlines_around_blocks() {
+        // A bare custom element around a block: the block's margins collapse
+        // with its parent's and next sibling's (as in Chrome), not stack.
+        let html = br#"<!doctype html><body style="margin: 0; font: 16px/20px sans-serif">
+            <div style="background: rgb(0, 0, 255)"><x-root><section style="margin: 30px 0 40px">s</section></x-root>
+            <footer style="margin-top: 65px">f</footer></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(
+            json.contains(r#"{"Rect":{"rect":{"x":0.0,"y":30.0,"width":800.0,"height":105.0},"color":[0,0,255,255]}"#),
             "{json}"
         );
     }
