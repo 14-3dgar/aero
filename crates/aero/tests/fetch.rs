@@ -196,6 +196,25 @@ fn text_and_json(engine: &ScriptEngine) {
         ),
         "30|42|TypeError|TypeError"
     );
+    // A clone made after `body` was looked at reads its own stream: peeking
+    // at a clone's first chunk leaves the original readable (and a locked
+    // body cannot be cloned).
+    assert_eq!(
+        log(
+            engine,
+            "const response = await fetch('data/value.json');\
+             const looked = typeof response.body.getReader;\
+             const peek = response.clone().body.getReader();\
+             const first = await peek.read();\
+             await peek.cancel();\
+             const reader = response.body.getReader();\
+             const own = await reader.read();\
+             let locked;\
+             try { response.clone(); } catch (error) { locked = error.constructor.name; }\
+             done([looked, first.value.byteLength, own.value.byteLength, locked].join('|'));"
+        ),
+        "function|30|30|TypeError"
+    );
 }
 
 fn headers_requests_and_responses(engine: &ScriptEngine) {

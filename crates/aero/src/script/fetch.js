@@ -226,6 +226,10 @@
     return bytes;
   });
   const streamUsed = body => body?.stream ? readableStates.get(body.stream).disturbed || readableStates.get(body.stream).reader !== null : false;
+  // "Unusable" (clone refuses): consumed, or its body stream (a stream body,
+  // or the lazy `body` stream of a buffered one) is disturbed or locked.
+  const unusable = state => state.used || streamUsed(state.body) ||
+    (state.stream !== undefined && (readableStates.get(state.stream).disturbed || readableStates.get(state.stream).reader !== null));
   // The consume body algorithm over a Request or Response state.
   // A fetched body stays tied to the fetch's signal until it is read: an
   // abort meanwhile errors it, and reading it rejects with the abort reason.
@@ -378,10 +382,11 @@
     get isHistoryNavigation() { requestState(this); return false; }
     clone() {
       const state = requestState(this);
-      if (state.used) throw new TypeError(`Failed to execute 'clone' on 'Request': the body has already been consumed`);
+      if (unusable(state)) throw new TypeError(`Failed to execute 'clone' on 'Request': the body has already been consumed`);
       const headers = headerStates.get(state.headers);
       const request = Object.create(Request.prototype);
-      requestStates.set(request, {...state, headers: newHeaders(headers.list, headers.guard), body: cloneBody(state.body),
+      // The clone reads its own copy: never the original's lazy body stream.
+      requestStates.set(request, {...state, stream: undefined, headers: newHeaders(headers.list, headers.guard), body: cloneBody(state.body),
         signal: Reflect.apply(abortAny, AbortSignal, [[state.signal]])});
       return request;
     }
@@ -453,10 +458,11 @@
     get headers() { return responseState(this).headers; }
     clone() {
       const state = responseState(this);
-      if (state.used) throw new TypeError(`Failed to execute 'clone' on 'Response': the body has already been consumed`);
+      if (unusable(state)) throw new TypeError(`Failed to execute 'clone' on 'Response': the body has already been consumed`);
       const headers = headerStates.get(state.headers);
       if (state.abort) ++state.abort.readers;
-      return newResponse({...state, headers: newHeaders(headers.list, headers.guard), body: cloneBody(state.body)});
+      // The clone reads its own copy: never the original's lazy body stream.
+      return newResponse({...state, stream: undefined, headers: newHeaders(headers.list, headers.guard), body: cloneBody(state.body)});
     }
   }
   bodyMethods(Response, responseState);
