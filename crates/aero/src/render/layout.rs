@@ -6246,6 +6246,41 @@ mod cache_tests {
     }
 
     #[test]
+    fn spanning_items_do_not_grow_fixed_tracks() {
+        // Primer's `.Layout`: the main column spans a 0px track and a
+        // minmax(0, fixed) track, neither intrinsic, so wide content overflows
+        // the area instead of widening the tracks (CSS Grid §11.5.3).
+        let html = br#"<!doctype html><style>
+            body { margin: 0 }
+            .layout { display: grid; grid-template-columns: auto 0 minmax(0, calc(100% - 216px));
+                      gap: 16px; width: 800px }
+            .side { grid-column: 1; width: 200px }
+            .main { grid-column: 2 / span 2; min-width: 0; background: rgb(0, 128, 0) }
+            .wide { display: inline-block; width: 2000px; height: 10px }
+        </style>
+        <div class="layout"><div class="side"></div><div class="main"><span class="wide"></span></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 1000, 300).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap();
+        fn green_rect(value: &serde_json::Value) -> Option<(f64, f64)> {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.get("color") == Some(&serde_json::json!([0, 128, 0, 255])) {
+                        let rect = map.get("rect")?;
+                        return Some((rect.get("x")?.as_f64()?, rect.get("width")?.as_f64()?));
+                    }
+                    map.values().find_map(green_rect)
+                }
+                serde_json::Value::Array(items) => items.iter().find_map(green_rect),
+                _ => None,
+            }
+        }
+        // Column 1 is 200px; the last track grows from 0 into the free space
+        // (800 - 200 - 2 * 16 = 568), and main covers it, a gap and the 0px track.
+        assert_eq!(green_rect(&json), Some((216., 584.)));
+    }
+
+    #[test]
     fn column_flex_items_shrink_to_the_container_max_height() {
         // A dialog: max-height clamps the auto-height column container and its
         // scrolling body shrinks, keeping the footer inside (CSS Flexbox §9.2).

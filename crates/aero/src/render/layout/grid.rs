@@ -304,47 +304,57 @@ fn size_tracks(
             limit[i] = base[i];
         }
     }
-    // Spanning items (outside flexible tracks) grow their non-fixed tracks evenly.
-    for ((s, e), _, min_c, max_c) in contributions.iter().filter(|c| c.0.1 - c.0.0 > 1) {
-        let range = *s..(*e).min(count);
+    // Spanning items (outside flexible tracks) grow only the tracks of their
+    // span whose sizing function is intrinsic, evenly (§11.5.3): base sizes
+    // of intrinsic minimums (minimum contribution for `auto`, content
+    // contributions for min-/max-content), then limits of intrinsic maximums.
+    // Fixed tracks never grow, so an item spanning only those overflows.
+    for &((s, e), minimum, min_c, max_c) in contributions.iter().filter(|c| c.0.1 - c.0.0 > 1) {
+        let range = s..e.min(count);
         if range.is_empty() || range.clone().any(|i| flex[i] > 0.) {
             continue;
         }
         let span_gaps = gap * (range.len() - 1) as f32;
-        let growable: Vec<usize> = range
-            .clone()
-            .filter(|&i| !matches!(axis.track(i).min, Breadth::Length(_)))
-            .collect();
-        let targets = if growable.is_empty() {
-            range.clone().collect()
-        } else {
-            growable
-        };
-        let have: f32 = range.clone().map(|i| base[i]).sum::<f32>() + span_gaps;
-        if *min_c > have {
-            let extra = (min_c - have) / targets.len() as f32;
-            for &i in &targets {
+        let grow_base = |base: &mut Vec<f32>,
+                         limit: &mut Vec<f32>,
+                         wanted: f32,
+                         pick: fn(Breadth<CLP>) -> bool| {
+            let targets: Vec<usize> = range.clone().filter(|&i| pick(axis.track(i).min)).collect();
+            let have: f32 = range.clone().map(|i| base[i]).sum::<f32>() + span_gaps;
+            if targets.is_empty() || wanted <= have {
+                return;
+            }
+            let extra = (wanted - have) / targets.len() as f32;
+            for i in targets {
                 base[i] += extra;
                 limit[i] = limit[i].max(base[i]);
             }
-        }
-        let have: f32 = range
+        };
+        grow_base(&mut base, &mut limit, minimum, |b| {
+            matches!(b, Breadth::Auto | Breadth::MinContent | Breadth::MaxContent)
+        });
+        grow_base(&mut base, &mut limit, min_c, |b| {
+            matches!(b, Breadth::MinContent | Breadth::MaxContent)
+        });
+        grow_base(&mut base, &mut limit, max_c, |b| {
+            matches!(b, Breadth::MaxContent)
+        });
+        let targets: Vec<usize> = range
             .clone()
-            .map(|i| {
-                if limit[i].is_finite() {
-                    limit[i]
-                } else {
-                    base[i]
-                }
+            .filter(|&i| {
+                let t = axis.track(i);
+                t.fit_content.is_some()
+                    || matches!(
+                        t.max,
+                        Breadth::Auto | Breadth::MinContent | Breadth::MaxContent
+                    )
             })
-            .sum::<f32>()
-            + span_gaps;
-        if *max_c > have {
+            .collect();
+        let have: f32 = range.clone().map(|i| limit[i]).sum::<f32>() + span_gaps;
+        if !targets.is_empty() && max_c > have {
             let extra = (max_c - have) / targets.len() as f32;
-            for &i in &targets {
-                if limit[i].is_finite() {
-                    limit[i] += extra;
-                }
+            for i in targets {
+                limit[i] += extra;
             }
         }
     }
@@ -833,8 +843,7 @@ impl<'a> Layout<'a> {
             stretch_cols,
         );
         let col_offsets =
-            track_offsets(&col_sizes, col_gap, Some(content_width), s.justify_content);
-        let stretch_rows =
+            track_offsets(&col_sizes, col_gap, Some(content_width), s.justify_content);        let stretch_rows =
             definite_height.is_some() && matches!(s.align_content, A::Normal | A::Stretch);
         // The grid area height before row sizing, when it doesn't depend on the items:
         // fixed rows, or the only row of a definite-height grid that stretches it.
