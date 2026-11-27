@@ -20,8 +20,11 @@
     return eventState(event).canceled;
   };
   // Calls from worker realms into this one (the worker's owner).
-  realm.workerMessage = (worker, data, ports) => postTask(POSTED_MESSAGE_SOURCE, () => {
+  // A message is deserialized in the realm that receives it (the worker
+  // cloned it in its own when it posted it).
+  realm.workerMessage = (worker, message, ports) => postTask(POSTED_MESSAGE_SOURCE, () => {
     if (workerState(worker).terminated) return;
+    const data = cloneMessage(message);
     dispatchEventInternal(worker, new MessageEvent('message', {data, ports}), true);
   });
   realm.workerError = (worker, init) => postTask(POSTED_MESSAGE_SOURCE, () => {
@@ -204,8 +207,8 @@
       if (dispatchError(error, filename, lineno, colno) || closing || ownerRealm === null || ownerRealm.discarded) return;
       ownerRealm.workerError(owner, {message: errorMessage(error), filename, lineno, colno});
     };
-    realm.workerDeliver = (data, ports) => postTask(POSTED_MESSAGE_SOURCE, () => {
-      if (!closing) dispatchEventInternal(globalThis, new MessageEvent('message', {data, ports}), true);
+    realm.workerDeliver = (message, ports) => postTask(POSTED_MESSAGE_SOURCE, () => {
+      if (!closing) dispatchEventInternal(globalThis, new MessageEvent('message', {data: cloneMessage(message), ports}), true);
     });
     realm.workerClose = () => {
       if (closing) return;

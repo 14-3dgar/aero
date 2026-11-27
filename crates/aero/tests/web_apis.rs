@@ -67,6 +67,7 @@ fn urls_navigation_storage_and_encoding() {
     import_scripts_over_the_network(&engine);
     websockets(&engine);
     webassembly_promises(&engine);
+    worker_messages_belong_to_the_receiving_realm(&engine);
     dedicated_workers(&engine);
     streams(&engine);
     encoding_base64_and_crypto(&engine);
@@ -791,4 +792,27 @@ fn webassembly_promises(engine: &ScriptEngine) {
         element.attr("data-log"),
         Some("42,42,42,TypeError,CompileError")
     );
+}
+
+/// Worker messages are deserialized in the realm that receives them, so
+/// `instanceof` and prototype checks see that realm's built-ins (Twitch's
+/// player hands buffers from its worker to SourceBuffer.appendBuffer).
+fn worker_messages_belong_to_the_receiving_realm(engine: &ScriptEngine) {
+    let result = run_log(
+        engine,
+        "const source = `onmessage = e => {
+             const d = e.data;
+             postMessage({buffer: new Uint8Array([1, 2, 3]).buffer, view: new Uint16Array(2),
+               seen: [d.buffer instanceof ArrayBuffer, d.view instanceof Float32Array, Object.getPrototypeOf(d) === Object.prototype]});
+           };`;
+         const worker = new Worker(URL.createObjectURL(new Blob([source])));
+         worker.onmessage = e => {
+           const d = e.data;
+           log.push(...d.seen, d.buffer instanceof ArrayBuffer, d.view instanceof Uint16Array,
+             Object.getPrototypeOf(d) === Object.prototype, Array.isArray(d.seen) && d.seen instanceof Array);
+           out();
+         };
+         worker.postMessage({buffer: new ArrayBuffer(4), view: new Float32Array(1)});",
+    );
+    assert_eq!(result, "true,true,true,true,true,true,true");
 }
