@@ -393,6 +393,8 @@ impl Document {
         #[cfg(feature = "script")]
         self.frame_attribute_changed(id, &name);
         #[cfg(feature = "script")]
+        self.image_source_changed(id, &name);
+        #[cfg(feature = "script")]
         if let Some(old) = reaction_old {
             self.record_attribute_reaction(id, &name, None, old, Some(value));
         }

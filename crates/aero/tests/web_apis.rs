@@ -626,6 +626,14 @@ fn image_load_events(engine: &ScriptEngine) {
          document.body.append(good, bad);",
     );
     assert_eq!(result, "load,64,40,true,error,0,true");
+    // An image never inserted (new Image()) loads too.
+    let result = run_log(
+        engine,
+        "const image = new Image();
+         image.onload = () => { log.push('load', image.naturalWidth, image.complete); out(); };
+         image.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAIAAADBrGu+AAAAV0lEQVR4nO3PQQkAMAzAwAqrfyZrIvY4BoEIuMzZ/brhgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAseu6I+gLWOzJlMAAAAAElFTkSuQmCC';",
+    );
+    assert_eq!(result, "load,64,true");
 }
 
 /// `:scope` is the element a query runs on, and `:root` for document queries.

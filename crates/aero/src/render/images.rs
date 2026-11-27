@@ -381,8 +381,7 @@ pub fn load_document_images_for(
     let mut uses: Vec<(NodeId, usize)> = Vec::new();
     let mut urls: HashMap<String, usize> = HashMap::default();
     let mut bytes = Vec::new();
-    let mut pending = vec![doc.root];
-    while let Some(id) = pending.pop() {
+    let mut visit = |id: NodeId| {
         if let Some(e) = DomElement::new(doc, id)
             && e.is_html()
             && let Some(src) = match e.local_name() {
@@ -407,6 +406,10 @@ pub fn load_document_images_for(
                 uses.push((id, index));
             }
         }
+    };
+    let mut pending = vec![doc.root];
+    while let Some(id) = pending.pop() {
+        visit(id);
         let mut child = doc.node(id).last_child;
         while let Some(c) = child {
             pending.push(c);
@@ -416,6 +419,11 @@ pub fn load_document_images_for(
         if let Some(root) = doc.shadow_root(id) {
             pending.push(root);
         }
+    }
+    // Images script loads without rendering them (`new Image()`).
+    #[cfg(feature = "script")]
+    for &id in doc.detached_images() {
+        visit(id);
     }
     let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
     let decoded = load_all_cached(&inputs);

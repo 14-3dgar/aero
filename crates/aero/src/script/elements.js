@@ -540,8 +540,9 @@
   // how that load stands ([url, state, width, height], state 0 no source,
   // 1 loading, 2 loaded, 3 broken). Each rendering step looks at the
   // document's images and fires load or error once per settled URL
-  // (https://html.spec.whatwg.org/#updating-the-image-data, simplified: an
-  // image the page never renders, like a detached new Image(), stays loading).
+  // (https://html.spec.whatwg.org/#updating-the-image-data, simplified).
+  // An image given a source while disconnected (new Image()) loads too: the
+  // arena lists it until its load settles (N.detachedImages).
   const IMG_TAGS = ['img'];
   const imageState = node => N.imageState(htmlHandle(node, IMG_TAGS));
   const imageLoads = new WeakMap();
@@ -552,7 +553,8 @@
       record = {url, settled: false};
       imageLoads.set(node, record);
     }
-    if (record.settled || state === 1 || (state === 0 && !N.hasAttribute(handleOf(node), 'src'))) return;
+    if (record.settled) return true;
+    if (state === 1 || (state === 0 && !N.hasAttribute(handleOf(node), 'src'))) return false;
     record.settled = true;
     postTask(1, () => fireEvent(node, state === 2 ? 'load' : 'error', {bubbles: false, cancelable: false}));
   };
@@ -567,6 +569,9 @@
     for (const handle of N.queryAll(handleOf(document), 'img')) {
       const node = wrap(handle);
       if (kindOf(node).namespace === HTML_NS) checkImage(node);
+    }
+    for (const handle of N.detachedImages(handleOf(document))) {
+      if (N.isConnected(handle) || checkImage(wrap(handle))) N.forgetDetachedImage(handle);
     }
   };
   const imageSize = (node, attribute) => {

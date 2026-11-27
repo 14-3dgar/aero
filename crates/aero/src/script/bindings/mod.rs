@@ -907,6 +907,12 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"scrollMetrics", Some(element::scroll_metrics), 1),
     (c"scrollOffset", Some(element::scroll_offset), 1),
     (c"imageState", Some(element::image_state), 1),
+    (c"detachedImages", Some(element::detached_images), 1),
+    (
+        c"forgetDetachedImage",
+        Some(element::forget_detached_image),
+        1,
+    ),
     (c"hasImages", Some(element::has_images), 1),
     (c"hasMedia", Some(element::has_media), 1),
     (c"setScrollOffset", Some(element::set_scroll_offset), 4),

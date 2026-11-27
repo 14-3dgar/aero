@@ -55,6 +55,10 @@ pub(crate) struct ScriptState {
     pub sheet_text: aero_style::FxHashMap<NodeId, String>,
     /// The arena's iframe elements, for the script host's browsing contexts.
     pub frames: FrameRecords,
+    /// HTML img elements given a source (`src` or `srcset`) while
+    /// disconnected, like `new Image()`: they load as rendered images do
+    /// (layout fetches and decodes them) until script sees the load settle.
+    pub detached_images: Vec<NodeId>,
 }
 
 /// Iframe elements of an arena and whether their browsing contexts must be
@@ -75,6 +79,36 @@ impl Document {
         if !self.script_state.frames.elements.is_empty() {
             self.script_state.frames.dirty = true;
         }
+    }
+
+    /// Records an HTML img element whose `src` or `srcset` changed while it
+    /// is disconnected (see `ScriptState::detached_images`).
+    pub(super) fn image_source_changed(&mut self, node: NodeId, name: &str) {
+        if !matches!(name, "src" | "srcset") || self.in_document(node) {
+            return;
+        }
+        let NodeKind::Element(element) = &self.node(node).kind else {
+            return;
+        };
+        if &*element.name.local != "img" || element.name.ns != html5ever::ns!(html) {
+            return;
+        }
+        let images = &mut self.script_state.detached_images;
+        if !images.contains(&node) {
+            images.push(node);
+        }
+    }
+
+    /// The disconnected img elements whose loads are still watched.
+    pub(crate) fn detached_images(&self) -> &[NodeId] {
+        &self.script_state.detached_images
+    }
+
+    /// Stops loading a disconnected img element (its load settled).
+    pub(crate) fn forget_detached_image(&mut self, node: NodeId) {
+        self.script_state
+            .detached_images
+            .retain(|&image| image != node);
     }
 
     /// Records a `src` or `srcdoc` change of an iframe element.
