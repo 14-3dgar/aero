@@ -6602,6 +6602,28 @@ mod cache_tests {
     }
 
     #[test]
+    fn transformed_content_is_clipped_in_viewport_space() {
+        // A needle rotated about its foot, seen through an overflow: hidden
+        // window: the part inside the window shows (including content at
+        // negative local coordinates), nothing outside it.
+        let html = br#"<!doctype html><body style="margin: 0"><div style="position: relative; width: 738px; height: 78px; margin: 40px 0 0 20px">
+            <div style="position: absolute; left: 0; top: 33px; bottom: 0; right: 0; overflow: hidden">
+            <div style="position: absolute; left: 363px; bottom: -88px; width: 4px; height: 400px; background: rgb(247, 148, 29);
+            transform: rotate(-70deg); transform-origin: 2px 400px"></div></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 300).unwrap();
+        let image = super::super::raster::rasterize(&list, 300, 0.).unwrap();
+        let orange = |x: u32, y: u32| {
+            let p = image.get_pixel(x, y).0;
+            p[0] > 200 && p[1] > 100 && p[2] < 100
+        };
+        // On the needle's line inside the window (pivot 385,206; 70° left).
+        assert!(orange(94, 100) || orange(93, 100) || orange(95, 100));
+        // On the line but below the window.
+        assert!(!orange(282, 168) && !orange(281, 168));
+    }
+
+    #[test]
     fn placeholders_take_their_placeholder_style() {
         // Page `::placeholder` rules color the text; without one the UA
         // gray applies, never the field's own color.

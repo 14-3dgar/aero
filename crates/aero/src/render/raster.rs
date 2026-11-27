@@ -6,11 +6,16 @@ use super::*;
 /// Premultiplied RGBA in 0..1.
 type Pixel = [f32; 4];
 
+/// A transform layer's matrix and the viewport clip it composites through.
+type LayerTransform = ([f32; 6], Rect);
+
 struct Canvas {
     width: usize,
     height: usize,
     /// Pixels, group opacity, and an optional affine transform applied when compositing.
-    layers: Vec<(Vec<Pixel>, f32, Option<[f32; 6]>)>,
+    /// Each layer's pixels, opacity, and for a transform layer its matrix
+    /// and the viewport clip it composites through.
+    layers: Vec<(Vec<Pixel>, f32, Option<LayerTransform>)>,
     /// Filters to apply to each pushed layer, parallel to `layers` (None for the base and other groups).
     filters: Vec<Option<Vec<super::FilterOp>>>,
     /// Painted area of each layer, parallel to `layers`, so filters and compositing
@@ -191,17 +196,21 @@ impl Canvas {
         self.bounds.push(Bounds::EMPTY);
     }
 
-    fn push_transform(&mut self, matrix: [f32; 6]) {
+    /// Opens a layer composited through `matrix` within `clip` (viewport
+    /// coordinates); false when out of layers (the content is then drawn
+    /// untransformed).
+    fn push_transform(&mut self, matrix: [f32; 6], clip: Rect) -> bool {
         if !self.layer_room() {
-            return;
+            return false;
         }
         self.layers.push((
             layer_buffer(self.width * self.height, [0.; 4]),
             1.,
-            Some(matrix),
+            Some((matrix, clip)),
         ));
         self.filters.push(None);
         self.bounds.push(Bounds::EMPTY);
+        true
     }
 
     fn push_filter(&mut self, filters: Vec<super::FilterOp>) {
@@ -236,7 +245,7 @@ impl Canvas {
         &mut self,
         layer: &mut [Pixel],
         opacity: f32,
-        matrix: Option<[f32; 6]>,
+        matrix: Option<LayerTransform>,
         filters: Option<Vec<super::FilterOp>>,
         mut bounds: Bounds,
     ) {
@@ -255,8 +264,8 @@ impl Canvas {
                 layer[y * w + x0..y * w + x1].copy_from_slice(&region[row * rw..(row + 1) * rw]);
             }
         }
-        if let Some(m) = matrix {
-            self.composite_transformed(layer, bounds, m);
+        if let Some((m, clip)) = matrix {
+            self.composite_transformed(layer, bounds, m, clip);
             return;
         }
         let [x0, y0, x1, y1] = bounds.0;
@@ -280,8 +289,9 @@ impl Canvas {
         }
     }
 
-    /// Composites `layer` through `m` by inverse mapping with bilinear sampling.
-    fn composite_transformed(&mut self, layer: &[Pixel], bounds: Bounds, m: [f32; 6]) {
+    /// Composites `layer` through `m` by inverse mapping with bilinear
+    /// sampling, within `clip`.
+    fn composite_transformed(&mut self, layer: &[Pixel], bounds: Bounds, m: [f32; 6], clip: Rect) {
         let det = m[0] * m[3] - m[1] * m[2];
         if det.abs() < 1e-6 {
             return;
@@ -336,6 +346,14 @@ impl Canvas {
             .ceil()
             .max(0.) as usize)
             .min(h);
+        let (min_x, max_x) = (
+            min_x.max(clip.x.round().max(0.) as usize),
+            max_x.min((clip.x + clip.width).round().max(0.) as usize),
+        );
+        let (min_y, max_y) = (
+            min_y.max(clip.y.round().max(0.) as usize),
+            max_y.min((clip.y + clip.height).round().max(0.) as usize),
+        );
         let inv = [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det];
         let sample = |x: i64, y: i64| -> Pixel {
             if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
@@ -1241,6 +1259,153 @@ impl Shifts {
     }
 }
 
+/// How far a transform group's own coordinates move so the part of its
+/// `content` that maps into `clip` through `m` lands in a layer of
+/// `size` (0 on an axis where it already does).
+fn local_origin(m: [f32; 6], clip: Rect, content: Option<Rect>, size: (f32, f32)) -> (f32, f32) {
+    let det = m[0] * m[3] - m[1] * m[2];
+    let Some(content) = content.filter(|_| det.abs() >= 1e-6) else {
+        return (0., 0.);
+    };
+    let inverse = |x: f32, y: f32| {
+        let (px, py) = (x - m[4], y - m[5]);
+        ((m[3] * px - m[2] * py) / det, (m[0] * py - m[1] * px) / det)
+    };
+    let (x1, y1) = (clip.x + clip.width, clip.y + clip.height);
+    let corners = [
+        inverse(clip.x, clip.y),
+        inverse(x1, clip.y),
+        inverse(clip.x, y1),
+        inverse(x1, y1),
+    ];
+    let axis = |pick: fn(&(f32, f32)) -> f32, from: f32, to: f32, size: f32| {
+        let low = corners
+            .iter()
+            .map(pick)
+            .fold(f32::INFINITY, f32::min)
+            .max(from)
+            .floor();
+        let high = corners
+            .iter()
+            .map(pick)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .min(to)
+            .ceil();
+        if high <= low || (low >= 0. && high <= size) {
+            0.
+        } else if low < 0. || high - low > size {
+            low
+        } else {
+            high - size
+        }
+    };
+    (
+        axis(|c| c.0, content.x, content.x + content.width, size.0),
+        axis(|c| c.1, content.y, content.y + content.height, size.1),
+    )
+}
+
+/// The index of the `PopTransform` closing the group whose items start at
+/// `start` (the end of `items` when it is not closed).
+fn group_end(items: &[DisplayItem], start: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, item) in items.iter().enumerate().skip(start) {
+        match item {
+            DisplayItem::PushTransform { .. } => depth += 1,
+            DisplayItem::PopTransform if depth == 0 => return i,
+            DisplayItem::PopTransform => depth -= 1,
+            _ => {}
+        }
+    }
+    items.len()
+}
+
+/// Roughly what a transform group whose items start at `start` paints, in
+/// the coordinates of its items (nested groups mapped through their matrix;
+/// text is overestimated, scrolling inside is ignored).
+fn group_bounds(items: &[DisplayItem], start: usize) -> Option<Rect> {
+    let mut bounds: Option<(f32, f32, f32, f32)> = None;
+    let mut add = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        bounds = Some(match bounds {
+            Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+            None => (x0, y0, x1, y1),
+        });
+    };
+    let mut rect = |r: &Rect| add(r.x, r.y, r.x + r.width, r.y + r.height);
+    let end = group_end(items, start);
+    let mut i = start;
+    while i < end {
+        match &items[i] {
+            DisplayItem::PushTransform { matrix: m } => {
+                if let Some(inner) = group_bounds(items, i + 1) {
+                    let map =
+                        |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                    let (x1, y1) = (inner.x + inner.width, inner.y + inner.height);
+                    let points = [
+                        map(inner.x, inner.y),
+                        map(x1, inner.y),
+                        map(inner.x, y1),
+                        map(x1, y1),
+                    ];
+                    let xs = points.iter().map(|p| p.0);
+                    let ys = points.iter().map(|p| p.1);
+                    rect(&Rect {
+                        x: xs.clone().fold(f32::INFINITY, f32::min),
+                        y: ys.clone().fold(f32::INFINITY, f32::min),
+                        width: xs.clone().fold(f32::NEG_INFINITY, f32::max)
+                            - xs.fold(f32::INFINITY, f32::min),
+                        height: ys.clone().fold(f32::NEG_INFINITY, f32::max)
+                            - ys.fold(f32::INFINITY, f32::min),
+                    });
+                }
+                i = group_end(items, i + 1);
+            }
+            DisplayItem::Rect { rect: r, .. }
+            | DisplayItem::RoundedRect { rect: r, .. }
+            | DisplayItem::Image { rect: r, .. }
+            | DisplayItem::MaskedColor { rect: r, .. }
+            | DisplayItem::BackgroundImage { rect: r, .. }
+            | DisplayItem::LinearGradient { rect: r, .. }
+            | DisplayItem::RoundedBorder { outer: r, .. } => rect(r),
+            DisplayItem::BoxShadow {
+                rect: r,
+                offset,
+                blur,
+                spread,
+                ..
+            } => {
+                let grow = blur + spread.max(0.);
+                rect(&Rect {
+                    x: r.x + offset.0 - grow,
+                    y: r.y + offset.1 - grow,
+                    width: r.width + 2. * grow,
+                    height: r.height + 2. * grow,
+                });
+            }
+            DisplayItem::Text {
+                x,
+                baseline,
+                text,
+                size,
+                ..
+            } => rect(&Rect {
+                x: *x,
+                y: baseline - size * 1.5,
+                width: text.chars().count() as f32 * size,
+                height: size * 2.,
+            }),
+            _ => {}
+        }
+        i += 1;
+    }
+    bounds.map(|(x0, y0, x1, y1)| Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
 /// A transform `matrix` (document coordinates) in viewport coordinates when
 /// content is scrolled by (`x`, `y`): T(-x, -y) · M · T(x, y).
 pub(super) fn to_viewport(matrix: [f32; 6], x: f32, y: f32) -> [f32; 6] {
@@ -1423,7 +1588,9 @@ fn rasterize_band(
     };
     let mut clips = vec![band];
     let mut shifts = Shifts::new(page_scroll);
-    for item in &list.items {
+    // Whether each open transform got its own layer (and shift and clip).
+    let mut transforms: Vec<bool> = Vec::new();
+    for (index, item) in list.items.iter().enumerate() {
         let clip = *clips.last().expect("clip stack never empties");
         let (scroll_x, scroll_y) = shifts.scroll();
         // Band coordinates: the viewport's, moved up by the band's top.
@@ -1452,12 +1619,36 @@ fn rasterize_band(
             | DisplayItem::HitRegion { .. }
             | DisplayItem::BoxFragment { .. } => {}
             DisplayItem::PushOpacity { opacity } => canvas.push_layer(*opacity),
-            DisplayItem::PopOpacity | DisplayItem::PopTransform | DisplayItem::PopFilter => {
-                canvas.pop_layer()
+            DisplayItem::PopOpacity | DisplayItem::PopFilter => canvas.pop_layer(),
+            DisplayItem::PopTransform => {
+                canvas.pop_layer();
+                if transforms.pop() == Some(true) {
+                    shifts.pop();
+                    clips.pop();
+                }
             }
             DisplayItem::PushFilter { filters } => canvas.push_filter(filters.clone()),
             DisplayItem::PushTransform { matrix } => {
-                canvas.push_transform(to_viewport(*matrix, scroll_x, scroll_y));
+                // The content draws in its own coordinates, moved so the part
+                // that can show through the clip lands in the layer; the
+                // clip applies in viewport coordinates when it composites.
+                let m = to_viewport(*matrix, scroll_x, scroll_y);
+                let content = group_bounds(&list.items, index + 1).map(|r| scrolled(&r));
+                let (ox, oy) = local_origin(m, clip, content, (band.width, band.height));
+                let moved = [
+                    m[0],
+                    m[1],
+                    m[2],
+                    m[3],
+                    m[4] + m[0] * ox + m[2] * oy,
+                    m[5] + m[1] * ox + m[3] * oy,
+                ];
+                let pushed = canvas.push_transform(moved, clip);
+                if pushed {
+                    shifts.push((-ox, -oy));
+                    clips.push(band);
+                }
+                transforms.push(pushed);
             }
             DisplayItem::Rect { rect, color } => {
                 let r = clip.intersect(scrolled(rect));
@@ -1685,7 +1876,15 @@ mod tests {
         for i in 0..300 {
             match i % 3 {
                 0 => canvas.push_layer(0.5),
-                1 => canvas.push_transform([1., 0., 0., 1., 0., 0.]),
+                1 => {
+                    let everywhere = Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 8.,
+                        height: 8.,
+                    };
+                    canvas.push_transform([1., 0., 0., 1., 0., 0.], everywhere);
+                }
                 _ => canvas.push_filter(Vec::new()),
             }
             assert!(canvas.layers.len() <= MAX_LAYERS + 1);
