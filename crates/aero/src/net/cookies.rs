@@ -57,6 +57,9 @@ pub struct CookieJar {
     store: Mutex<CookieStore>,
     /// Where persistent cookies are saved after each change.
     file: Option<PathBuf>,
+    /// Held while saving, so concurrent saves do not share the temporary
+    /// file (one's rename would find it gone).
+    saving: Mutex<()>,
 }
 
 impl Default for CookieJar {
@@ -71,6 +74,7 @@ impl CookieJar {
         Self {
             store: Mutex::new(CookieStore::default()),
             file: None,
+            saving: Mutex::new(()),
         }
     }
 
@@ -84,6 +88,7 @@ impl CookieJar {
         Self {
             store: Mutex::new(store),
             file: Some(file.to_owned()),
+            saving: Mutex::new(()),
         }
     }
 
@@ -187,6 +192,7 @@ impl CookieJar {
         let Some(file) = &self.file else {
             return;
         };
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let result = (|| -> Result<()> {
             let mut bytes = Vec::new();
             cookie_store::serde::json::save(&self.lock(), &mut bytes)
@@ -194,7 +200,8 @@ impl CookieJar {
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let temporary = file.with_extension("json.tmp");
+            // Other browser processes may save the same jar.
+            let temporary = file.with_extension(format!("json.{}.tmp", std::process::id()));
             std::fs::write(&temporary, bytes)?;
             std::fs::rename(&temporary, file)?;
             Ok(())
