@@ -55,6 +55,8 @@ pub struct PaintedFrame {
     /// The document's title (empty for off-thread frames: `QueuedPaint`
     /// carries it).
     pub title: String,
+    /// The top-level document's URL (empty for off-thread frames).
+    pub url: String,
 }
 
 /// What `paint_async` reports once layout is done (the pixels follow).
@@ -64,6 +66,7 @@ pub struct QueuedPaint {
     pub missing: Vec<String>,
     pub layout_us: u64,
     pub title: String,
+    pub url: String,
 }
 
 impl ScriptClient {
@@ -103,6 +106,7 @@ impl ScriptClient {
                     layout_us,
                     raster_us,
                     title: String::new(),
+                    url: String::new(),
                 });
             }
         });
@@ -555,6 +559,7 @@ impl ScriptClient {
                     layout_us,
                     raster_us,
                     title,
+                    url,
                     ..
                 },
                 pixels,
@@ -576,6 +581,7 @@ impl ScriptClient {
                     layout_us,
                     raster_us,
                     title,
+                    url,
                 })
             }
             _ => anyhow::bail!("unexpected paint response"),
@@ -601,6 +607,7 @@ impl ScriptClient {
                     bytes: 0,
                     layout_us,
                     title,
+                    url,
                     ..
                 },
                 _,
@@ -610,6 +617,7 @@ impl ScriptClient {
                 missing,
                 layout_us,
                 title,
+                url,
             }),
             _ => anyhow::bail!("unexpected paint response"),
         }

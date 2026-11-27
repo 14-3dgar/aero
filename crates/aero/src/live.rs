@@ -146,6 +146,8 @@ struct Shared {
     /// open document.
     cursor: String,
     title: String,
+    /// The open document's URL as it now is (pushState, fragments).
+    url: String,
     /// Since when the driver has been in a renderer call, and how to end that
     /// renderer.
     busy: Option<(Instant, RendererKiller)>,
@@ -253,6 +255,13 @@ impl LivePage {
         self.shared
             .lock()
             .map(|shared| shared.title.clone())
+            .unwrap_or_default()
+    }
+    /// The open document's current URL (empty until its first paint).
+    pub fn url(&self) -> String {
+        self.shared
+            .lock()
+            .map(|shared| shared.url.clone())
             .unwrap_or_default()
     }
     /// How long the page has kept the driver in one renderer call (a script
@@ -615,6 +624,7 @@ impl Driver {
         self.outbox.publish(|shared| {
             shared.cursor.clear();
             shared.title.clear();
+            shared.url.clear();
         });
         let state = document_state(url.as_deref(), &fetch);
         let loader = self.resource_pool.loader(move |url| fetch(url));
@@ -762,6 +772,7 @@ impl Driver {
                 ));
                 session.inputs_changed = false;
                 self.outbox.update(&frame.title, |shared| &mut shared.title);
+                self.outbox.update(&frame.url, |shared| &mut shared.url);
                 let missing: Vec<String> = frame
                     .missing
                     .iter()

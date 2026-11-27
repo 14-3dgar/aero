@@ -79,6 +79,9 @@ struct Browser {
     retired: Vec<Arc<RenderImage>>,
     status: String,
     title: String,
+    /// The live document's URL as the page last reported it (history
+    /// pushState / replaceState and fragment changes keep the document).
+    page_url: Option<String>,
     /// Scroll offset and document height of the presented frame.
     presented: (f32, f32),
     /// Keyboard focus of the web surface.
@@ -169,6 +172,7 @@ impl Browser {
         }
         self.location = location;
         self.epoch = epoch;
+        self.page_url = None;
         self.document = document;
         self.failed_epoch = None;
         self.failure = None;
@@ -203,6 +207,7 @@ impl Browser {
             Location::File(path, suffix) => {
                 file_document_url(path, suffix).and_then(|url| url::Url::parse(&url).ok())
             }
+            Location::Web(_) if let Some(url) = &self.page_url => url::Url::parse(url).ok(),
             Location::Web(url) => {
                 let fetched = self
                     .document
@@ -297,7 +302,12 @@ impl Browser {
             Page::Static(page) => page.scroll,
             Page::Live(_) => 0.,
         };
-        match self.navigate(self.location.clone(), false) {
+        // The page's current URL (after pushState), not the one it loaded.
+        let location = match (&self.location, &self.page_url) {
+            (Location::Web(_), Some(url)) => Location::Web(url.clone()),
+            (location, _) => location.clone(),
+        };
+        match self.navigate(location, false) {
             Ok(()) => {
                 if let Page::Static(page) = &mut self.page {
                     page.scroll = scroll;
@@ -572,6 +582,10 @@ impl Browser {
             }
         }
         self.title = live.page.title();
+        let url = live.page.url();
+        if !url.is_empty() && self.page_url.as_deref() != Some(url.as_str()) {
+            self.page_url = Some(url);
+        }
         if let Some(frame) = live.page.take_frame()
             && frame.epoch == self.epoch
         {
@@ -1421,6 +1435,7 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         retired: Vec::new(),
                         status: "Loading…".into(),
                         title: String::new(),
+                        page_url: None,
                         presented: (0., 0.),
                         focus: cx.focus_handle(),
                         address_focus: cx.focus_handle(),

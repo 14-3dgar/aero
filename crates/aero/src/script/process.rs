@@ -278,6 +278,10 @@ pub enum Reply {
         /// The document's title (`<title>` text, whitespace collapsed).
         #[serde(default)]
         title: String,
+        /// The top-level document's URL (changes with pushState and
+        /// fragment navigations).
+        #[serde(default)]
+        url: String,
     },
     /// A frame rasterized off the main thread (request id 0, sent between
     /// replies), followed by its RGBA pixels.
@@ -662,6 +666,7 @@ fn paint(
             layout_us: 0,
             raster_us: 0,
             title: super::host::title(),
+            url: super::host::document_url(),
         };
         return Ok((reply, Vec::new()));
     }
@@ -685,6 +690,7 @@ fn paint(
             layout_us,
             raster_us: 0,
             title: super::host::title(),
+            url: super::host::document_url(),
         };
         LAST_PAINT.with(|last| {
             last.set(Some(LastPaint {
@@ -727,6 +733,7 @@ fn paint(
             layout_us,
             raster_us,
             title: super::host::title(),
+            url: super::host::document_url(),
         },
         pixels,
     ))
