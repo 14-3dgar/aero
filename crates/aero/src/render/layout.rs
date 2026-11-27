@@ -6324,6 +6324,28 @@ mod cache_tests {
     }
 
     #[test]
+    fn button_text_collapses_white_space() {
+        // Indented markup inside a button is one line (Chrome's UA sheet
+        // gives buttons `white-space: normal`, unlike select and textarea).
+        let html = b"<!doctype html><body style=margin:0><button>\n        Create\n      </button>";
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let items = serde_json::to_value(&list.items).unwrap();
+        let height = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|item| {
+                let rect = item.get("RoundedRect")?;
+                (rect["color"] == serde_json::json!([239, 239, 239, 255]))
+                    .then(|| rect["rect"]["height"].as_f64().unwrap())
+            })
+            .unwrap_or_else(|| panic!("{items}"));
+        assert!(height < 25., "{height}");
+        assert!(items.to_string().contains(r#""text":"Create""#), "{items}");
+    }
+
+    #[test]
     fn absolute_boxes_with_auto_margins_center_between_their_insets() {
         let html = br#"<!doctype html><style>
             body { margin: 0 }
