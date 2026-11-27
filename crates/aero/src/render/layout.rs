@@ -600,6 +600,16 @@ impl<'a> Layout<'a> {
 
     /// The pseudo-element box of `e`, if one is generated (`content` is not `none`/`normal`).
     fn pseudo_box(&self, e: DomElement<'a>, pseudo: PseudoElement) -> Option<BoxRef<'a>> {
+        // Replaced elements have no ::before/::after boxes; a broken image
+        // is not replaced and keeps them (as in Chrome; CSS 2.1 §12.1).
+        let replaced = match e.local_name() {
+            "img" => self.images.get(e.id).is_some() || self.images.svg_size(e.id).is_some(),
+            "video" | "canvas" | "iframe" | "embed" | "object" => true,
+            _ => false,
+        };
+        if replaced {
+            return None;
+        }
         let style = self.styled.tree.pseudo_styles.get(&(e, pseudo))?;
         let generates = matches!(*style.content, aero_style::Content::Items(_))
             && style.display != Display::None;
@@ -6339,6 +6349,19 @@ mod cache_tests {
             }
         }
         assert_eq!(green_width(&json), Some(400.));
+    }
+
+    #[test]
+    fn replaced_elements_have_no_generated_content() {
+        let html = br#"<!doctype html><style>body { margin: 0 }
+            img { display: flex } img::after { content: "broken " attr(alt); background: rgb(0, 0, 255) }
+            span::after { content: "x"; background: rgb(0, 128, 0) }</style>
+            <img alt="A" width="20" height="10" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='10'/%3E"><span></span>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 400, 300).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(!json.contains("broken"), "{json}");
+        assert!(json.contains(r#""color":[0,128,0,255]"#), "{json}");
     }
 
     #[test]
