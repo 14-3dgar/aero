@@ -6463,6 +6463,30 @@ mod cache_tests {
     }
 
     #[test]
+    fn column_flex_items_keep_their_content_height() {
+        // `min-height: auto` is the content height for items that are not
+        // scroll containers, so they overflow the fixed-height container
+        // instead of shrinking; a scroll container item shrinks (Flexbox §4.5).
+        let html = br#"<!doctype html><style>
+            body { margin: 0 }
+            .c { display: flex; flex-direction: column; height: 100px; overflow: auto }
+            p { margin: 0; height: 60px }
+        </style>
+        <div class="c"><div><p></p></div><div style="overflow: hidden"><p></p></div>
+        <div style="background: rgb(0, 128, 0); height: 10px"></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 400, 300).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        // 60 (kept) + 30 (the scroll container takes the rest) + 10.
+        assert!(
+            json.contains(
+                r#"{"x":0.0,"y":90.0,"width":400.0,"height":10.0},"color":[0,128,0,255]"#
+            ),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn column_flex_items_shrink_to_the_container_max_height() {
         // A dialog: max-height clamps the auto-height column container and its
         // scrolling body shrinks, keeping the footer inside (CSS Flexbox §9.2).

@@ -65,6 +65,12 @@ impl FlexItem<'_> {
     }
 }
 
+/// Whether a box is a scroll container (it has no content-based minimum).
+fn scroll_container(s: &ComputedStyle) -> bool {
+    let scrollable = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+    scrollable(s.overflow_x) || scrollable(s.overflow_y)
+}
+
 fn content_size(s: &ComputedStyle, border_box: f32, frame: f32) -> f32 {
     match s.box_sizing {
         aero_style::BoxSizing::BorderBox => (border_box - frame).max(0.),
@@ -498,6 +504,17 @@ impl<'a> Layout<'a> {
                 };
                 specified_main
                     .map_or(min_content, |sm| sm.min(min_content))
+                    .min(item.max_main)
+            } else if !row && !scroll_container(es) {
+                // A column item's content size suggestion is its content
+                // height at its width (CSS Flexbox §4.5); with no explicit
+                // basis that is the base size just measured.
+                let content = match basis {
+                    None => item.base,
+                    Some(_) => content_main(self, &item)?,
+                };
+                specified_main
+                    .map_or(content, |sm| sm.min(content))
                     .min(item.max_main)
             } else {
                 0.
