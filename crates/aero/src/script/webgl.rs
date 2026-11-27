@@ -163,7 +163,7 @@ macro_rules! gl_ops {
     (@arg u, $v:expr) => { $v as i64 as u32 };
     (@arg i, $v:expr) => { $v as i64 as i32 };
     (@arg f, $v:expr) => { $v as f32 };
-    (@arg b, $v:expr) => { u8::from($v != 0.) };
+    (@arg b, $v:expr) => {{ let value: f64 = $v; u8::from(value != 0. && !value.is_nan()) }};
     (@arg p, $v:expr) => { $v as i64 as isize };
     (@ret $r:ident) => {{ let () = $r; 0. }};
     (@ret $r:ident, b) => { f64::from($r) };

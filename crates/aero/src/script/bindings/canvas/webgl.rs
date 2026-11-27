@@ -130,7 +130,16 @@ webgl_native!(webgl_call, |cx, args| {
     let count = args.call.argc_.saturating_sub(2).min(12);
     let mut values = [0f64; 12];
     for (i, value) in values.iter_mut().enumerate().take(count as usize) {
-        *value = args.num(i as u32 + 2);
+        // Booleans (colorMask, depthMask, vertexAttribPointer's normalized)
+        // and null count as numbers, as WebGL's argument conversion does.
+        let raw = args.value(i as u32 + 2);
+        *value = if raw.is_boolean() {
+            f64::from(u8::from(raw.to_boolean()))
+        } else if raw.is_null() {
+            0.
+        } else {
+            args.num(i as u32 + 2)
+        };
     }
     Ok(DoubleValue(gl::call(id, op, &values[..count as usize])))
 });

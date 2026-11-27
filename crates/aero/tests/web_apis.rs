@@ -866,10 +866,22 @@ fn webgl(engine: &ScriptEngine) {
           log.push(pixel.join(' '), gl.getError(), gl.getUniformLocation(program, 'missing'));
           check(gl.getExtension('OES_vertex_array_object').createVertexArrayOES() instanceof WebGLVertexArrayObjectOES, 'VAO extension');
           check(canvas.getContext('webgl2') === null, 'other version');
+          // Boolean arguments reach GLES as booleans.
+          gl.colorMask(true, false, true, false);
+          gl.depthMask(false);
+          log.push(gl.getParameter(gl.COLOR_WRITEMASK).join(' '), gl.getParameter(gl.DEPTH_WRITEMASK));
+          gl.colorMask(true, true, true, true);
+          gl.clearColor(0.2, 0.4, 0.6, 0.8);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          log.push(pixel.join(' '));
         }
         "#,
     );
-    assert!(log == "none" || log == "0 255 0 255,0,", "{log}");
+    assert!(
+        log == "none" || log == "0 255 0 255,0,,true false true false,false,51 102 153 204",
+        "{log}"
+    );
 }
 
 /// A FormData body goes out as multipart/form-data, with Blob entries as files.
