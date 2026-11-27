@@ -1,4 +1,4 @@
-  // TextEncoder/TextDecoder (UTF-8 only), atob/btoa, crypto
+  // TextEncoder (UTF-8), TextDecoder (UTF-8, UTF-16LE/BE, windows-1252), atob/btoa, crypto
   // (getRandomValues, randomUUID; no SubtleCrypto) and in-memory Blobs with
   // blob: URLs (nothing fetches them yet).
   // References: https://encoding.spec.whatwg.org/#api, https://w3c.github.io/FileAPI/#blob-section,
@@ -42,7 +42,56 @@
       return {read, written};
     }
   }
-  const UTF8_LABELS = ['unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'utf-8', 'utf8', 'x-unicode20utf8'];
+  // Encoding names by label (https://encoding.spec.whatwg.org/#names-and-labels),
+  // for the encodings TextDecoder supports.
+  const ENCODING_LABELS = new Map([
+    ...['unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'utf-8', 'utf8', 'x-unicode20utf8'].map(label => [label, 'utf-8']),
+    ...['csunicode', 'iso-10646-ucs-2', 'ucs-2', 'unicode', 'unicodefeff', 'utf-16', 'utf-16le'].map(label => [label, 'utf-16le']),
+    ...['unicodefffe', 'utf-16be'].map(label => [label, 'utf-16be']),
+    ...['ansi_x3.4-1968', 'ascii', 'cp1252', 'cp819', 'csisolatin1', 'ibm819', 'iso-8859-1', 'iso-ir-100', 'iso8859-1',
+      'iso88591', 'iso_8859-1', 'iso_8859-1:1987', 'l1', 'latin1', 'us-ascii', 'windows-1252', 'x-cp1252'].map(label => [label, 'windows-1252']),
+  ]);
+  // windows-1252 code points of bytes 0x80..0x9F (the rest map to themselves).
+  const WINDOWS_1252 = [0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178];
+  const windows1252Decode = bytes => {
+    const chunks = [];
+    for (let start = 0; start < bytes.length; start += 8192) {
+      const units = Array.from(bytes.subarray(start, start + 8192), byte => byte >= 0x80 && byte < 0xA0 ? WINDOWS_1252[byte - 0x80] : byte);
+      chunks.push(String.fromCharCode.apply(null, units));
+    }
+    return {text: chunks.join(''), consumed: bytes.length};
+  };
+  // The UTF-16 decoder: unpaired surrogates become U+FFFD (a TypeError when
+  // fatal); when streaming, an odd byte or a trailing lead surrogate is left
+  // unconsumed.
+  const utf16Decode = (bytes, fatal, stream, bigEndian) => {
+    const chunks = [], units = [];
+    const flush = () => { chunks.push(String.fromCharCode.apply(null, units)); units.length = 0; };
+    const invalid = () => {
+      if (fatal) throw new TypeError('The encoded data was not valid UTF-16');
+      units.push(0xFFFD);
+    };
+    const unit = index => bigEndian ? bytes[index] << 8 | bytes[index + 1] : bytes[index] | bytes[index + 1] << 8;
+    let index = 0;
+    while (index + 1 < bytes.length) {
+      if (units.length > 8192) flush();
+      const code = unit(index);
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        if (index + 3 >= bytes.length) {
+          if (stream) break;
+          invalid(); index = bytes.length; continue;
+        }
+        const next = unit(index + 2);
+        if (next >= 0xDC00 && next <= 0xDFFF) { units.push(code, next); index += 4; }
+        else { invalid(); index += 2; }
+      } else if (code >= 0xDC00 && code <= 0xDFFF) { invalid(); index += 2; }
+      else { units.push(code); index += 2; }
+    }
+    if (index < bytes.length && !stream) { invalid(); index = bytes.length; }
+    flush();
+    return {text: chunks.join(''), consumed: index};
+  };
   // The [[TypedArrayName]] of a typed array (undefined for anything else).
   const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
   const typedArrayName = value => Reflect.apply(typedArrayTag, value, []);
@@ -55,15 +104,16 @@
     throw new TypeError('decode requires an ArrayBuffer or ArrayBufferView');
   };
   class TextDecoder {
-    #fatal; #ignoreBOM; #pending = null; #bomSeen = false;
+    #encoding; #fatal; #ignoreBOM; #pending = null; #bomSeen = false;
     static #check(object) { if (typeof object !== 'object' || object === null || !(#fatal in object)) throw new TypeError('Illegal invocation'); }
     constructor(label = 'utf-8', options = {}) {
       const name = String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').toLowerCase();
-      if (!UTF8_LABELS.includes(name)) throw new RangeError(`The encoding label '${label}' is not supported`);
+      this.#encoding = ENCODING_LABELS.get(name);
+      if (this.#encoding === undefined) throw new RangeError(`The encoding label '${label}' is not supported`);
       this.#fatal = !!options?.fatal;
       this.#ignoreBOM = !!options?.ignoreBOM;
     }
-    get encoding() { TextDecoder.#check(this); return 'utf-8'; }
+    get encoding() { TextDecoder.#check(this); return this.#encoding; }
     get fatal() { TextDecoder.#check(this); return this.#fatal; }
     get ignoreBOM() { TextDecoder.#check(this); return this.#ignoreBOM; }
     decode(input = undefined, options = {}) {
@@ -76,10 +126,12 @@
         bytes = joined;
         this.#pending = null;
       }
-      let {text, consumed} = utf8Decode(bytes, this.#fatal, stream);
+      let {text, consumed} = this.#encoding === 'utf-8' ? utf8Decode(bytes, this.#fatal, stream)
+        : this.#encoding === 'windows-1252' ? windows1252Decode(bytes)
+        : utf16Decode(bytes, this.#fatal, stream, this.#encoding === 'utf-16be');
       if (consumed < bytes.length) this.#pending = bytes.slice(consumed);
       if (!this.#ignoreBOM && !this.#bomSeen && text.length) {
-        if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+        if (text.charCodeAt(0) === 0xFEFF && this.#encoding !== 'windows-1252') text = text.slice(1);
         this.#bomSeen = true;
       }
       if (!stream) { this.#pending = null; this.#bomSeen = false; }

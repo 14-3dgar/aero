@@ -367,6 +367,13 @@ fn encoding_base64_and_crypto(engine: &ScriptEngine) {
          check(streaming.decode(new Uint8Array([0xE2, 0x82]), {stream: true}) === '' && streaming.decode() === '\\uFFFD', 'flush');
          try { new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([0xFF])); check(false, 'fatal'); } catch (error) { check(error instanceof TypeError, 'fatal TypeError'); }
          try { new TextDecoder('latin2'); check(false, 'label'); } catch (error) { check(error instanceof RangeError, 'RangeError'); }
+         const le = new TextDecoder('utf-16le');
+         check(le.encoding === 'utf-16le' && le.decode(new Uint8Array([0xFF, 0xFE, 0x41, 0, 0x3D, 0xD8, 0x00, 0xDE])) === 'A\\u{1F600}', 'utf-16le');
+         check(new TextDecoder('utf-16be').decode(new Uint8Array([0, 0x41, 0xD8, 0x3D])) === 'A\\uFFFD', 'utf-16be lone lead');
+         const split = new TextDecoder('utf-16');
+         check(split.decode(new Uint8Array([0x41]), {stream: true}) === '' && split.decode(new Uint8Array([0])) === 'A', 'utf-16 stream');
+         const latin = new TextDecoder('latin1');
+         check(latin.encoding === 'windows-1252' && latin.decode(new Uint8Array([0x80, 0xE9, 0x41])) === '\\u20AC\\u00E9A', 'windows-1252');
          try { decoder.decode('text'); check(false, 'source'); } catch (error) { check(error instanceof TypeError, 'source TypeError'); }
          check(btoa('') === '' && btoa('f') === 'Zg==' && btoa('fo') === 'Zm8=' && btoa('foo') === 'Zm9v' && btoa('\\xFF\\xFE') === '//4=', 'btoa');
          check(atob('Zg') === 'f' && atob(' Zm9v\\n') === 'foo' && atob('//4=') === '\\xFF\\xFE' && atob('') === '', 'atob');
