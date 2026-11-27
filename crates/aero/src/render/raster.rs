@@ -129,6 +129,22 @@ impl Canvas {
         dst[3] = a + dst[3] * (1. - a);
     }
 
+    /// Source-over of a premultiplied RGBA pixel at `opacity` (0..1).
+    #[inline]
+    fn blend_premultiplied(&mut self, x: usize, y: usize, pixel: &[u8], opacity: f32) {
+        let a = f32::from(pixel[3]) / 255. * opacity;
+        if a <= 0. {
+            return;
+        }
+        let layer = &mut self.layers.last_mut().expect("base layer").0;
+        self.bounds.last_mut().expect("base layer").add(x, y);
+        let dst = &mut layer[y * self.width + x];
+        for i in 0..3 {
+            dst[i] = f32::from(pixel[i]) / 255. * opacity + dst[i] * (1. - a);
+        }
+        dst[3] = a + dst[3] * (1. - a);
+    }
+
     /// Source-over of `color` on the pixels `[x0, x1) × [y0, y1)` (clamped to the
     /// canvas): the same arithmetic as [`Self::blend`] at full coverage, with the
     /// layer lookup and bounds update done once instead of per pixel.
@@ -1586,9 +1602,18 @@ fn rasterize_band(
                         }
                         for col in 0..bitmap.width {
                             let x = left + col as i32;
-                            if (cx0..cx1).contains(&x) && x >= 0 && (x as usize) < canvas.width {
-                                let coverage =
-                                    f32::from(bitmap.coverage[row * bitmap.width + col]) / 255.;
+                            if !((cx0..cx1).contains(&x) && x >= 0 && (x as usize) < canvas.width) {
+                                continue;
+                            }
+                            let at = row * bitmap.width + col;
+                            if let Some(pixels) = &bitmap.color {
+                                // Color glyphs keep their colors; the text
+                                // color's alpha still fades them.
+                                let opacity = f32::from(color[3]) / 255.;
+                                let pixel = &pixels[at * 4..at * 4 + 4];
+                                canvas.blend_premultiplied(x as usize, y as usize, pixel, opacity);
+                            } else {
+                                let coverage = f32::from(bitmap.coverage[at]) / 255.;
                                 if coverage > 0. {
                                     canvas.blend(x as usize, y as usize, *color, coverage);
                                 }

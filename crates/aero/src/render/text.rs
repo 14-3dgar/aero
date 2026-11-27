@@ -29,6 +29,9 @@ pub struct GlyphBitmap {
     pub width: usize,
     pub height: usize,
     pub coverage: Vec<u8>,
+    /// A color glyph (emoji): premultiplied RGBA rows, painted as they are
+    /// instead of in the text color; `coverage` is then its alpha.
+    pub color: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -487,6 +490,8 @@ struct Registry {
     /// Variation instances by (base font, weight), and the reverse mapping.
     instances: aero_style::FxHashMap<(FontId, u16), FontId>,
     instance_of: HashMap<FontId, (FontId, u16)>,
+    /// The installed color emoji face, once looked up.
+    emoji: Option<Option<FontId>>,
 }
 
 /// Font directories searched for preferred fallback families by file name.
@@ -547,6 +552,7 @@ const ALL_PREFERRED: &[&str] = &[
     "Noto Sans Symbols 2",
     "Noto Sans Math",
     "Noto Emoji",
+    "Noto Color Emoji",
     "Noto Sans Lao",
     "Noto Sans Myanmar",
     "Noto Sans Khmer",
@@ -667,6 +673,7 @@ impl LoadedFont {
             width: 0,
             height: 0,
             coverage: Vec::new(),
+            color: None,
         };
         let mut outline = Outline {
             path: tiny_skia::PathBuilder::new(),
@@ -676,7 +683,7 @@ impl LoadedFont {
             .shaper
             .outline_glyph(ttf_parser::GlyphId(id), &mut outline)
         else {
-            return empty;
+            return self.raster_image(id, size).unwrap_or(empty);
         };
         let Some(path) = outline.path.finish() else {
             return empty;
@@ -700,7 +707,53 @@ impl LoadedFont {
             width: width as usize,
             height: height as usize,
             coverage: mask.data().to_vec(),
+            color: None,
         }
+    }
+
+    /// A glyph stored as a PNG image (`CBDT`, `sbix`: color emoji fonts),
+    /// scaled from the nearest strike to `size` px.
+    fn raster_image(&self, id: u16, size: f32) -> Option<GlyphBitmap> {
+        let ppem = size.round().clamp(1., f32::from(u16::MAX)) as u16;
+        let image = self
+            .shaper
+            .glyph_raster_image(ttf_parser::GlyphId(id), ppem)?;
+        if image.format != ttf_parser::RasterImageFormat::PNG || image.pixels_per_em == 0 {
+            return None;
+        }
+        let mut pixels = image::load_from_memory_with_format(image.data, image::ImageFormat::Png)
+            .ok()?
+            .to_rgba8();
+        // Premultiplied before scaling, so transparent pixels do not darken edges.
+        for pixel in pixels.chunks_exact_mut(4) {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+        let scale = size / f32::from(image.pixels_per_em);
+        let width = (pixels.width() as f32 * scale).round().max(1.) as u32;
+        let height = (pixels.height() as f32 * scale).round().max(1.) as u32;
+        if width > 4096 || height > 4096 {
+            return None;
+        }
+        let scaled = image::imageops::resize(
+            &pixels,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        );
+        let color = scaled.into_raw();
+        // `y` is the image's bottom edge above the baseline.
+        let bottom = f32::from(image.y) * scale;
+        Some(GlyphBitmap {
+            left: (f32::from(image.x) * scale).round() as i32,
+            top: (-bottom).round() as i32 - height as i32,
+            width: width as usize,
+            height: height as usize,
+            coverage: color.chunks_exact(4).map(|pixel| pixel[3]).collect(),
+            color: Some(color),
+        })
     }
 }
 
@@ -718,7 +771,7 @@ pub fn glyph(font_id: FontId, id: u16, size: f32) -> Arc<GlyphBitmap> {
         return hit.clone();
     }
     let bitmap = Arc::new(font(font_id).rasterize(id, size));
-    let bytes = bitmap.coverage.len() + 64;
+    let bytes = bitmap.coverage.len() + bitmap.color.as_ref().map_or(0, Vec::len) + 64;
     // A bitmap larger than a quarter of the budget is not cached.
     if bytes > MAX_BYTES / 4 {
         return bitmap;
@@ -748,6 +801,7 @@ fn registry() -> &'static Mutex<Registry> {
             named: HashMap::new(),
             instances: Default::default(),
             instance_of: HashMap::new(),
+            emoji: None,
         })
     })
 }
@@ -941,7 +995,7 @@ fn script_families(c: char) -> &'static [&'static str] {
         | 0xF900..=0xFAFF
         | 0xFF00..=0xFFEF => &["Noto Sans CJK SC", "Noto Sans SC", "Noto Sans CJK JP"],
         0x2190..=0x2BFF => &["Noto Sans Symbols 2", "Noto Sans Symbols", "Noto Sans Math"],
-        0x1F000..=0x1FAFF => &["Noto Emoji", "Noto Sans Symbols 2", "Noto Color Emoji"],
+        0x1F000..=0x1FAFF => &["Noto Color Emoji", "Noto Emoji", "Noto Sans Symbols 2"],
         _ => &["Noto Sans", "Noto Serif"],
     }
 }
@@ -1008,6 +1062,27 @@ impl Registry {
         found
     }
 
+    /// The color emoji face, when it has `c`.
+    fn emoji_face(&mut self, c: char) -> Option<FontId> {
+        const FAMILIES: [&str; 4] = [
+            "Noto Color Emoji",
+            "Apple Color Emoji",
+            "Segoe UI Emoji",
+            "Twemoji",
+        ];
+        let face = match self.emoji {
+            Some(face) => face,
+            None => {
+                let face = FAMILIES
+                    .iter()
+                    .find_map(|family| self.named_face(family, 400, false));
+                self.emoji = Some(face);
+                face
+            }
+        };
+        face.filter(|&id| has_glyph(self.get(id), c))
+    }
+
     fn covers(&self, id: fontdb::ID, c: char) -> bool {
         self.db
             .as_ref()
@@ -1016,8 +1091,7 @@ impl Registry {
                     ttf_parser::Face::parse(data, index)
                         .ok()
                         .and_then(|f| f.glyph_index(c))
-                        // Bitmap-only color fonts cannot be rasterized yet.
-                        .is_some_and(|g| f_has_outline(data, index, g))
+                        .is_some_and(|g| f_has_drawable(data, index, g))
                 })
             })
             .unwrap_or(false)
@@ -1088,7 +1162,8 @@ impl Registry {
     }
 }
 
-fn f_has_outline(data: &[u8], index: u32, glyph: ttf_parser::GlyphId) -> bool {
+/// Whether the glyph has an outline or a PNG image (color emoji fonts).
+fn f_has_drawable(data: &[u8], index: u32, glyph: ttf_parser::GlyphId) -> bool {
     struct Probe(bool);
     impl ttf_parser::OutlineBuilder for Probe {
         fn move_to(&mut self, _: f32, _: f32) {
@@ -1105,9 +1180,32 @@ fn f_has_outline(data: &[u8], index: u32, glyph: ttf_parser::GlyphId) -> bool {
     let mut probe = Probe(false);
     face.outline_glyph(glyph, &mut probe);
     probe.0
+        || face
+            .glyph_raster_image(glyph, u16::MAX)
+            .is_some_and(|image| image.format == ttf_parser::RasterImageFormat::PNG)
 }
 
 /// Invisible format characters (Unicode Cf): bidi marks, zero-width spaces, soft hyphen, BOM.
+/// Whether `c` (followed by `next`) is shown as an emoji: variation
+/// selector 16 asks for it, 15 asks for text, else the character's default
+/// (Emoji_Presentation; the supplementary emoji blocks taken as a whole).
+fn wants_emoji(c: char, next: Option<char>) -> bool {
+    match next {
+        Some('\u{FE0F}') => return true,
+        Some('\u{FE0E}') => return false,
+        _ => {}
+    }
+    matches!(c as u32,
+        0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE | 0x2614..=0x2615
+        | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA..=0x26AB | 0x26BD..=0x26BE
+        | 0x26C4..=0x26C5 | 0x26CE | 0x26D4 | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD
+        | 0x2705 | 0x270A..=0x270B | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757
+        | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55
+        | 0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x1F1E6..=0x1F1FF | 0x1F201
+        | 0x1F21A | 0x1F22F | 0x1F232..=0x1F236 | 0x1F238..=0x1F23A | 0x1F250..=0x1F251
+        | 0x1F300..=0x1F64F | 0x1F680..=0x1F6FF | 0x1F7E0..=0x1F7FF | 0x1F900..=0x1FAFF)
+}
+
 fn is_format(c: char) -> bool {
     matches!(c as u32, 0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF)
 }
@@ -1140,25 +1238,36 @@ fn itemize(text: &str, face: Face) -> Vec<(FontId, std::ops::Range<usize>)> {
     // Locked only for characters the primary font lacks.
     let mut locked = None;
     let mut runs: Vec<(FontId, std::ops::Range<usize>)> = Vec::new();
-    for (i, c) in text.char_indices() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         let end = i + c.len_utf8();
-        let font =
-            if c.is_whitespace() || c.is_control() || is_format(c) || has_glyph(primary_font, c) {
-                primary
-            } else if is_mark(c) {
-                runs.last().map_or(primary, |r| r.0)
+        let next = chars.peek().map(|&(_, next)| next);
+        let emoji = wants_emoji(c, next)
+            .then(|| {
+                locked
+                    .get_or_insert_with(|| registry().lock().expect("font registry"))
+                    .emoji_face(c)
+            })
+            .flatten();
+        let font = if c.is_whitespace() || c.is_control() || is_format(c) {
+            primary
+        } else if let Some(emoji) = emoji {
+            emoji
+        } else if has_glyph(primary_font, c) {
+            primary
+        } else if is_mark(c) {
+            runs.last().map_or(primary, |r| r.0)
+        } else {
+            let registry = locked.get_or_insert_with(|| registry().lock().expect("font registry"));
+            if let Some(id) = web_siblings(registry, primary)
+                .into_iter()
+                .find(|&id| has_glyph(registry.get(id), c))
+            {
+                id
             } else {
-                let registry =
-                    locked.get_or_insert_with(|| registry().lock().expect("font registry"));
-                if let Some(id) = web_siblings(registry, primary)
-                    .into_iter()
-                    .find(|&id| has_glyph(registry.get(id), c))
-                {
-                    id
-                } else {
-                    registry.fallback(c, serif).unwrap_or(primary)
-                }
-            };
+                registry.fallback(c, serif).unwrap_or(primary)
+            }
+        };
         match runs.last_mut() {
             Some((f, range)) if *f == font || is_mark(c) => range.end = end,
             _ => runs.push((font, i..end)),
@@ -1424,5 +1533,30 @@ mod tests {
         if !has_fallback {
             eprintln!("no CJK fallback font installed; glyphs render as .notdef");
         }
+    }
+
+    #[test]
+    fn emoji_use_the_color_emoji_font_when_installed() {
+        assert!(wants_emoji('😀', None));
+        assert!(wants_emoji('❤', Some('\u{FE0F}')));
+        assert!(!wants_emoji('❤', None));
+        assert!(!wants_emoji('✅', Some('\u{FE0E}')));
+        // The primary font has a text heart; VS16 asks for the emoji one.
+        let text_heart = shape("❤", Face::Sans, 20.);
+        assert_eq!(text_heart.glyphs[0].font, Face::Sans.font_id());
+        let emoji = shape("a😀❤\u{FE0F}", Face::Sans, 20.);
+        let face = registry().lock().expect("font registry").emoji_face('😀');
+        let Some(face) = face else {
+            eprintln!("no color emoji font installed");
+            return;
+        };
+        assert_eq!(emoji.glyphs[0].font, Face::Sans.font_id());
+        assert!(emoji.glyphs[1..].iter().all(|g| g.font == face));
+        let bitmap = glyph(face, emoji.glyphs[1].id, 20.);
+        let pixels = bitmap.color.as_ref().expect("a color glyph");
+        assert_eq!(pixels.len(), bitmap.width * bitmap.height * 4);
+        // About one em square, standing on the baseline.
+        assert!((16..=26).contains(&bitmap.width), "{}", bitmap.width);
+        assert!(bitmap.top < -10 && bitmap.top + (bitmap.height as i32) > 0);
     }
 }
