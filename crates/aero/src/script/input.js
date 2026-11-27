@@ -15,7 +15,8 @@
   const buttonBit = button => button === 1 ? 4 : button === 2 ? 2 : 1 << button;
   // `origin`: the element last pressed, where scrolling keys start when no
   // element has focus.
-  const pointerState = {hover: 0, pressed: 0, origin: 0, buttons: 0, x: 0, y: 0, mouseSuppressed: false};
+  const pointerState = {hover: 0, pressed: 0, origin: 0, buttons: 0, x: 0, y: 0, mouseSuppressed: false,
+    slider: 0, sliderStart: ''};
   const topDocument = () => handleOf(document);
   const trusted = (target, event) => dispatchEventInternal(target, event, true);
   const connectedElement = handle => handle !== 0 && N.isConnected(handle) && kindOf(wrap(handle)).type === 1;
@@ -122,7 +123,9 @@
     hoverTo(target, x, y, bits);
     if (type === 'move') {
       firePointer('pointermove', target, x, y, bits, -1);
-      return pointerState.mouseSuppressed ? true : fireMouse('mousemove', target, x, y, bits, 0);
+      const allowed = pointerState.mouseSuppressed ? true : fireMouse('mousemove', target, x, y, bits, 0);
+      if (pointerState.slider !== 0 && isSlider(pointerState.slider)) slideTo(pointerState.slider, x);
+      return allowed;
     }
     const bit = buttonBit(button);
     if (type === 'down') {
@@ -139,6 +142,11 @@
         pointerState.pressed = pointerState.origin = target;
         N.setPointerState(topDocument(), target, target);
         if (allowed) focusForPointer(target);
+        if (allowed && isSlider(target)) {
+          pointerState.slider = target;
+          pointerState.sliderStart = wrap(target).value;
+          slideTo(target, x);
+        }
       } else if (button === 2 && allowed) {
         allowed = fireClick('contextmenu', target, x, y, bits, button, 0);
       }
@@ -150,6 +158,10 @@
     if (!pointerState.mouseSuppressed) allowed = fireMouse('mouseup', target, x, y, bits, button, null, clicks) && allowed;
     if (last) pointerState.mouseSuppressed = false;
     if (button === 0) {
+      const slider = pointerState.slider;
+      pointerState.slider = 0;
+      if (slider !== 0 && isSlider(slider) && wrap(slider).value !== pointerState.sliderStart)
+        trusted(wrap(slider), new Event('change', {bubbles: true}));
       const pressed = pointerState.pressed;
       pointerState.pressed = 0;
       N.setPointerState(topDocument(), target, null);
@@ -288,6 +300,41 @@
     }
     return true;
   };
+  // Sliders: pressing or dragging puts the thumb under the pointer and
+  // arrow keys step it. Each change fires input; change follows on release
+  // (at once for keys), as in browsers.
+  const isSlider = handle => connectedElement(handle) && isHTML(wrap(handle), 'input')
+    && N.inputType(handle) === 'range' && !actuallyDisabled(handle, kindOf(wrap(handle)));
+  const sliderBounds = node => {
+    const min = parseFloat(node.min), max = parseFloat(node.max);
+    const lo = Number.isFinite(min) ? min : 0;
+    return [lo, Math.max(lo, Number.isFinite(max) ? max : 100)];
+  };
+  const setSlider = (handle, value) => {
+    const node = wrap(handle), before = node.value;
+    node.value = String(value);
+    if (node.value === before) return false;
+    trusted(node, new Event('input', {bubbles: true, composed: true}));
+    return true;
+  };
+  const slideTo = (handle, x) => {
+    const node = wrap(handle), rect = node.getBoundingClientRect(), [lo, hi] = sliderBounds(node);
+    const thumb = Math.min(16, rect.width);
+    const fraction = rect.width > thumb
+      ? Math.min(1, Math.max(0, (x - rect.left - thumb / 2) / (rect.width - thumb))) : 0;
+    setSlider(handle, lo + fraction * (hi - lo));
+  };
+  const sliderKey = (handle, key) => {
+    const node = wrap(handle), [lo, hi] = sliderBounds(node);
+    const parsed = parseFloat(node.step);
+    const step = parsed > 0 ? parsed : node.step.trim().toLowerCase() === 'any' ? (hi - lo) / 100 : 1;
+    const value = Number(node.value);
+    const next = {ArrowRight: value + step, ArrowUp: value + step, ArrowLeft: value - step, ArrowDown: value - step,
+      PageUp: value + (hi - lo) / 10, PageDown: value - (hi - lo) / 10, Home: lo, End: hi}[key];
+    if (next === undefined) return false;
+    if (setSlider(handle, next)) trusted(node, new Event('change', {bubbles: true}));
+    return true;
+  };
   // Implicit submission: Enter in an input submits its form through the
   // form's default button (clicking it), or directly when it has none.
   const submitImplicitly = handle => {
@@ -380,6 +427,7 @@
       return true;
     }
     if (focused !== null && isHTML(wrap(focused), 'select') && selectKey(focused, keyValue)) return true;
+    if (focused !== null && isSlider(focused) && sliderKey(focused, keyValue)) return true;
     if (focused !== null && keyValue === 'Enter' && activatesOn(focused, 'Enter')) {
       fireClick('click', focused, 0, 0, 0, 0, 0);
       return true;

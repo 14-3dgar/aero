@@ -2133,7 +2133,13 @@ impl<'a> Layout<'a> {
             let (_, widget_height) = self.widget_size(e, widget);
             let height = definite_height.unwrap_or(widget_height);
             cursor = content_top + height;
-            if !matches!(widget, widgets::Widget::Check { .. }) {
+            if matches!(widget, widgets::Widget::Range(_)) {
+                // Sliders sit on their bottom border edge (as in Chrome).
+                let bottom =
+                    content_top + height + lp(s.padding[BOTTOM], cb_width) + s.border_width[BOTTOM];
+                first_baseline = Some(bottom);
+                last_baseline = Some(bottom);
+            } else if !matches!(widget, widgets::Widget::Check { .. }) {
                 // Controls align on their text baseline (first line for textareas).
                 let (ascent, descent) = Face::for_style(s).metrics(s.font_size);
                 let line = if matches!(widget, widgets::Widget::TextArea { .. }) {
@@ -6401,6 +6407,21 @@ mod cache_tests {
             json.contains(r#"{"Rect":{"rect":{"x":0.0,"y":68.0,"width":800.0,"height":10.0}"#),
             "{json}"
         );
+    }
+
+    #[test]
+    fn range_inputs_paint_a_slider() {
+        // Chrome's 129×16 slider: the thumb at the value's position, the
+        // track filled in the accent color up to it; no text field.
+        let html = br#"<!doctype html><body style="margin: 0"><input type=range value=0 min=0 max=10 style="margin: 0">"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(
+            json.contains(r#"{"rect":{"x":0.0,"y":0.0,"width":16.0,"height":16.0},"radii":[[8.0,8.0],[8.0,8.0],[8.0,8.0],[8.0,8.0]],"color":[0,117,255,255]}"#),
+            "{json}"
+        );
+        assert!(!json.contains(r#""color":[255,255,255,255]"#), "{json}");
     }
 
     #[test]

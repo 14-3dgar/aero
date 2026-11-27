@@ -16,6 +16,8 @@ pub(super) enum Widget {
         radio: bool,
     },
     Select(String),
+    /// A slider, with its value's position between min and max (0 to 1).
+    Range(f32),
     TextArea {
         text: String,
         selection: Option<Selection>,
@@ -102,6 +104,16 @@ impl<'a> Layout<'a> {
                     }
                     InputType::Button => Widget::Button(attr("value").unwrap_or_default()),
                     InputType::File => Widget::Button("Choose File".into()),
+                    InputType::Range => {
+                        let (min, max, _) = self.doc.range_bounds(e.id);
+                        let value = self.doc.input_value(e.id).parse::<f64>().unwrap_or(min);
+                        let fraction = if max > min {
+                            ((value - min) / (max - min)).clamp(0., 1.)
+                        } else {
+                            0.
+                        };
+                        Widget::Range(fraction as f32)
+                    }
                     _ => {
                         let value = self.doc.input_value(e.id);
                         if value.is_empty() {
@@ -159,6 +171,8 @@ impl<'a> Layout<'a> {
             Widget::Text { .. } => (number("size", 20.) * average_char_width(s), line),
             Widget::Button(label) => (text_width(label, face, s.font_size), line),
             Widget::Check { .. } => (13., 13.),
+            // Chrome's default slider.
+            Widget::Range(_) => (129., 16.),
             Widget::Select(text) => {
                 // Width of the widest option keeps the control stable when the selection changes.
                 let widest = {
@@ -320,6 +334,55 @@ impl<'a> Layout<'a> {
                     centered_baseline,
                     color,
                 );
+            }
+            Widget::Range(fraction) => {
+                // A track, filled in the accent color up to the thumb, and a
+                // round thumb (Chrome's look).
+                let accent = [0, 117, 255, 255];
+                let thumb = 16f32.min(content.height).min(content.width);
+                let track_h = 8f32.min(content.height);
+                let center_y = content.y + content.height / 2.;
+                let track = Rect {
+                    x: content.x,
+                    y: center_y - track_h / 2.,
+                    width: content.width,
+                    height: track_h,
+                };
+                let thumb_x = content.x + (content.width - thumb) * fraction;
+                let radius = [(track_h / 2., track_h / 2.); 4];
+                self.items.push(DisplayItem::RoundedRect {
+                    rect: track,
+                    radii: radius,
+                    color: [178, 178, 178, 255],
+                });
+                self.items.push(DisplayItem::RoundedRect {
+                    rect: Rect {
+                        x: track.x + 1.,
+                        y: track.y + 1.,
+                        width: (track.width - 2.).max(0.),
+                        height: (track.height - 2.).max(0.),
+                    },
+                    radii: [(track_h / 2. - 1., track_h / 2. - 1.); 4],
+                    color: [239, 239, 239, 255],
+                });
+                self.items.push(DisplayItem::RoundedRect {
+                    rect: Rect {
+                        width: (thumb_x + thumb / 2. - track.x).max(0.),
+                        ..track
+                    },
+                    radii: radius,
+                    color: accent,
+                });
+                self.items.push(DisplayItem::RoundedRect {
+                    rect: Rect {
+                        x: thumb_x,
+                        y: center_y - thumb / 2.,
+                        width: thumb,
+                        height: thumb,
+                    },
+                    radii: [(thumb / 2., thumb / 2.); 4],
+                    color: accent,
+                });
             }
             Widget::Check { checked, radio } => {
                 if *checked {

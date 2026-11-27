@@ -97,6 +97,7 @@ input[type=checkbox i], input[type=radio i] {
   box-sizing: border-box; width: 13px; height: 13px; padding: 0; margin: 3px 3px 3px 4px; background-color: white;
 }
 input[type=radio i] { border-radius: 50%; }
+input[type=range i] { border: 0; padding: 0; margin: 2px; background-color: transparent; color: #101010; cursor: default; }
 input[type=hidden i] { display: none; }
 input::placeholder, textarea::placeholder { color: #757575; }
 input, select, button, textarea { font-size: 13.333px; font-family: sans-serif; white-space: pre; }

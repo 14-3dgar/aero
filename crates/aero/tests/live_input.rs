@@ -500,3 +500,61 @@ fn scroll_containers_scroll_paint_and_hit_test_their_content() {
     check(&mut client, "list.scrollTop === 150 && scrollY === 0");
     client.close().unwrap();
 }
+
+#[test]
+fn sliders_follow_the_pointer_and_arrow_keys() {
+    // The thumb (16px) travels over the 100px between its half-widths.
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0 }
+        #r { position: absolute; left: 10px; top: 10px; width: 116px; height: 16px; margin: 0 }</style>
+        <input id=r type=range><script>
+          window.log = [];
+          for (const type of ['input', 'change'])
+            r.addEventListener(type, e => log.push(e.type + ':' + r.value + (e.isTrusted ? '' : ':untrusted')));
+        </script>"#,
+    );
+    let at = |x: f32| (x, 18.);
+    let (x, y) = at(10. + 8. + 25.);
+    send(
+        &mut client,
+        InputEvent::PointerDown {
+            x,
+            y,
+            button: 0,
+            clicks: 1,
+            modifiers: NONE,
+        },
+    );
+    let (x, y) = at(10. + 8. + 75.);
+    send(
+        &mut client,
+        InputEvent::PointerMove {
+            x,
+            y,
+            modifiers: NONE,
+        },
+    );
+    // Dragging past the end clamps to the maximum.
+    send(
+        &mut client,
+        InputEvent::PointerUp {
+            x: 300.,
+            y,
+            button: 0,
+            clicks: 1,
+            modifiers: NONE,
+        },
+    );
+    check(&mut client, "log.join() === 'input:25,input:75,change:75'");
+    check(
+        &mut client,
+        "(log.length = 0, document.activeElement === r)",
+    );
+    key(&mut client, "ArrowRight", None, NONE);
+    key(&mut client, "Home", None, NONE);
+    check(
+        &mut client,
+        "log.join() === 'input:76,change:76,input:0,change:0'",
+    );
+    client.close().unwrap();
+}
