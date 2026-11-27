@@ -97,6 +97,9 @@ input[type=checkbox i], input[type=radio i] {
   box-sizing: border-box; width: 13px; height: 13px; padding: 0; margin: 3px 3px 3px 4px; background-color: white;
 }
 input[type=radio i] { border-radius: 50%; }
+progress { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em; box-sizing: border-box; }
+meter { display: inline-block; width: 5em; height: 1em; vertical-align: -0.2em; box-sizing: border-box; }
+input[type=color i] { width: 50px; height: 27px; box-sizing: border-box; border: 1px solid #767676; padding: 1px 2px; background-color: #efefef; cursor: default; }
 input[type=range i] { border: 0; padding: 0; margin: 2px; background-color: transparent; color: #101010; cursor: default; }
 input[type=hidden i] { display: none; }
 input::placeholder, textarea::placeholder { color: #757575; }

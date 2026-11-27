@@ -18,10 +18,66 @@ pub(super) enum Widget {
     Select(String),
     /// A slider, with its value's position between min and max (0 to 1).
     Range(f32),
+    /// A progress bar: how far along (0 to 1), none when indeterminate.
+    Progress(Option<f32>),
+    /// A meter: its value's position (0 to 1) and the color of its region.
+    Meter(f32, [u8; 4]),
+    /// A color well showing its value.
+    Color([u8; 4]),
     TextArea {
         text: String,
         selection: Option<Selection>,
     },
+}
+
+/// An attribute's value as a floating-point number.
+fn number_attr(e: BoxRef<'_>, name: &str) -> Option<f64> {
+    e.attr(name)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// A meter's position and the color of the region its value is in
+/// (HTML §4.10.14; Chrome's green, yellow and red).
+fn meter(e: BoxRef<'_>) -> Widget {
+    let min = number_attr(e, "min").unwrap_or(0.);
+    let max = number_attr(e, "max").unwrap_or(1.).max(min);
+    let value = number_attr(e, "value").unwrap_or(0.).clamp(min, max);
+    let low = number_attr(e, "low").unwrap_or(min).clamp(min, max);
+    let high = number_attr(e, "high").unwrap_or(max).clamp(low, max);
+    let optimum = number_attr(e, "optimum")
+        .unwrap_or((min + max) / 2.)
+        .clamp(min, max);
+    const OPTIMUM: [u8; 4] = [16, 124, 16, 255];
+    const SUBOPTIMAL: [u8; 4] = [255, 185, 0, 255];
+    const EVEN_LESS_GOOD: [u8; 4] = [216, 59, 1, 255];
+    let color = if optimum < low {
+        if value <= low {
+            OPTIMUM
+        } else if value <= high {
+            SUBOPTIMAL
+        } else {
+            EVEN_LESS_GOOD
+        }
+    } else if optimum > high {
+        if value >= high {
+            OPTIMUM
+        } else if value >= low {
+            SUBOPTIMAL
+        } else {
+            EVEN_LESS_GOOD
+        }
+    } else if (low..=high).contains(&value) {
+        OPTIMUM
+    } else {
+        SUBOPTIMAL
+    };
+    let fraction = if max > min {
+        (value - min) / (max - min)
+    } else {
+        0.
+    };
+    Widget::Meter(fraction as f32, color)
 }
 
 /// The selection of a focused text control, as byte offsets into its shown
@@ -114,6 +170,13 @@ impl<'a> Layout<'a> {
                         };
                         Widget::Range(fraction as f32)
                     }
+                    InputType::Color => {
+                        let value = self.doc.input_value(e.id);
+                        let channel = |i: usize| {
+                            u8::from_str_radix(value.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0)
+                        };
+                        Widget::Color([channel(1), channel(3), channel(5), 255])
+                    }
                     _ => {
                         let value = self.doc.input_value(e.id);
                         if value.is_empty() {
@@ -137,6 +200,13 @@ impl<'a> Layout<'a> {
                     }
                 })
             }
+            "progress" => {
+                // HTML §4.10.13: a valid `value` makes it determinate.
+                let max = number_attr(e, "max").filter(|max| *max > 0.).unwrap_or(1.);
+                let value = number_attr(e, "value").map(|v| (v.max(0.) / max).min(1.) as f32);
+                Some(Widget::Progress(value))
+            }
+            "meter" => Some(meter(e)),
             "select" => {
                 let options = self.doc.select_options(e.id);
                 let shown = self
@@ -173,6 +243,10 @@ impl<'a> Layout<'a> {
             Widget::Check { .. } => (13., 13.),
             // Chrome's default slider.
             Widget::Range(_) => (129., 16.),
+            // The UA sheet sizes these in ems; these are its values at 16px.
+            Widget::Progress(_) => (10. * s.font_size, s.font_size),
+            Widget::Meter(..) => (5. * s.font_size, s.font_size),
+            Widget::Color(_) => (44., 23.),
             Widget::Select(text) => {
                 // Width of the widest option keeps the control stable when the selection changes.
                 let widest = {
@@ -197,6 +271,49 @@ impl<'a> Layout<'a> {
                 number("rows", 2.) * line,
             ),
         }
+    }
+
+    /// The 8px rounded track of a progress bar or meter, centered in
+    /// `content`: a 1px `border` around Chrome's light gray.
+    fn bar_track(&mut self, content: Rect, border: [u8; 4]) -> Rect {
+        let height = 8f32.min(content.height);
+        let track = Rect {
+            y: content.y + (content.height - height) / 2.,
+            height,
+            ..content
+        };
+        self.rounded_frame(track, border, [239, 239, 239, 255]);
+        track
+    }
+
+    /// The part of a bar's `track` up to `fraction`, framed by `border`.
+    fn bar_fill(&mut self, track: Rect, fraction: f32, border: [u8; 4], fill: [u8; 4]) {
+        let width = track.width * fraction.clamp(0., 1.);
+        if width > 0. {
+            self.rounded_frame(Rect { width, ..track }, border, fill);
+        }
+    }
+
+    /// A rounded box (fully rounded ends) with a 1px border.
+    fn rounded_frame(&mut self, rect: Rect, border: [u8; 4], fill: [u8; 4]) {
+        let r = (rect.height / 2.).min(rect.width / 2.);
+        self.items.push(DisplayItem::RoundedRect {
+            rect,
+            radii: [(r, r); 4],
+            color: border,
+        });
+        let inner = Rect {
+            x: rect.x + 1.,
+            y: rect.y + 1.,
+            width: (rect.width - 2.).max(0.),
+            height: (rect.height - 2.).max(0.),
+        };
+        let r = (r - 1.).max(0.);
+        self.items.push(DisplayItem::RoundedRect {
+            rect: inner,
+            radii: [(r, r); 4],
+            color: fill,
+        });
     }
 
     /// A text caret at `x` across `line`.
@@ -335,6 +452,38 @@ impl<'a> Layout<'a> {
                     color,
                 );
             }
+            Widget::Progress(value) => {
+                let track = self.bar_track(content, [178, 178, 178, 255]);
+                if let Some(value) = value {
+                    self.bar_fill(track, *value, [59, 117, 186, 255], [0, 117, 255, 255]);
+                }
+            }
+            Widget::Meter(value, color) => {
+                let track = self.bar_track(content, [203, 203, 203, 255]);
+                self.bar_fill(track, *value, [203, 203, 203, 255], *color);
+            }
+            Widget::Color(value) => {
+                // A bordered swatch inside the button-like well.
+                let swatch = Rect {
+                    x: content.x + 2.,
+                    y: content.y + 4.,
+                    width: (content.width - 4.).max(0.),
+                    height: (content.height - 8.).max(0.),
+                };
+                self.items.push(DisplayItem::Rect {
+                    rect: swatch,
+                    color: [119, 119, 119, 255],
+                });
+                self.items.push(DisplayItem::Rect {
+                    rect: Rect {
+                        x: swatch.x + 1.,
+                        y: swatch.y + 1.,
+                        width: (swatch.width - 2.).max(0.),
+                        height: (swatch.height - 2.).max(0.),
+                    },
+                    color: *value,
+                });
+            }
             Widget::Range(fraction) => {
                 // A track, filled in the accent color up to the thumb, and a
                 // round thumb (Chrome's look).
@@ -350,21 +499,7 @@ impl<'a> Layout<'a> {
                 };
                 let thumb_x = content.x + (content.width - thumb) * fraction;
                 let radius = [(track_h / 2., track_h / 2.); 4];
-                self.items.push(DisplayItem::RoundedRect {
-                    rect: track,
-                    radii: radius,
-                    color: [178, 178, 178, 255],
-                });
-                self.items.push(DisplayItem::RoundedRect {
-                    rect: Rect {
-                        x: track.x + 1.,
-                        y: track.y + 1.,
-                        width: (track.width - 2.).max(0.),
-                        height: (track.height - 2.).max(0.),
-                    },
-                    radii: [(track_h / 2. - 1., track_h / 2. - 1.); 4],
-                    color: [239, 239, 239, 255],
-                });
+                self.rounded_frame(track, [178, 178, 178, 255], [239, 239, 239, 255]);
                 self.items.push(DisplayItem::RoundedRect {
                     rect: Rect {
                         width: (thumb_x + thumb / 2. - track.x).max(0.),

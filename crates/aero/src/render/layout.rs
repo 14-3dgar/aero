@@ -2139,7 +2139,13 @@ impl<'a> Layout<'a> {
                     content_top + height + lp(s.padding[BOTTOM], cb_width) + s.border_width[BOTTOM];
                 first_baseline = Some(bottom);
                 last_baseline = Some(bottom);
-            } else if !matches!(widget, widgets::Widget::Check { .. }) {
+            } else if !matches!(
+                widget,
+                widgets::Widget::Check { .. }
+                    | widgets::Widget::Progress(_)
+                    | widgets::Widget::Meter(..)
+                    | widgets::Widget::Color(_)
+            ) {
                 // Controls align on their text baseline (first line for textareas).
                 let (ascent, descent) = Face::for_style(s).metrics(s.font_size);
                 let line = if matches!(widget, widgets::Widget::TextArea { .. }) {
@@ -6422,6 +6428,27 @@ mod cache_tests {
             "{json}"
         );
         assert!(!json.contains(r#""color":[255,255,255,255]"#), "{json}");
+    }
+
+    #[test]
+    fn progress_meter_and_color_controls_paint_their_values() {
+        let html = br##"<!doctype html><body style="margin: 0; font-size: 16px">
+            <progress value=30 max=100 style="display: block"></progress>
+            <meter min=0 max=10 low=3 high=7 optimum=9 value=1 style="display: block">fallback</meter>
+            <input type=color value="#00ff00" style="display: block">"##;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        // 30% of the 160px progress bar, in the accent color.
+        assert!(
+            json.contains(r#"{"x":0.0,"y":4.0,"width":48.0,"height":8.0}"#),
+            "{json}"
+        );
+        // A low value with a high optimum is in the "even less good" (red) region.
+        assert!(json.contains(r#""color":[216,59,1,255]"#), "{json}");
+        assert!(!json.contains("fallback"), "{json}");
+        // The color well's swatch.
+        assert!(json.contains(r#""color":[0,255,0,255]"#), "{json}");
     }
 
     #[test]
