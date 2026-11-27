@@ -586,12 +586,12 @@ mod tests {
         let (closed, close) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-            let mut kept = Vec::new();
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
+            // Answer only once all three are connected, so no request can
+            // finish early and let another reuse its connection.
+            let mut kept: Vec<_> = (0..3).map(|_| listener.accept().unwrap().0).collect();
+            for stream in &mut kept {
                 let _ = stream.read(&mut [0u8; 4096]);
                 stream.write_all(ok).unwrap();
-                kept.push(stream);
             }
             drop(kept);
             closed.send(()).unwrap();
