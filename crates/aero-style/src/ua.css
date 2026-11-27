@@ -98,6 +98,7 @@ input[type=checkbox i], input[type=radio i] {
 }
 input[type=radio i] { border-radius: 50%; }
 input[type=hidden i] { display: none; }
+input::placeholder, textarea::placeholder { color: #757575; }
 input, select, button, textarea { font-size: 13.333px; font-family: sans-serif; white-space: pre; }
 button { white-space: normal; }
 textarea { white-space: pre-wrap; font-family: monospace; }

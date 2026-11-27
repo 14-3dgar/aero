@@ -1628,6 +1628,7 @@ fn style_snapshot_pass<'a>(
             let slot = match p {
                 aero_style::PseudoElement::Before => 0,
                 aero_style::PseudoElement::After => 1,
+                aero_style::PseudoElement::Placeholder => 2,
                 _ => continue,
             };
             pseudos[e.index as usize][slot] = Some(style.clone());
@@ -1667,6 +1668,7 @@ fn style_snapshot_pass<'a>(
         for (pseudo, style) in [
             aero_style::PseudoElement::Before,
             aero_style::PseudoElement::After,
+            aero_style::PseudoElement::Placeholder,
         ]
         .into_iter()
         .zip(&kept.pseudos)

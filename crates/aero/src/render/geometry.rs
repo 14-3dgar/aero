@@ -19,7 +19,9 @@ impl From<aero_style::PseudoElement> for BoxPseudo {
             aero_style::PseudoElement::Before => Self::Before,
             aero_style::PseudoElement::After => Self::After,
             aero_style::PseudoElement::Marker => Self::Marker,
-            aero_style::PseudoElement::Unrendered => Self::Other,
+            aero_style::PseudoElement::Placeholder | aero_style::PseudoElement::Unrendered => {
+                Self::Other
+            }
         }
     }
 }

@@ -122,7 +122,9 @@ pub enum PseudoElement {
     Before,
     After,
     Marker,
-    /// Standard pseudo-elements Aero does not render (`::placeholder`, `::selection`,
+    /// The placeholder text of an `input` or `textarea`.
+    Placeholder,
+    /// Standard pseudo-elements Aero does not render (`::selection`,
     /// `::first-line`, `::part()`…). Parsing them keeps the rest of a selector list
     /// valid, as in browsers; rules for them never apply.
     Unrendered,
@@ -753,7 +755,8 @@ fn parse_pseudo_element(name: &str) -> Option<PseudoElement> {
         "before" => PseudoElement::Before,
         "after" => PseudoElement::After,
         "marker" => PseudoElement::Marker,
-        "placeholder" | "selection" | "first-line" | "first-letter" | "backdrop"
+        "placeholder" => PseudoElement::Placeholder,
+        "selection" | "first-line" | "first-letter" | "backdrop"
         | "file-selector-button" | "target-text" | "spelling-error" | "grammar-error"
         | "details-content" | "cue" | "view-transition" | "search-text" => PseudoElement::Unrendered,
         _ => return None,

@@ -138,8 +138,9 @@ struct SharingEntry<E: Element> {
     revalidation: std::cell::OnceCell<Vec<usize>>,
 }
 
-/// An element's `::before` and `::after` styles, when they generate boxes.
-pub type Pseudos = [Option<Arc<ComputedStyle>>; 2];
+/// An element's `::before` and `::after` styles, when they generate boxes,
+/// and its `::placeholder` style (inputs and textareas with matching rules).
+pub type Pseudos = [Option<Arc<ComputedStyle>>; 3];
 
 /// A caller's styles from an earlier cascade of the same document, sheets and
 /// device: given an element and the style it now inherits from (`None` for the
@@ -183,7 +184,11 @@ where
         self(element, parent)
     }
 }
-const PSEUDOS: [PseudoElement; 2] = [PseudoElement::Before, PseudoElement::After];
+const PSEUDOS: [PseudoElement; 3] = [
+    PseudoElement::Before,
+    PseudoElement::After,
+    PseudoElement::Placeholder,
+];
 
 impl<E: Element> Default for SharingCache<E> {
     fn default() -> Self {
@@ -838,6 +843,7 @@ fn pseudo_slot(pseudo: Option<PseudoElement>) -> Option<usize> {
         Some(PseudoElement::Before) => Some(1),
         Some(PseudoElement::After) => Some(2),
         Some(PseudoElement::Marker) => Some(3),
+        Some(PseudoElement::Placeholder) => Some(4),
         Some(PseudoElement::Unrendered) => None,
     }
 }
@@ -868,7 +874,7 @@ struct RuleData {
     /// Rules of the document tree and of every tree (user agent, user) by subject
     /// pseudo-element (see [`pseudo_slot`]), so element and `::before`/`::after`
     /// matching only visit their own rules.
-    index: [RuleIndex; 4],
+    index: [RuleIndex; 5],
     /// Selectors of any slot that style sharing must re-check (see
     /// [`Selector::needs_revalidation`]), bucketed like the rules.
     revalidation: RuleIndex,
@@ -884,12 +890,12 @@ struct RuleData {
 #[derive(Default)]
 struct ScopedRules {
     /// Rules for the elements of the tree.
-    index: [RuleIndex; 4],
+    index: [RuleIndex; 5],
     /// `:host` rules, for the tree's host.
-    host: [RuleIndex; 4],
+    host: [RuleIndex; 5],
     /// `::slotted()` rules, keyed by their argument, for elements assigned to the
     /// tree's slots.
-    slotted: [RuleIndex; 4],
+    slotted: [RuleIndex; 5],
     revalidation: RuleIndex,
 }
 
@@ -1366,6 +1372,16 @@ impl Stylist {
         scope: MatchScope<'_>,
     ) -> Pseudos {
         PSEUDOS.map(|pseudo| {
+            if pseudo == PseudoElement::Placeholder {
+                if !matches!(element.local_name(), "input" | "textarea")
+                    || !self.content_rule_matches(element, pseudo, scope)
+                {
+                    return None;
+                }
+                let matched = self.matching_declarations(element, Some(pseudo), None, &[], scope);
+                let placeholder = self.compute_from_matches(&matched, style, root_font_size, false);
+                return Some(Arc::new(placeholder));
+            }
             if !self.content_rule_matches(element, pseudo, scope) {
                 return None;
             }
@@ -1483,7 +1499,8 @@ impl Stylist {
 
     /// Whether some rule that sets `content` matches `pseudo` of `element`
     /// (as `matching_declarations` gathers them): without one the
-    /// pseudo-element has no box, whatever else matches.
+    /// pseudo-element has no box, whatever else matches. For `::placeholder`,
+    /// whether any rule matches.
     fn content_rule_matches<E: Element>(
         &self,
         element: E,
@@ -1497,8 +1514,9 @@ impl Stylist {
             quirks: self.quirks_mode,
             scope: None,
         };
+        // Placeholder styles need no `content`.
         let usable = |entry: &IndexedSelector| {
-            entry.sets_content
+            (entry.sets_content || pseudo == PseudoElement::Placeholder)
                 && entry.selector.pseudo_element == Some(pseudo)
                 && !entry
                     .container

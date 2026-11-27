@@ -1778,14 +1778,18 @@ impl<'a> Layout<'a> {
         };
         let tree = &self.styled.tree;
         same(tree.styles.get(&e), memo.styles.get(&(id, None)))
-            && [PseudoElement::Before, PseudoElement::After]
-                .iter()
-                .all(|&p| {
-                    same(
-                        tree.pseudo_styles.get(&(e, p)),
-                        memo.styles.get(&(id, Some(p))),
-                    )
-                })
+            && [
+                PseudoElement::Before,
+                PseudoElement::After,
+                PseudoElement::Placeholder,
+            ]
+            .iter()
+            .all(|&p| {
+                same(
+                    tree.pseudo_styles.get(&(e, p)),
+                    memo.styles.get(&(id, Some(p))),
+                )
+            })
             && [
                 PseudoElement::Before,
                 PseudoElement::After,
@@ -6362,6 +6366,36 @@ mod cache_tests {
         let json = serde_json::to_value(&list.items).unwrap().to_string();
         assert!(!json.contains("broken"), "{json}");
         assert!(json.contains(r#""color":[0,128,0,255]"#), "{json}");
+    }
+
+    #[test]
+    fn placeholders_take_their_placeholder_style() {
+        // Page `::placeholder` rules color the text; without one the UA
+        // gray applies, never the field's own color.
+        let html = br#"<!doctype html><style>input { color: rgb(0, 0, 255) }
+            .a::placeholder { color: rgb(0, 128, 0); font-size: 30px }</style>
+            <input class=a placeholder=First><input placeholder=Second>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let items = serde_json::to_value(&list.items).unwrap();
+        let text = |shown: &str| {
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|item| {
+                    let text = item.get("Text")?;
+                    (text["text"] == shown).then(|| text.clone())
+                })
+                .unwrap()
+        };
+        let first = text("First");
+        assert_eq!(first["color"], serde_json::json!([0, 128, 0, 255]));
+        assert_eq!(first["size"], serde_json::json!(30.0));
+        assert_eq!(
+            text("Second")["color"],
+            serde_json::json!([117, 117, 117, 255])
+        );
     }
 
     #[test]

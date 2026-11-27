@@ -265,11 +265,17 @@ impl<'a> Layout<'a> {
                 placeholder,
                 selection,
             } => {
-                let shown_color = if *placeholder {
-                    [117, 117, 117, 255]
-                } else {
-                    color
-                };
+                // Placeholder text in its `::placeholder` style (the UA
+                // sheet gives every field one).
+                let placeholder_style = placeholder
+                    .then(|| {
+                        self.styled
+                            .tree
+                            .pseudo_styles
+                            .get(&(e.element, PseudoElement::Placeholder))
+                    })
+                    .flatten();
+                let shown_color = placeholder_style.map_or(color, |p| rgba(p.color));
                 let line = Rect {
                     y: centered_baseline - ascent,
                     height: ascent + descent,
@@ -288,7 +294,21 @@ impl<'a> Layout<'a> {
                     }
                     None => {}
                 }
-                text(&mut self.items, value, x, centered_baseline, shown_color);
+                match placeholder_style {
+                    // Its own font, on the field's baseline.
+                    Some(p) if !value.is_empty() => self.items.push(DisplayItem::Text {
+                        node: e.id,
+                        x,
+                        baseline: centered_baseline,
+                        text: value.as_str().into(),
+                        size: p.font_size,
+                        face: Face::for_style(p),
+                        color: shown_color,
+                        href: None,
+                        letter_spacing: p.letter_spacing,
+                    }),
+                    _ => text(&mut self.items, value, x, centered_baseline, shown_color),
+                }
             }
             Widget::Button(label) => {
                 // Centered, but a label wider than the button overflows its end edge.
