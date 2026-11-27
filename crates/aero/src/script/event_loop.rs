@@ -95,10 +95,95 @@ pub(super) mod kind {
     pub const RENDER: i32 = 5;
 }
 
+/// Work SpiderMonkey finished off the JS thread (WebAssembly compilation
+/// for its promise APIs) and hands back to run on it: `DispatchableRun`
+/// settles the waiting promise. Helper threads push here; the event loop
+/// runs them as `Task::Dispatch`.
+struct Dispatched(*mut mozjs::glue::DispatchablePointer);
+// SAFETY: SpiderMonkey hands the dispatchable over to be run on the JS
+// thread; it is only moved here, never used, until that thread runs it.
+unsafe impl Send for Dispatched {}
+static DISPATCHED: std::sync::Mutex<Vec<Dispatched>> = std::sync::Mutex::new(Vec::new());
+static DISPATCH_READY: std::sync::Condvar = std::sync::Condvar::new();
+/// Off-thread tasks started and not finished (their dispatch is coming).
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How often a host polls while off-thread work is in flight.
+const IN_FLIGHT_POLL_MS: f64 = 4.;
+/// Longest a session without a host waits for off-thread work.
+const IN_FLIGHT_WAIT: Duration = Duration::from_secs(10);
+
+unsafe extern "C" fn dispatch_to_event_loop(
+    _closure: *mut std::os::raw::c_void,
+    dispatchable: *mut mozjs::glue::DispatchablePointer,
+) -> bool {
+    let Ok(mut queue) = DISPATCHED.lock() else {
+        return false;
+    };
+    queue.push(Dispatched(dispatchable));
+    DISPATCH_READY.notify_all();
+    true
+}
+unsafe extern "C" fn async_task_started(
+    _closure: *mut std::os::raw::c_void,
+    _dispatchable: *mut jsapi::Dispatchable,
+) {
+    IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+unsafe extern "C" fn async_task_finished(
+    _closure: *mut std::os::raw::c_void,
+    _dispatchable: *mut jsapi::Dispatchable,
+) {
+    let _ = IN_FLIGHT.fetch_update(
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+        |count| count.checked_sub(1),
+    );
+}
+/// Lets SpiderMonkey hand off-thread work back to this runtime's thread
+/// (without it WebAssembly.compile/instantiate reject).
+pub(super) fn install_dispatch(cx: *mut RawJSContext) {
+    // SAFETY: called once per runtime on its thread; the callbacks only
+    // touch the thread-safe queue and counter above.
+    unsafe {
+        mozjs::glue::SetUpEventLoopDispatch(
+            cx,
+            Some(dispatch_to_event_loop),
+            Some(async_task_started),
+            Some(async_task_finished),
+            std::ptr::null_mut(),
+        );
+    }
+}
+fn dispatch_pending() -> bool {
+    DISPATCHED.lock().is_ok_and(|queue| !queue.is_empty())
+}
+fn in_flight() -> bool {
+    IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+/// Runs the dispatched off-thread work (the body of `Task::Dispatch`).
+pub(super) fn run_dispatched(cx: *mut RawJSContext) {
+    let pending = DISPATCHED
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default();
+    for Dispatched(dispatchable) in pending {
+        // SAFETY: on the runtime's thread, each dispatchable run exactly once.
+        unsafe {
+            mozjs::glue::DispatchableRun(
+                cx,
+                dispatchable,
+                jsapi::Dispatchable_MaybeShuttingDown::NotShuttingDown,
+            );
+        }
+    }
+}
+
 /// One selected task. A frame or idle period runs every listed callback, with
 /// a microtask checkpoint after each one.
 #[derive(Debug, PartialEq)]
 pub(super) enum Task {
+    /// Off-thread work handed back (`run_dispatched`); no kernel calls.
+    Dispatch,
     Timer(u32),
     Posted(u32),
     Frame {
@@ -121,6 +206,7 @@ impl Task {
             Task::Timer(id) => vec![(kind::TIMER, id, 0.)],
             Task::Posted(id) => vec![(kind::POSTED, id, 0.)],
             Task::IdleTimeout(id) => vec![(kind::IDLE_TIMEOUT, id, 0.)],
+            Task::Dispatch => Vec::new(),
             Task::Frame { ids, time, renders } => ids
                 .into_iter()
                 .map(|id| (kind::FRAME, id, time))
@@ -374,6 +460,10 @@ impl EventLoop {
     /// Selecting a timer or frame advances the clock to its due time.
     pub(super) fn next(&mut self, horizon: f64) -> Option<Task> {
         self.nesting = 0;
+        if dispatch_pending() {
+            self.idle_ready = true;
+            return Some(Task::Dispatch);
+        }
         let now = self.clock.now();
         let limit = horizon.max(now);
         #[derive(Clone, Copy)]
@@ -447,6 +537,21 @@ impl EventLoop {
                 Timed::IdleTimeout(index) => Task::IdleTimeout(self.idle.remove(index).id),
             });
         }
+        // Nothing else to run: a session on the virtual clock (no host
+        // driving it) waits for off-thread work it started.
+        if self.clock.mode == ClockMode::Virtual && in_flight() {
+            let deadline = Instant::now() + IN_FLIGHT_WAIT;
+            let mut queue = DISPATCHED.lock().ok()?;
+            while queue.is_empty() && in_flight() && Instant::now() < deadline {
+                queue = DISPATCH_READY
+                    .wait_timeout(queue, Duration::from_millis(50))
+                    .ok()?
+                    .0;
+            }
+            if !queue.is_empty() {
+                return Some(Task::Dispatch);
+            }
+        }
         None
     }
 
@@ -509,10 +614,11 @@ impl EventLoop {
     /// is), or None when nothing is scheduled.
     pub(super) fn next_deadline(&mut self) -> Option<f64> {
         let now = self.clock.now();
-        if self.posted_front().is_some() || self.idle_runnable(now) {
+        if self.posted_front().is_some() || self.idle_runnable(now) || dispatch_pending() {
             return Some(now);
         }
         [
+            in_flight().then_some(now + IN_FLIGHT_POLL_MS),
             self.peek_timer().map(|(due, _)| due),
             self.pending_frame(),
             self.idle_timeout().map(|(due, _)| due),

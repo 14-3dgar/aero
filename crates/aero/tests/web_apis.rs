@@ -66,6 +66,7 @@ fn urls_navigation_storage_and_encoding() {
     scope_selector(&engine);
     import_scripts_over_the_network(&engine);
     websockets(&engine);
+    webassembly_promises(&engine);
     dedicated_workers(&engine);
     streams(&engine);
     encoding_base64_and_crypto(&engine);
@@ -760,5 +761,34 @@ fn websockets(engine: &ScriptEngine) {
     assert_eq!(
         sent,
         r#"[{"kind":"text","data":"a"}]|[{"kind":"binary","data":"AQI="}]|[{"kind":"close","code":1000,"reason":"bye"}]"#
+    );
+}
+
+/// WebAssembly's promise APIs compile off the JS thread and settle in a
+/// later task; the streaming ones read a Response first.
+fn webassembly_promises(engine: &ScriptEngine) {
+    let html = "<body><script>
+         // (module (func (export \"f\") (result i32) i32.const 42))
+         const bytes = Uint8Array.from(atob('AGFzbQEAAAABBQFgAAF/AwIBAAcFAQFmAAAKBgEEAEEqCw=='), c => c.charCodeAt(0));
+         const wasm = type => new Response(bytes, {headers: {'content-type': type}});
+         Promise.all([
+           WebAssembly.instantiate(bytes).then(r => r.instance.exports.f()),
+           WebAssembly.compile(bytes).then(m => new WebAssembly.Instance(m).exports.f()),
+           WebAssembly.instantiateStreaming(wasm('application/wasm')).then(r => r.instance.exports.f()),
+           WebAssembly.compileStreaming(Promise.resolve(wasm('text/plain'))).catch(e => e.name),
+           WebAssembly.compile(new Uint8Array([1, 2])).catch(e => e.name),
+         ]).then(results => document.body.setAttribute('data-log', results.join()));
+         </script>";
+    let result = engine
+        .execute_html(html.as_bytes(), Duration::from_secs(5))
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let body = result.document.find_element("body").unwrap();
+    let aero::dom::NodeKind::Element(element) = &result.document.node(body).kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        element.attr("data-log"),
+        Some("42,42,42,TypeError,CompileError")
     );
 }

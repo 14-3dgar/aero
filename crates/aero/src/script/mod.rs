@@ -102,6 +102,7 @@ impl ScriptEngine {
             }
             queue::install_interrupt(&mut runtime)?;
             modules::install_hooks(&runtime);
+            event_loop::install_dispatch(unsafe { runtime.cx().raw_cx() });
             *slot = Some(runtime);
         }
         Ok(std::cell::RefMut::map(slot, |slot| {
@@ -1114,6 +1115,18 @@ fn run_task(
         event_loop::Task::Timer(id) => Some(id),
         _ => None,
     };
+    if task == event_loop::Task::Dispatch {
+        let watchdog = budget.arm();
+        let active_start = Instant::now();
+        event_loop::run_dispatched(unsafe { runtime.cx().raw_cx() });
+        unsafe {
+            RunJobs(runtime.cx());
+        }
+        console::report_rejections(runtime.cx(), global);
+        budget.settle(&watchdog, active_start.elapsed(), errors);
+        event_loop::end_task();
+        return;
+    }
     let frame = matches!(task, event_loop::Task::Frame { .. });
     let mut calls = task.calls().into_iter();
     while let Some((kind, id, argument)) = calls.next() {
