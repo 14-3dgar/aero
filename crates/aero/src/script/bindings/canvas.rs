@@ -24,6 +24,9 @@ use mozjs::{
 use resvg::tiny_skia as sk;
 use std::{cell::RefCell, collections::HashMap, ptr::NonNull, rc::Rc};
 
+/// WebGL contexts' natives (webgl.js).
+pub(super) mod webgl;
+
 /// A context and the canvas element whose bitmap it draws (for paint).
 pub(in crate::script) struct ContextEntry {
     ctx: Context2d,

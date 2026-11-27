@@ -24,7 +24,7 @@ required-features = ["script"]
 [features]
 default = []
 desktop = ["dep:gpui", "dep:smallvec", "dep:async-channel"]
-script = ["dep:mozjs", "dep:libc", "media"]
+script = ["dep:mozjs", "dep:libc", "dep:khronos-egl", "media"]
 # Audio and video playback (src/media): GStreamer decoders and sinks.
 media = ["dep:gstreamer", "dep:gstreamer-app"]
 
@@ -63,6 +63,8 @@ async-channel = { version = "2", optional = true }
 mozjs = { version = "=0.26.7", optional = true }
 # The renderer process caps its own memory (setrlimit).
 libc = { version = "0.2", optional = true }
+# WebGL (src/script/webgl.rs): OpenGL ES 3 through the system EGL, loaded at run time.
+khronos-egl = { version = "6", features = ["dynamic"], optional = true }
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }

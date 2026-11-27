@@ -24,6 +24,7 @@ mod scheduling;
 mod transport_resources;
 mod tree;
 mod view;
+mod webgl;
 pub use console::ConsoleMessage;
 pub use event_loop::ClockMode;
 pub use limits::ScriptLimits;

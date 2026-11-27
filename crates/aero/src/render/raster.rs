@@ -1629,7 +1629,8 @@ pub fn rerasterize_rows(
     }
     let part = rasterize_band(list, height, page_scroll, offsets, top, bottom - top);
     let row = list.width as usize * 4;
-    image.as_mut()[top as usize * row..bottom as usize * row].copy_from_slice(part.as_raw());
+    let pixels: &mut [u8] = image;
+    pixels[top as usize * row..bottom as usize * row].copy_from_slice(part.as_raw());
 }
 
 /// Rasterizes the rows `[top, top + rows)` of the viewport (`height` tall).

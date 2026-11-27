@@ -773,6 +773,8 @@
     defineMembers(CanvasRenderingContext2D.prototype, pathMembers(context => backingOf(context)));
     finish(CanvasRenderingContext2D, 'CanvasRenderingContext2D');
 
+    // AERO_WEBGL
+
     // The canvas element's hooks (elements.js).
     const encode = (canvas, type, quality) => {
       const width = canvas.width, height = canvas.height;
@@ -780,15 +782,25 @@
       const jpeg = String(type).toLowerCase() === 'image/jpeg';
       const context = contexts.get(canvas);
       // A canvas without a context has a transparent black bitmap.
-      const backing = context === undefined ? N.canvasNew(null, width, height) : backingOf(context);
+      const backing = context === undefined || (webgl !== null && webgl.version(context) !== 0) ? N.canvasNew(null, width, height) : backingOf(context);
       return N.canvasEncode(backing, jpeg, typeof quality === 'number' ? quality : NaN);
     };
     let watching = false;
     canvasHooks = {
       getContext(canvas, id, options) {
         const existing = contexts.get(canvas);
+        const version = id === 'webgl' || id === 'experimental-webgl' ? 1 : id === 'webgl2' ? 2 : 0;
+        if (version !== 0) {
+          // One context per canvas: a WebGL one only answers its own version.
+          if (existing !== undefined) return webgl !== null && webgl.version(existing) === version ? existing : null;
+          if (webgl === null) return null;
+          if (!watching) watchAttributes();
+          const context = webgl.create(canvas, version, options);
+          if (context !== null) contexts.set(canvas, context);
+          return context;
+        }
         if (id !== '2d') return null;
-        if (existing !== undefined) return existing;
+        if (existing !== undefined) return webgl !== null && webgl.version(existing) !== 0 ? null : existing;
         if (!watching) watchAttributes();
         const context = new CanvasRenderingContext2D(TOKEN, canvas, canvas.width, canvas.height);
         contexts.set(canvas, context);
@@ -811,7 +823,9 @@
     // and the context's state (§4.12.5, "set bitmap dimensions").
     const resized = canvas => {
       const context = contexts.get(canvas);
-      if (context !== undefined) resetContext(context, canvas.width, canvas.height);
+      if (context === undefined) return;
+      if (webgl !== null && webgl.version(context) !== 0) webgl.resize(context, canvas.width, canvas.height);
+      else resetContext(context, canvas.width, canvas.height);
     };
     for (const name of ['width', 'height']) {
       const descriptor = Object.getOwnPropertyDescriptor(CanvasElement.prototype, name);

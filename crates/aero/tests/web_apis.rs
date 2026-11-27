@@ -58,6 +58,7 @@ fn urls_navigation_storage_and_encoding() {
     document_attributes(&engine);
     anchors(&engine);
     web_storage(&engine);
+    webgl(&engine);
     platform_interfaces(&engine);
     focus_scrolls_into_view(&engine);
     document_all(&engine);
@@ -815,4 +816,49 @@ fn worker_messages_belong_to_the_receiving_realm(engine: &ScriptEngine) {
          worker.postMessage({buffer: new ArrayBuffer(4), view: new Float32Array(1)});",
     );
     assert_eq!(result, "true,true,true,true,true,true,true");
+}
+
+/// WebGL draws through GLES and reads back what it drew (where the machine
+/// has GLES; elsewhere getContext gives null).
+fn webgl(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        r#"
+        const canvas = document.createElement('canvas');
+        canvas.width = 4; canvas.height = 4;
+        const gl = canvas.getContext('webgl');
+        if (gl === null) { log.push('none'); } else {
+          check(canvas.getContext('2d') === null && canvas.getContext('webgl') === gl, 'one context per canvas');
+          check(gl instanceof WebGLRenderingContext && gl.drawingBufferWidth === 4, 'context');
+          const shader = (type, source) => {
+            const s = gl.createShader(type); gl.shaderSource(s, source); gl.compileShader(s);
+            check(gl.getShaderParameter(s, gl.COMPILE_STATUS), gl.getShaderInfoLog(s));
+            return s;
+          };
+          const program = gl.createProgram();
+          gl.attachShader(program, shader(gl.VERTEX_SHADER, 'attribute vec2 p; void main() { gl_Position = vec4(p, 0., 1.); }'));
+          gl.attachShader(program, shader(gl.FRAGMENT_SHADER, 'precision mediump float; uniform vec4 c; void main() { gl_FragColor = c; }'));
+          gl.linkProgram(program);
+          check(gl.getProgramParameter(program, gl.LINK_STATUS), 'link');
+          gl.useProgram(program);
+          check(gl.getParameter(gl.CURRENT_PROGRAM) === program, 'current program');
+          const buffer = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+          check(gl.getParameter(gl.ARRAY_BUFFER_BINDING) === buffer, 'buffer binding');
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          gl.uniform4f(gl.getUniformLocation(program, 'c'), 0, 1, 0, 1);
+          gl.clearColor(1, 0, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          const pixel = new Uint8Array(4);
+          gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          log.push(pixel.join(' '), gl.getError(), gl.getUniformLocation(program, 'missing'));
+          check(gl.getExtension('OES_vertex_array_object').createVertexArrayOES() instanceof WebGLVertexArrayObjectOES, 'VAO extension');
+          check(canvas.getContext('webgl2') === null, 'other version');
+        }
+        "#,
+    );
+    assert!(log == "none" || log == "0 255 0 255,0,", "{log}");
 }

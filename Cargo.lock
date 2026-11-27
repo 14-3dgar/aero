@@ -28,6 +28,7 @@ dependencies = [
  "gstreamer-app",
  "html5ever",
  "image",
+ "khronos-egl",
  "libc",
  "memchr",
  "mozjs",

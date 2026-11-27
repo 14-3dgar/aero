@@ -284,8 +284,29 @@ pub(crate) fn detach(node: NodeId, surface: &Arc<SharedSurface>) {
     }
 }
 
+/// Frames of canvases drawn by other contexts (WebGL), by element.
+fn published() -> &'static Mutex<HashMap<NodeId, Arc<ImageData>>> {
+    static PUBLISHED: OnceLock<Mutex<HashMap<NodeId, Arc<ImageData>>>> = OnceLock::new();
+    PUBLISHED.get_or_init(Default::default)
+}
+
+/// Makes `image` the bitmap layout paints for the canvas element `node`
+/// (None: forgets it), for contexts that do not draw through a surface.
+#[cfg_attr(not(feature = "script"), allow(dead_code))]
+pub(crate) fn publish(node: NodeId, image: Option<Arc<ImageData>>) {
+    if let Ok(mut published) = published().lock() {
+        match image {
+            Some(image) => published.insert(node, image),
+            None => published.remove(&node),
+        };
+    }
+}
+
 /// The current bitmap of the canvas element `node`, if it has a rendering context.
 pub(crate) fn snapshot(node: NodeId) -> Option<Arc<ImageData>> {
+    if let Some(image) = published().lock().ok()?.get(&node) {
+        return Some(image.clone());
+    }
     let surface = registry().lock().ok()?.get(&node)?.clone();
     surface.snapshot()
 }

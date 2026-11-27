@@ -1023,6 +1023,8 @@ impl Agent {
         // `AERO_PAINT_TIMINGS=1`: per-realm layout and display-list copy times.
         static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let timing = *TIMING.get_or_init(|| std::env::var_os("AERO_PAINT_TIMINGS").is_some());
+        // WebGL canvases drawn since the last frame show what they drew.
+        crate::script::webgl::present();
         if self.render_blocked(realm) {
             // Nothing of the document shows until its stylesheets are in.
             let width = self.entry(realm).ok()?.view.borrow().inputs.width;
