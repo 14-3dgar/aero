@@ -19,10 +19,29 @@ use std::{
 thread_local! {
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static DRAINING: Cell<bool> = const { Cell::new(false) };
+    /// The deadline whose expiry `interrupt` last reported.
+    static REPORTED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-unsafe extern "C" fn interrupt(_: *mut RawJSContext) -> bool {
-    DEADLINE.with(|d| d.get().is_none_or(|d| Instant::now() < d))
+unsafe extern "C" fn interrupt(raw: *mut RawJSContext) -> bool {
+    let deadline = DEADLINE.with(Cell::get);
+    let go_on = deadline.is_none_or(|d| Instant::now() < d);
+    if !go_on && REPORTED.with(|r| r.replace(deadline)) != deadline {
+        // Say where a script was stopped, once per deadline: otherwise a
+        // page that loops or crawls leaves no clue which code did it.
+        let stack = NonNull::new(raw).and_then(|raw| unsafe {
+            let mut cx = JSContext::from_ptr(raw);
+            mozjs::capture_stack!(&in(&mut cx) let stack = with max depth(12));
+            stack?.as_string(None, jsapi::StackFormat::Default)
+        });
+        if let Some(stack) = stack.filter(|s| !s.trim().is_empty()) {
+            eprintln!(
+                "script stopped at its time budget in:\n{}",
+                stack.trim_end()
+            );
+        }
+    }
+    go_on
 }
 unsafe extern "C" fn host_data(
     raw: *mut RawJSContext,
