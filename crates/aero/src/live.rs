@@ -55,28 +55,43 @@ fn trace() -> bool {
 
 /// `AERO_FRAME_DUMP=<file.png>` writes the newest page frame there, at most
 /// twice a second (a view of the page that does not depend on the window
-/// being visible on screen).
+/// being visible on screen). A writer thread saves the latest frame, so the
+/// last one of a burst is never dropped.
 fn dump_frame(width: u32, height: u32, pixels: &[u8]) {
     static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let Some(path) = PATH.get_or_init(|| std::env::var_os("AERO_FRAME_DUMP").map(PathBuf::from))
-    else {
-        return;
-    };
+    static LATEST: Mutex<Option<image::RgbaImage>> = Mutex::new(None);
+    if PATH
+        .get_or_init(|| {
+            let path = std::env::var_os("AERO_FRAME_DUMP").map(PathBuf::from)?;
+            let target = path.clone();
+            std::thread::Builder::new()
+                .name("aero-frame-dump".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_millis(500));
+                        let Some(image) = LATEST.lock().ok().and_then(|mut latest| latest.take())
+                        else {
+                            continue;
+                        };
+                        // Written beside the target and renamed, so readers never
+                        // see half a file.
+                        let partial = target.with_extension("partial.png");
+                        if image.save(&partial).is_ok() {
+                            let _ = std::fs::rename(&partial, &target);
+                        }
+                    }
+                })
+                .ok()?;
+            Some(path)
+        })
+        .is_none()
     {
-        let Ok(mut last) = LAST.lock() else { return };
-        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
-            return;
-        }
-        *last = Some(Instant::now());
-    }
-    let Some(image) = image::RgbaImage::from_raw(width, height, pixels.to_vec()) else {
         return;
-    };
-    // Written beside the target and renamed, so readers never see half a file.
-    let partial = path.with_extension("partial.png");
-    if image.save(&partial).is_ok() {
-        let _ = std::fs::rename(&partial, path);
+    }
+    if let Some(image) = image::RgbaImage::from_raw(width, height, pixels.to_vec())
+        && let Ok(mut latest) = LATEST.lock()
+    {
+        *latest = Some(image);
     }
 }
 
