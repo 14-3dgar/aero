@@ -871,14 +871,14 @@ impl<'a> Layout<'a> {
                 - if item.cols.1 < col_count { col_gap } else { 0. })
             .max(0.);
             let cb_height = known_area_height(item.rows);
-            let width = self.grid_item_width(item, area, content_width, cb_height);
+            // The grid area is the item's containing block: its percentage
+            // margins and padding resolve against the area's width (§6.2).
+            let width = self.grid_item_width(item, area, area, cb_height);
             let (buffer, height, baseline, chunks) =
-                self.grid_item_layout(item, s, content_width, width, None, cb_height, depth + 1)?;
+                self.grid_item_layout(item, s, area, width, None, cb_height, depth + 1)?;
             item.chunks = chunks;
-            let margins_v = item.style.margin[TOP].resolve(content_width).unwrap_or(0.)
-                + item.style.margin[BOTTOM]
-                    .resolve(content_width)
-                    .unwrap_or(0.);
+            let margins_v = item.style.margin[TOP].resolve(area).unwrap_or(0.)
+                + item.style.margin[BOTTOM].resolve(area).unwrap_or(0.);
             item.items = buffer;
             item.height = height + margins_v;
             item.first_baseline = baseline;
@@ -907,7 +907,7 @@ impl<'a> Layout<'a> {
                 - if item.rows.1 < row_count { row_gap } else { 0. })
             .max(0.);
             let st = item.style;
-            let m = |side: usize| st.margin[side].resolve(content_width);
+            let m = |side: usize| st.margin[side].resolve(area_w);
             let (mt, mb) = (m(TOP).unwrap_or(0.), m(BOTTOM).unwrap_or(0.));
             let (ml, mr) = (m(LEFT).unwrap_or(0.), m(RIGHT).unwrap_or(0.));
             let align = if st.align_self == A::Auto {
@@ -926,17 +926,17 @@ impl<'a> Layout<'a> {
                     matches!(size, ComputedSize::LengthPercentage(lp) if lp.has_percentage())
                 })
                 && known_area_height(item.rows).is_none_or(|h| (h - area_h).abs() > 0.01);
-            let width = self.grid_item_width(&item, area_w, content_width, Some(area_h));
+            let width = self.grid_item_width(&item, area_w, area_w, Some(area_h));
             if (stretch && (item.height - (area_h)).abs() > 0.01) || percent_height {
                 let fv = st.border_width[TOP]
                     + st.border_width[BOTTOM]
-                    + lp(st.padding[TOP], content_width)
-                    + lp(st.padding[BOTTOM], content_width);
+                    + lp(st.padding[TOP], area_w)
+                    + lp(st.padding[BOTTOM], area_w);
                 let target = stretch.then_some((area_h - mt - mb - fv).max(0.));
                 let (buffer, h, baseline, chunks) = self.grid_item_layout(
                     &item,
                     s,
-                    content_width,
+                    area_w,
                     width,
                     target,
                     Some(area_h),
@@ -949,7 +949,7 @@ impl<'a> Layout<'a> {
             }
             let border_w = width
                 + if matches!(item.source, GridSource::Element(_)) {
-                    frame_h(st, content_width)
+                    frame_h(st, area_w)
                 } else {
                     0.
                 };

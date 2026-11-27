@@ -6369,6 +6369,22 @@ mod cache_tests {
     }
 
     #[test]
+    fn grid_item_percentages_resolve_against_the_grid_area() {
+        // A 600px column in an 800px grid: `margin: 0 10%` is 60px a side.
+        let html = br#"<!doctype html><style>body { margin: 0 }
+            .g { display: grid; width: 800px; grid-template-columns: 200px 600px }
+            .i { grid-column: 2; margin: 0 10%; padding: 0 5%; height: 10px; background: rgb(0, 0, 255) }</style>
+            <div class=g><div class=i></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 1000, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(
+            json.contains(r#"{"Rect":{"rect":{"x":260.0,"y":0.0,"width":480.0,"height":10.0}"#),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn placeholders_take_their_placeholder_style() {
         // Page `::placeholder` rules color the text; without one the UA
         // gray applies, never the field's own color.
