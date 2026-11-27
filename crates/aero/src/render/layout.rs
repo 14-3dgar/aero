@@ -3089,8 +3089,11 @@ impl<'a> Layout<'a> {
         let height = mt + out.height + mb;
         // Inline flex, grid and table boxes use their first baseline (CSS Align 3 §9.1).
         // Inline blocks use the last line box's baseline, or the bottom margin edge when
-        // they have none or clip their overflow (CSS 2 §10.8.1).
-        let clips = s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible;
+        // they have none or clip their overflow (CSS 2 §10.8.1). Form controls
+        // keep their text baseline whatever their overflow (as in Chrome; the
+        // UA sheet clips text fields).
+        let clips = (s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible)
+            && self.widget(e).is_none();
         let baseline = if matches!(
             s.display,
             Display::InlineFlex | Display::InlineGrid | Display::InlineTable
@@ -6380,6 +6383,22 @@ mod cache_tests {
         let json = serde_json::to_value(&list.items).unwrap().to_string();
         assert!(
             json.contains(r#"{"Rect":{"rect":{"x":260.0,"y":0.0,"width":480.0,"height":10.0}"#),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn inline_text_fields_sit_on_their_text_baseline() {
+        // A tall field's baseline is its centered text's, so the line box
+        // is no taller than the field (not its bottom edge plus the strut's descent).
+        let html = br#"<!doctype html><style>body { margin: 0; font-size: 14px }
+            input { height: 68px; font-size: 24px; padding: 0; border: 0 }</style>
+            <div id=d><input></div><p style="margin: 0; height: 10px; background: rgb(0, 0, 255)"></p>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(
+            json.contains(r#"{"Rect":{"rect":{"x":0.0,"y":68.0,"width":800.0,"height":10.0}"#),
             "{json}"
         );
     }
