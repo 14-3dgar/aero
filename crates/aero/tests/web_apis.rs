@@ -485,6 +485,8 @@ fn platform_interfaces(engine: &ScriptEngine) {
          check(new Audio('x.mp3') instanceof HTMLAudioElement && navigator.vendor === 'Google Inc.', 'audio, vendor');
          check(navigator.sendBeacon('/log', 'event=1') === true && navigator.sendBeacon('https://example.test/b') === true, 'beacon');
          check(navigator.sendBeacon('/log', 'x'.repeat(70000)) === false, 'beacon quota');
+         const memory = performance.memory;
+         check(memory.usedJSHeapSize > 0 && memory.usedJSHeapSize <= memory.jsHeapSizeLimit, 'performance.memory');
          let refused = false;
          try { navigator.sendBeacon('ftp://example.test/'); } catch (error) { refused = error instanceof TypeError; }
          check(refused, 'beacon scheme');

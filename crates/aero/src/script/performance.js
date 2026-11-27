@@ -276,6 +276,12 @@
     clearMeasures(measureName = undefined) { removeNamed(measures, measureName); }
     clearResourceTimings() {}
     setResourceTimingBufferSize() {}
+    // Chrome's non-standard heap figures: the agent's JS heap (shared by
+    // its realms), with the runtime's heap limit.
+    get memory() {
+      const used = N.jsHeapBytes();
+      return {usedJSHeapSize: used, totalJSHeapSize: used, jsHeapSizeLimit: 4294967296};
+    }
     get timing() { return legacyTiming; }
     get navigation() { return legacyNavigation; }
     toJSON() { return {timeOrigin, timing: legacyTiming, navigation: legacyNavigation}; }

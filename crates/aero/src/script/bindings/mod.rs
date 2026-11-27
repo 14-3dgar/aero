@@ -831,6 +831,15 @@ unsafe extern "C" fn hardware_concurrency(
         true
     }
 }
+/// `jsHeapBytes()`: the bytes the JS heap holds (`performance.memory`).
+unsafe extern "C" fn js_heap_bytes(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
+    unsafe {
+        let args = CallArgs::from_vp(vp, argc);
+        let bytes = jsapi::JS_GetGCParameter(raw, jsapi::JSGCParamKey::JSGC_BYTES);
+        args.rval().set(DoubleValue(f64::from(bytes)));
+        true
+    }
+}
 /// `init(kernel)`: stores the realm kernel used on error paths.
 unsafe extern "C" fn init(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
     unsafe {
@@ -877,6 +886,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"matchMedia", Some(agent::match_media), 1),
     (c"objectRealm", Some(object_realm), 1),
     (c"hardwareConcurrency", Some(hardware_concurrency), 0),
+    (c"jsHeapBytes", Some(js_heap_bytes), 0),
     (c"gc", Some(gc), 0),
     (c"testPanic", Some(test_panic), 0),
     (c"nodeKind", Some(node::node_kind), 1),
