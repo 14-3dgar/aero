@@ -3,7 +3,7 @@
   // withCredentials, else 'same-origin'), and the completion task runs the
   // readyState and progress events. Only asynchronous requests: a
   // synchronous send() cannot block on the loader, so it throws a
-  // NetworkError. FormData bodies are not supported (as in fetch.js), and a
+  // NetworkError. A FormData body is sent as multipart/form-data, and a
   // Document body is sent as its element's markup.
   // Reference: https://xhr.spec.whatwg.org/
   const XHR_TOKEN = Symbol('xhr');

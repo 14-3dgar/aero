@@ -150,6 +150,34 @@
 
   // Bodies: {text, bytes} with at least one set (`text` is exactly the bytes
   // when both come from a UTF-8 response), or {stream} for a ReadableStream.
+  // A FormData body as multipart/form-data.
+  // Reference: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart/form-data-encoding-algorithm
+  const formDataTable = K.table('formData');
+  const multipart = entries => {
+    let boundary = '----AeroFormBoundary';
+    for (let i = 0; i < 16; i++) boundary += 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[Math.floor(Math.random() * 62)];
+    const escape = (text, isName) => (isName ? text.replace(/\r\n?|\n/g, '\r\n') : text)
+      .replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22');
+    const parts = [];
+    let length = 0;
+    const push = bytes => { parts.push(bytes); length += bytes.byteLength; };
+    for (const [name, value] of entries) {
+      let head = `--${boundary}\r\nContent-Disposition: form-data; name="${escape(name, true)}"`;
+      if (blobs.has(value)) {
+        head += `; filename="${escape(value.name, false)}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`;
+        push(utf8Encode(head));
+        push(blobs.get(value).bytes);
+      } else {
+        push(utf8Encode(head + '\r\n\r\n' + value.replace(/\r\n?|\n/g, '\r\n')));
+      }
+      push(utf8Encode('\r\n'));
+    }
+    push(utf8Encode(`--${boundary}--\r\n`));
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const part of parts) { bytes.set(part, offset); offset += part.byteLength; }
+    return {body: {text: null, bytes}, type: `multipart/form-data; boundary=${boundary}`};
+  };
   const bodyOf = (init, owner) => {
     if (init === null || init === undefined) return {body: null, type: null};
     if (readableStates.has(init)) {
@@ -162,7 +190,7 @@
     if (isArrayBuffer(init)) return {body: {text: null, bytes: new Uint8Array(init.slice(0))}, type: null};
     if (ArrayBuffer.isView(init)) return {body: {text: null, bytes: new Uint8Array(init.buffer.slice(init.byteOffset, init.byteOffset + init.byteLength))}, type: null};
     if (paramStates.has(init)) return {body: {text: `${init}`, bytes: null}, type: 'application/x-www-form-urlencoded;charset=UTF-8'};
-    if (typeof FormData === 'function' && init instanceof FormData) throw new TypeError(`${owner} FormData bodies are not supported`);
+    if (formDataTable.has(init)) return multipart(formDataTable.get(init));
     return {body: {text: usv(init), bytes: null}, type: 'text/plain;charset=UTF-8'};
   };
   const bodyText = body => {

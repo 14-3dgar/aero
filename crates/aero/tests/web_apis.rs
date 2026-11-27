@@ -59,6 +59,7 @@ fn urls_navigation_storage_and_encoding() {
     anchors(&engine);
     web_storage(&engine);
     webgl(&engine);
+    form_data_bodies(&engine);
     platform_interfaces(&engine);
     focus_scrolls_into_view(&engine);
     document_all(&engine);
@@ -861,4 +862,28 @@ fn webgl(engine: &ScriptEngine) {
         "#,
     );
     assert!(log == "none" || log == "0 255 0 255,0,", "{log}");
+}
+
+/// A FormData body goes out as multipart/form-data, with Blob entries as files.
+fn form_data_bodies(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        r#"
+        const data = new FormData();
+        data.append('a"b', 'one\ntwo');
+        data.append('file', new Blob(['xy'], {type: 'text/plain'}), 'n.txt');
+        check(data.get('file') instanceof File && data.get('file').name === 'n.txt', 'file entry');
+        const response = new Response(data);
+        const type = response.headers.get('content-type');
+        const boundary = type.split('boundary=')[1];
+        response.text().then(text => {
+          log.push(type.split(';')[0], text.split(boundary).join('B').replace(/\r\n/g, '|'));
+          out();
+        });
+        "#,
+    );
+    assert_eq!(
+        log,
+        "multipart/form-data,--B|Content-Disposition: form-data; name=\"a%22b\"||one|two|--B|Content-Disposition: form-data; name=\"file\"; filename=\"n.txt\"|Content-Type: text/plain||xy|--B--|"
+    );
 }

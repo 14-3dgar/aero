@@ -535,6 +535,18 @@
     if (entries === undefined) throw new TypeError('Illegal invocation');
     return entries;
   };
+  // An entry value: a string, or a File (a Blob is wrapped in one, named
+  // `filename`, its own name or "blob").
+  const formBlobs = K.table('blobs');
+  const entryValue = (value, filename, count) => {
+    if (!formBlobs.has(value)) {
+      if (count > 2) throw new TypeError('A filename can only be given with a Blob value');
+      return usv(value);
+    }
+    if (value instanceof File && filename === undefined) return value;
+    return new File([value], filename === undefined ? (value instanceof File ? value.name : 'blob') : usv(filename),
+      {type: value.type, lastModified: value instanceof File ? value.lastModified : undefined});
+  };
   class FormData {
     constructor(form = undefined, submitter = null) {
       let entries = [];
@@ -546,13 +558,13 @@
       }
       formDataEntries.set(this, entries);
     }
-    append(name, value) { formDataState(this).push([usv(name), usv(value)]); }
+    append(name, value, filename = undefined) { formDataState(this).push([usv(name), entryValue(value, filename, arguments.length)]); }
     delete(name) { name = usv(name); const entries = formDataState(this); formDataEntries.set(this, entries.filter(entry => entry[0] !== name)); }
     get(name) { name = usv(name); return formDataState(this).find(entry => entry[0] === name)?.[1] ?? null; }
     getAll(name) { name = usv(name); return formDataState(this).filter(entry => entry[0] === name).map(entry => entry[1]); }
     has(name) { name = usv(name); return formDataState(this).some(entry => entry[0] === name); }
-    set(name, value) {
-      name = usv(name); value = usv(value);
+    set(name, value, filename = undefined) {
+      name = usv(name); value = entryValue(value, filename, arguments.length);
       const entries = formDataState(this), index = entries.findIndex(entry => entry[0] === name);
       if (index < 0) { entries.push([name, value]); return; }
       entries[index] = [name, value];
