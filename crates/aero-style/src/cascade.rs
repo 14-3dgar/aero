@@ -144,9 +144,45 @@ pub type Pseudos = [Option<Arc<ComputedStyle>>; 2];
 /// A caller's styles from an earlier cascade of the same document, sheets and
 /// device: given an element and the style it now inherits from (`None` for the
 /// root), the element's earlier style and `::before`/`::after` styles if they
-/// still hold. The traversal uses them as they are, without matching.
-pub type Reuse<'r, E> =
-    dyn Fn(E, Option<&Arc<ComputedStyle>>) -> Option<(Arc<ComputedStyle>, Pseudos)> + Sync + 'r;
+/// still hold. The traversal uses them as they are, without matching. It is
+/// asked inside query containers too: styles computed with other container
+/// sizes than this cascade's do not hold.
+pub type Reuse<'r, E> = dyn ReuseStyles<E> + 'r;
+
+/// See [`Reuse`]; a closure implements it with only `reuse`.
+pub trait ReuseStyles<E>: Sync {
+    fn reuse(
+        &self,
+        element: E,
+        parent: Option<&Arc<ComputedStyle>>,
+    ) -> Option<(Arc<ComputedStyle>, Pseudos)>;
+
+    /// Given the styles just computed for `element`, the caller's earlier
+    /// equal ones, when descendants may keep relying on them: the traversal
+    /// uses those objects instead, so descendants inheriting from the very
+    /// same style can be reused.
+    fn canonical(
+        &self,
+        _element: E,
+        _style: &Arc<ComputedStyle>,
+        _pseudos: &Pseudos,
+    ) -> Option<(Arc<ComputedStyle>, Pseudos)> {
+        None
+    }
+}
+
+impl<E, F> ReuseStyles<E> for F
+where
+    F: Fn(E, Option<&Arc<ComputedStyle>>) -> Option<(Arc<ComputedStyle>, Pseudos)> + Sync,
+{
+    fn reuse(
+        &self,
+        element: E,
+        parent: Option<&Arc<ComputedStyle>>,
+    ) -> Option<(Arc<ComputedStyle>, Pseudos)> {
+        self(element, parent)
+    }
+}
 const PSEUDOS: [PseudoElement; 2] = [PseudoElement::Before, PseudoElement::After];
 
 impl<E: Element> Default for SharingCache<E> {
@@ -400,7 +436,7 @@ where
         };
         let reused = traversal
             .reuse(root)
-            .or_else(|| traversal.reuse.and_then(|reuse| reuse(root, None)));
+            .or_else(|| traversal.reuse.and_then(|reuse| reuse.reuse(root, None)));
         let (style, pseudos) = match reused {
             Some(reused) => reused,
             None => {
@@ -414,7 +450,7 @@ where
                     scope,
                 ));
                 let pseudos = stylist.style_pseudos(root, &style, style.font_size, scope);
-                (style, pseudos)
+                traversal.canonical(root, style, pseudos)
             }
         };
         traversal.root_font_size = style.font_size;
@@ -430,6 +466,18 @@ where
     }
 
     /// Styles from the previous tree, for elements outside every query container.
+    /// Newly computed styles, or the caller's equal earlier ones.
+    fn canonical(
+        &self,
+        element: E,
+        style: Arc<ComputedStyle>,
+        pseudos: Pseudos,
+    ) -> (Arc<ComputedStyle>, Pseudos) {
+        self.reuse
+            .and_then(|reuse| reuse.canonical(element, &style, &pseudos))
+            .unwrap_or((style, pseudos))
+    }
+
     fn reuse(&self, element: E) -> Option<(Arc<ComputedStyle>, Pseudos)> {
         let previous = self.previous?;
         let style = previous.styles.get(&element)?.clone();
@@ -475,14 +523,18 @@ where
             filter: Some(&pending.filter),
             containers: &pending.containers,
         };
+        // The previous tree's styles hold outside query containers only; the
+        // caller's `reuse` answers for container descendants too (it knows
+        // whether container sizes changed since its styles were computed).
         let reused = if pending.containers.is_empty() {
-            self.reuse(element).or_else(|| {
-                self.reuse
-                    .and_then(|reuse| reuse(element, Some(&pending.parent)))
-            })
+            self.reuse(element)
         } else {
             None
-        };
+        }
+        .or_else(|| {
+            self.reuse
+                .and_then(|reuse| reuse.reuse(element, Some(&pending.parent)))
+        });
         let stats = STYLE_STATS_ON.load(std::sync::atomic::Ordering::Relaxed);
         let (style, pseudos) = match reused {
             Some(reused) => {
@@ -507,7 +559,7 @@ where
                     STYLE_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 match shared {
-                    Some(shared) => shared,
+                    Some((style, pseudos)) => self.canonical(element, style, pseudos),
                     None => {
                         let mut scratch = Vec::new();
                         let diagnostics = if self.previous.is_some() {
@@ -526,6 +578,7 @@ where
                         );
                         let pseudos =
                             stylist.style_pseudos(element, &style, self.root_font_size, scope);
+                        let (style, pseudos) = self.canonical(element, style, pseudos);
                         sharing.insert(element, &pending.parent, hints, &style, &pseudos);
                         (style, pseudos)
                     }
@@ -824,6 +877,7 @@ struct RuleData {
     /// Whether any selector uses `:has()`, computed on first use.
     uses_has: std::sync::OnceLock<bool>,
     uses_sibling_combinators: std::sync::OnceLock<bool>,
+    has_anchors: std::sync::OnceLock<Option<Arc<[crate::selector::HasAnchor]>>>,
 }
 
 /// The rules of the sheets of one shadow tree scope (CSS Scoping 1).
@@ -995,6 +1049,37 @@ impl Stylist {
         *rules
             .uses_has
             .get_or_init(|| rules.selectors.iter().any(|s| s.selector.uses_has()))
+    }
+
+    /// The `:has()` anchors of all rules ([`Selector::has_anchors`]), without
+    /// repeats; `None` when some `:has()` is placed where anchors are not
+    /// followed.
+    pub fn has_anchors(&mut self) -> Option<Arc<[crate::selector::HasAnchor]>> {
+        self.rebuild();
+        let rules = &self.rules;
+        rules
+            .has_anchors
+            .get_or_init(|| {
+                let mut all: Vec<crate::selector::HasAnchor> = Vec::new();
+                let mut one = Vec::new();
+                for s in &rules.selectors {
+                    one.clear();
+                    if !s.selector.has_anchors(&mut one) {
+                        return None;
+                    }
+                    for anchor in one.drain(..) {
+                        match all
+                            .iter_mut()
+                            .find(|a| a.selector == anchor.selector && a.subject == anchor.subject)
+                        {
+                            Some(known) => known.reach = known.reach.max(anchor.reach),
+                            None => all.push(anchor),
+                        }
+                    }
+                }
+                Some(all.into())
+            })
+            .clone()
     }
 
     /// Whether some rule has a `+` or `~` combinator.

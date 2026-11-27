@@ -2,6 +2,7 @@
 //! collection, and presentational hints for legacy HTML attributes.
 use crate::dom::{Document, NodeId, NodeKind};
 use crate::subresource::Subresources;
+use aero_style::selector::{HasAnchor, HasReach};
 use aero_style::{
     DOCUMENT_SCOPE, Declaration, Device, Element, ElementState, Origin, PresentationalHints,
     StyleTree, Stylesheet, Stylist, parse_declaration_str,
@@ -683,9 +684,155 @@ struct SnapNode<'a> {
     /// `~` and `:nth-child(… of S)` look at (adding or removing siblings
     /// touches the parent).
     before_touched: u64,
+    /// A `:has()` or `@container` rule may match differently for the
+    /// element since the prior cascade (`Snapshot::mark_has_changes`,
+    /// `Snapshot::mark_resized`).
+    has_changed: bool,
 }
 
 impl<'a> Snapshot<'a> {
+    /// Marks (`has_changed`) the elements in the flat subtrees of `resized`
+    /// query containers: `@container` rules may match them differently.
+    fn mark_resized(&mut self, resized: &aero_style::FxHashSet<NodeId>) {
+        let n = self.nodes.len();
+        // Per element: inside a resized container; flat parents may come
+        // later (slots in shadow trees), so climb until a known answer.
+        let mut inside: Vec<Option<bool>> = vec![None; n];
+        let mut chain = Vec::new();
+        for i in 0..n {
+            let mut at = i as u32;
+            let known = loop {
+                if at == NONE {
+                    break false;
+                }
+                if let Some(known) = inside[at as usize] {
+                    break known;
+                }
+                if resized.contains(&self.nodes[at as usize].node) {
+                    break true;
+                }
+                chain.push(at);
+                at = self.nodes[at as usize].flat_parent;
+            };
+            if at != NONE && inside[at as usize].is_none() {
+                inside[at as usize] = Some(true);
+            }
+            for link in chain.drain(..) {
+                inside[link as usize] = Some(known);
+            }
+        }
+        for (node, inside) in self.nodes.iter_mut().zip(inside) {
+            node.has_changed |= inside == Some(true);
+        }
+    }
+
+    /// Per element: whether it and its ancestors (in its tree, and the hosts
+    /// of shadow trees it is in) were not touched since `version`, nor
+    /// (`siblings`) their preceding siblings: selectors other than `:has()`
+    /// match its descendants as they did then.
+    fn matched_alike(&self, version: u64, siblings: bool) -> Vec<bool> {
+        let mut alike = vec![false; self.nodes.len()];
+        // Tree parents and shadow hosts come before the element.
+        for (i, node) in self.nodes.iter().enumerate() {
+            let up = |link: u32| link == NONE || alike[link as usize];
+            alike[i] = node.touched <= version
+                && (!siblings || node.before_touched <= version)
+                && up(node.parent)
+                && up(node.shadow_host);
+        }
+        alike
+    }
+
+    /// Marks the elements whose styles a `:has()` may have changed since the
+    /// cascade of `version` (`has_changed`). A `:has()` looks at its anchor's
+    /// descendants and later siblings, so the anchors of a changed element
+    /// are its inclusive ancestors and their preceding siblings; those that
+    /// match an anchor compound restyle themselves and, within the rule's
+    /// reach, the elements that match its subject compound.
+    fn mark_has_changes(&mut self, version: u64, anchors: &[HasAnchor], quirks: bool) {
+        let n = self.nodes.len();
+        let cx = aero_style::selector::MatchContext { quirks };
+        let mut visited = vec![false; n];
+        let mut changed = vec![false; n];
+        // Per element: the anchors whose reach starts there.
+        let mut reaches: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let check = |i: usize,
+                     snap: &Snapshot<'a>,
+                     changed: &mut Vec<bool>,
+                     reaches: &mut Vec<Vec<u32>>| {
+            let Some(element) = snap.element(i as u32) else {
+                return;
+            };
+            for (a, anchor) in anchors.iter().enumerate() {
+                if !anchor.selector.matches(element, &cx) {
+                    continue;
+                }
+                changed[i] = true;
+                match anchor.reach {
+                    HasReach::Anchor => {}
+                    HasReach::Descendants => reaches[i].push(a as u32),
+                    HasReach::Following => {
+                        let mut next = i as u32;
+                        while next != NONE {
+                            reaches[next as usize].push(a as u32);
+                            next = snap.nodes[next as usize].next;
+                        }
+                    }
+                }
+            }
+        };
+        for i in 0..n {
+            if self.nodes[i].touched <= version {
+                continue;
+            }
+            // Preorder: what an earlier change visited (its ancestors and their
+            // preceding siblings) comes before this element, so the climb
+            // stops where an earlier one went on.
+            let mut a = i as u32;
+            while a != NONE && !visited[a as usize] {
+                visited[a as usize] = true;
+                check(a as usize, self, &mut changed, &mut reaches);
+                let mut prev = self.nodes[a as usize].prev;
+                while prev != NONE && !visited[prev as usize] {
+                    visited[prev as usize] = true;
+                    check(prev as usize, self, &mut changed, &mut reaches);
+                    prev = self.nodes[prev as usize].prev;
+                }
+                a = self.nodes[a as usize].parent;
+            }
+        }
+        // The anchors reaching each element: its own and its parent's (parents
+        // come before their children in each tree's preorder).
+        let mut active: Vec<Option<Arc<Vec<u32>>>> = vec![None; n];
+        for i in 0..n {
+            let parent = self.nodes[i].parent;
+            let inherited = (parent != NONE)
+                .then(|| active[parent as usize].clone())
+                .flatten();
+            let own = std::mem::take(&mut reaches[i]);
+            active[i] = match (inherited, own.is_empty()) {
+                (inherited, true) => inherited,
+                (None, false) => Some(Arc::new(own)),
+                (Some(inherited), false) => {
+                    let mut all = (*inherited).clone();
+                    all.extend(own.into_iter().filter(|a| !inherited.contains(a)));
+                    Some(Arc::new(all))
+                }
+            };
+            if !changed[i]
+                && let Some(active) = &active[i]
+                && let Some(element) = self.element(i as u32)
+            {
+                changed[i] = active
+                    .iter()
+                    .any(|&a| anchors[a as usize].subject.matches(element, &cx));
+            }
+        }
+        for (node, changed) in self.nodes.iter_mut().zip(changed) {
+            node.has_changed = changed;
+        }
+    }
+
     /// Snapshots the element subtree of `root` in tree order (`root` is index 0),
     /// then the shadow trees of its hosts, each scoped by `scopes`.
     /// With `skip` (the prior cascade and whether sibling combinators are
@@ -797,6 +944,7 @@ impl<'a> Snapshot<'a> {
                     tree_scope: scope,
                     shadow_scope,
                     shadow_host: if depth == 1 { host } else { NONE },
+                    has_changed: false,
                     assigned_slot: NONE,
                     local_name: &element.name.local,
                     id: element.attr("id"),
@@ -1134,7 +1282,17 @@ fn style_snapshot<'a>(
     container_size: impl Fn(NodeId) -> Option<(f32, f32)> + Sync,
     previous: Option<&StyleTree<DomElement<'a>>>,
 ) -> StyleTree<DomElement<'a>> {
-    style_snapshot_reusing(stylist, root, scopes, container_size, previous, None, false).0
+    style_snapshot_reusing(
+        stylist,
+        root,
+        scopes,
+        container_size,
+        previous,
+        None,
+        &Default::default(),
+        false,
+    )
+    .0
 }
 
 /// A cascade's styles, the styles to keep for the next one, and the elements
@@ -1163,8 +1321,10 @@ struct PriorStyle {
 /// restyles its whole subtree, including a host's shadow tree and the light
 /// children slotted into it). The cascade-wide inputs must match too: the
 /// device, the sheets and the trees they apply to, the interaction state and
-/// the flat tree (`flat_epoch`: shadow attachment, manual slot assignment);
-/// documents with `:has()` rules never reuse.
+/// the flat tree (`flat_epoch`: shadow attachment, manual slot assignment)
+/// and the query container sizes (a cascade uses the sizes the last layout
+/// measured; styles computed with other sizes are not reused); documents
+/// with `:has()` rules never reuse.
 pub(crate) struct StylePrior {
     version: u64,
     /// The cascade's render generation (`Document::begin_render`): subtrees
@@ -1181,10 +1341,44 @@ pub(crate) struct StylePrior {
     interaction: crate::dom::Interaction,
     /// By the node's arena index.
     styles: Vec<Option<PriorStyle>>,
+    /// The query container sizes the styles were computed with, and the
+    /// sizes the layout after the cascade measured (the next cascade's).
+    container_sizes: Arc<ContainerSizes>,
+    measured: Option<Arc<ContainerSizes>>,
+}
+
+/// Content-box sizes of query containers, as layout measured them.
+pub(crate) type ContainerSizes = std::collections::HashMap<NodeId, (f32, f32)>;
+
+/// Query container sizes equal for styling (the NaN heights of inline-size
+/// containers are equal).
+pub(crate) fn same_size(a: (f32, f32), b: (f32, f32)) -> bool {
+    let same = |x: f32, y: f32| (x.is_nan() && y.is_nan()) || (x - y).abs() < 0.01;
+    same(a.0, b.0) && same(a.1, b.1)
+}
+
+/// The query containers whose sizes differ between `a` and `b` (or that
+/// only one has).
+fn changed_containers(a: &ContainerSizes, b: &ContainerSizes) -> aero_style::FxHashSet<NodeId> {
+    let differ = |from: &ContainerSizes, to: &ContainerSizes| {
+        from.iter()
+            .filter(|(id, size)| to.get(id).is_none_or(|other| !same_size(**size, *other)))
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>()
+    };
+    differ(a, b).into_iter().chain(differ(b, a)).collect()
+}
+
+impl StylePrior {
+    /// Records the container sizes the layout of these styles measured.
+    pub(crate) fn set_measured(&mut self, sizes: Arc<ContainerSizes>) {
+        self.measured = Some(sizes);
+    }
 }
 
 /// `style_snapshot` that takes element styles from `prior` where they still
 /// hold, and returns this cascade's styles to keep if `keep`.
+#[allow(clippy::too_many_arguments)]
 fn style_snapshot_reusing<'a>(
     stylist: &mut Stylist,
     root: DomElement<'a>,
@@ -1192,11 +1386,18 @@ fn style_snapshot_reusing<'a>(
     container_size: impl Fn(NodeId) -> Option<(f32, f32)> + Sync,
     previous: Option<&StyleTree<DomElement<'a>>>,
     prior: Option<&StylePrior>,
+    resized: &aero_style::FxHashSet<NodeId>,
     keep: bool,
 ) -> Restyled<'a> {
     // Unchanged subtrees are left out of the snapshot (not with a previous
     // tree: container query passes restyle everything they reach).
-    let skip = previous.is_none() && std::env::var_os("AERO_NO_STYLE_SKIP").is_none();
+    // (Not with `:has()` either: an unchanged subtree's root may match
+    // differently after a change among its later siblings.)
+    // (Nor when query containers were resized: their subtrees restyle.)
+    let skip = previous.is_none()
+        && !stylist.uses_has()
+        && resized.is_empty()
+        && std::env::var_os("AERO_NO_STYLE_SKIP").is_none();
     if skip
         && let Some(styled) = style_snapshot_pass(
             stylist,
@@ -1205,6 +1406,7 @@ fn style_snapshot_reusing<'a>(
             &container_size,
             previous,
             prior,
+            resized,
             keep,
             true,
         )
@@ -1221,10 +1423,80 @@ fn style_snapshot_reusing<'a>(
         &container_size,
         previous,
         prior,
+        resized,
         keep,
         false,
     )
     .expect("a pass without left-out subtrees completes")
+}
+
+/// A prior cascade's styles for `style_snapshot_pass`.
+struct PriorReuse<'p, 's, 'a> {
+    prior: &'p StylePrior,
+    snap: &'s Snapshot<'a>,
+    siblings: bool,
+    /// By snapshot index: `Snapshot::matched_alike`.
+    matched_alike: Vec<bool>,
+}
+
+impl PriorReuse<'_, '_, '_> {
+    fn kept(&self, node: &SnapNode<'_>) -> Option<&PriorStyle> {
+        self.prior
+            .styles
+            .get(node.node.arena_index())?
+            .as_ref()
+            .filter(|kept| kept.node == node.node)
+    }
+}
+
+impl<'s, 'a> aero_style::ReuseStyles<SnapElement<'s, 'a>> for PriorReuse<'_, 's, 'a> {
+    fn reuse(
+        &self,
+        e: SnapElement<'s, 'a>,
+        parent: Option<&Arc<aero_style::ComputedStyle>>,
+    ) -> Option<(Arc<aero_style::ComputedStyle>, aero_style::Pseudos)> {
+        let version = self.prior.version;
+        let node = e.node();
+        if node.touched > version
+            || node.has_changed
+            || (self.siblings && node.before_touched > version)
+            || self
+                .snap
+                .nodes
+                .get(node.flat_parent as usize)
+                .is_some_and(|parent| parent.touched > version)
+        {
+            return None;
+        }
+        let kept = self.kept(node)?;
+        match (parent, &kept.parent) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (None, None) => {}
+            _ => return None,
+        }
+        Some((kept.style.clone(), kept.pseudos.clone()))
+    }
+
+    /// The prior styles when equal to the new ones, for an element whose
+    /// descendants match selectors as they did then: they may keep theirs.
+    fn canonical(
+        &self,
+        e: SnapElement<'s, 'a>,
+        style: &Arc<aero_style::ComputedStyle>,
+        pseudos: &aero_style::Pseudos,
+    ) -> Option<(Arc<aero_style::ComputedStyle>, aero_style::Pseudos)> {
+        if !self
+            .matched_alike
+            .get(e.index as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let kept = self.kept(e.node())?;
+        (*kept.style == **style && kept.pseudos == *pseudos)
+            .then(|| (kept.style.clone(), kept.pseudos.clone()))
+    }
 }
 
 /// One `style_snapshot_reusing` pass; with `skip`, None if a left-out
@@ -1237,6 +1509,7 @@ fn style_snapshot_pass<'a>(
     container_size: &(impl Fn(NodeId) -> Option<(f32, f32)> + Sync),
     previous: Option<&StyleTree<DomElement<'a>>>,
     prior: Option<&StylePrior>,
+    resized: &aero_style::FxHashSet<NodeId>,
     keep: bool,
     skip: bool,
 ) -> Option<Restyled<'a>> {
@@ -1244,41 +1517,35 @@ fn style_snapshot_pass<'a>(
     // their insertion and removal stamp the parent, which restyles it and so
     // all of its children.
     let siblings = prior.is_some() && stylist.uses_sibling_combinators();
-    let snap = Snapshot::new(
+    let mut snap = Snapshot::new(
         root,
         scopes,
         prior.filter(|_| skip).map(|prior| (prior, siblings)),
     );
+    if let Some(prior) = prior
+        && stylist.uses_has()
+        && let Some(anchors) = stylist.has_anchors()
+    {
+        snap.mark_has_changes(prior.version, &anchors, stylist.quirks_mode);
+    }
+    if !resized.is_empty() {
+        snap.mark_resized(resized);
+    }
+    let snap = snap;
     let previous = previous.map(|tree| snap.snap_tree(tree));
     let first = snap.element(0).expect("the root is snapshotted");
     let hints = |e: SnapElement<'_, '_>| e.node().hints.clone();
     let sizes = |e: SnapElement<'_, '_>| container_size(e.node().node);
-    let reuse = |e: SnapElement<'_, '_>, parent: Option<&Arc<aero_style::ComputedStyle>>| {
-        let prior = prior?;
-        let node = e.node();
-        if node.touched > prior.version
-            || (siblings && node.before_touched > prior.version)
-            || snap
-                .nodes
-                .get(node.flat_parent as usize)
-                .is_some_and(|parent| parent.touched > prior.version)
-        {
-            return None;
-        }
-        let kept = prior
-            .styles
-            .get(node.node.arena_index())?
-            .as_ref()
-            .filter(|kept| kept.node == node.node)?;
-        match (parent, &kept.parent) {
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
-            (None, None) => {}
-            _ => return None,
-        }
-        Some((kept.style.clone(), kept.pseudos.clone()))
-    };
-    let reuse: Option<&aero_style::Reuse<'_, SnapElement<'_, '_>>> =
-        prior.is_some().then_some(&reuse);
+    let matched_alike = prior.map(|prior| snap.matched_alike(prior.version, siblings));
+    let reuse = prior.map(|prior| PriorReuse {
+        prior,
+        snap: &snap,
+        siblings,
+        matched_alike: matched_alike.unwrap_or_default(),
+    });
+    let reuse = reuse
+        .as_ref()
+        .map(|reuse| reuse as &aero_style::Reuse<'_, SnapElement<'_, '_>>);
     let tree = if snap.nodes.len() >= PARALLEL_STYLE_MIN_ELEMENTS
         && std::env::var_os("AERO_SEQ_STYLE").is_none()
     {
@@ -1440,6 +1707,8 @@ pub struct StyledDocument<'a> {
     stylist: std::cell::RefCell<Stylist>,
     /// Some author rule depends on a `@container` query.
     pub has_container_rules: bool,
+    /// The query container sizes the styles were computed with.
+    pub container_sizes: Arc<ContainerSizes>,
     scopes: ShadowScopes,
 }
 
@@ -1454,12 +1723,14 @@ impl<'a> StyledDocument<'a> {
     ) -> Option<StyledDocument<'a>> {
         let root = document_element(doc)?;
         let mut stylist = self.stylist.borrow_mut();
+        // Styles computed without container sizes stay when no condition
+        // holds with the measured ones.
         let any_applies = sizes.iter().any(|(id, &size)| {
             DomElement::new(doc, *id)
                 .and_then(|e| self.tree.get(e))
                 .is_some_and(|s| stylist.container_condition_holds(&s.container_name, size))
         });
-        if !any_applies {
+        if !any_applies && self.container_sizes.is_empty() {
             return None;
         }
         let tree = style_snapshot(
@@ -1478,6 +1749,7 @@ impl<'a> StyledDocument<'a> {
             font_faces: self.font_faces.clone(),
             stylist: std::cell::RefCell::new(Stylist::empty(*stylist.device())),
             has_container_rules: false,
+            container_sizes: Arc::new(sizes.clone()),
             scopes: self.scopes.clone(),
         })
     }
@@ -1563,7 +1835,9 @@ pub(crate) fn style_document_kept<'a>(
     let sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)> =
         stylist.stylesheets().cloned().collect();
     let quirks = doc.quirks == html5ever::interface::QuirksMode::Quirks;
-    let keep = keep && !stylist.uses_has();
+    // `:has()` anchors are followed (`mark_has_changes`), except in
+    // `::slotted()` and `:host()`: there a change may restyle anything.
+    let keep = keep && (!stylist.uses_has() || stylist.has_anchors().is_some());
     let sheet_scopes = stylist.sheet_scopes().to_vec();
     if std::env::var_os("AERO_DEBUG_PRIOR").is_some()
         && let Some(prior) = prior
@@ -1584,9 +1858,24 @@ pub(crate) fn style_document_kept<'a>(
             && doc.flat_epoch() <= prior.version
             && sheets_compatible(doc, prior, &sheets, &sheet_scopes, &scopes)
     });
+    // Query containers keep the sizes the last layout measured; the layout
+    // after this cascade restyles if they turn out different.
+    let container_sizes: Arc<ContainerSizes> = prior
+        .and_then(|prior| prior.measured.clone())
+        .unwrap_or_default();
     let prior_generation = prior.map(|prior| prior.generation);
-    let (tree, kept, unchanged) =
-        style_snapshot_reusing(&mut stylist, root, &scopes, |_| None, None, prior, keep);
+    let (tree, kept, unchanged) = style_snapshot_reusing(
+        &mut stylist,
+        root,
+        &scopes,
+        |id| container_sizes.get(&id).copied(),
+        None,
+        prior,
+        &prior
+            .map(|prior| changed_containers(&prior.container_sizes, &container_sizes))
+            .unwrap_or_default(),
+        keep,
+    );
     let font_faces = stylist
         .stylesheets()
         .filter(|(origin, _)| *origin == Origin::Author)
@@ -1595,19 +1884,19 @@ pub(crate) fn style_document_kept<'a>(
     let has_container_rules = stylist
         .stylesheets()
         .any(|(_, sheet)| sheet.has_container_rules());
-    let kept = kept
-        .filter(|_| !has_container_rules)
-        .map(|styles| StylePrior {
-            version: doc.version(),
-            generation,
-            device,
-            quirks,
-            sheets,
-            sheet_scopes,
-            shadow_scopes: scopes.clone(),
-            interaction: doc.interaction,
-            styles,
-        });
+    let kept = kept.map(|styles| StylePrior {
+        version: doc.version(),
+        generation,
+        device,
+        quirks,
+        sheets,
+        sheet_scopes,
+        shadow_scopes: scopes.clone(),
+        interaction: doc.interaction,
+        styles,
+        container_sizes: container_sizes.clone(),
+        measured: None,
+    });
     Some((
         StyledDocument {
             tree,
@@ -1618,6 +1907,7 @@ pub(crate) fn style_document_kept<'a>(
             font_faces,
             stylist: std::cell::RefCell::new(stylist),
             has_container_rules,
+            container_sizes,
             scopes,
         },
         kept,
@@ -2504,6 +2794,114 @@ mod tests {
             assert_eq!(styles, fresh(&doc), "after {name}");
             prior = next;
         }
+    }
+
+    #[test]
+    fn has_rules_restyle_what_their_anchors_reach() {
+        let html = br#"<style>
+            .host:has(.flag) .child { color: red }
+            section:has(+ .after) p { margin-left: 2px }
+            li:has(~ .later) { font-weight: bold }
+            div:not(:has(.x)) > em { color: green }
+            .a:has(.y) + .b { color: blue }
+        </style>
+        <div id=far><p>far</p></div>
+        <div id=host class=host><p id=deep><span id=s>x</span></p><i class=child>c</i></div>
+        <section id=sec><p>in</p></section><div id=next></div>
+        <ul><li id=l1>1</li><li id=l2>2</li><li id=l3>3</li></ul>
+        <div id=nx><em>e</em><b id=xb>b</b></div>
+        <div id=a class=a><u id=au>u</u></div><div id=b class=b>b</div>"#;
+        let mut doc = crate::parser::parse(html).unwrap();
+        let device = Device::default();
+        let values = |styled: &StyledDocument<'_>| {
+            let mut styles: Vec<(String, String)> = styled
+                .tree
+                .styles
+                .iter()
+                .map(|(e, s)| (format!("{:?}", e.id), format!("{s:?}")))
+                .collect();
+            styles.sort();
+            styles
+        };
+        let fresh = |doc: &Document| values(&style_document(doc, device).unwrap());
+        let round = |doc: &Document, prior: Option<&StylePrior>| {
+            let (styled, kept) =
+                style_document_kept(doc, device, &mut Subresources::none(), prior, true).unwrap();
+            let far = doc.get_element_by_id("far").unwrap();
+            let far = styled
+                .tree
+                .styles
+                .iter()
+                .find(|(e, _)| e.id == far)
+                .map(|(_, s)| s.clone())
+                .unwrap();
+            (
+                values(&styled),
+                kept.expect("documents with :has() keep styles"),
+                far,
+            )
+        };
+        let (_, mut prior, mut far) = round(&doc, None);
+        let id = |doc: &Document, name: &str| doc.get_element_by_id(name).unwrap();
+        type Mutation = fn(&mut Document, &dyn Fn(&Document, &str) -> NodeId);
+        let mutations: [(&str, Mutation); 9] = [
+            ("deep flag", |d, id| {
+                d.set_attribute(id(d, "s"), "class", "flag").unwrap()
+            }),
+            ("flag gone", |d, id| {
+                d.set_attribute(id(d, "s"), "class", "").unwrap()
+            }),
+            ("next sibling", |d, id| {
+                d.set_attribute(id(d, "next"), "class", "after").unwrap()
+            }),
+            ("later item", |d, id| {
+                d.set_attribute(id(d, "l3"), "class", "later").unwrap()
+            }),
+            ("negated", |d, id| {
+                d.set_attribute(id(d, "xb"), "class", "x").unwrap()
+            }),
+            ("following", |d, id| {
+                d.set_attribute(id(d, "au"), "class", "y").unwrap()
+            }),
+            ("removed child", |d, id| {
+                let au = id(d, "au");
+                d.detach(au).unwrap();
+            }),
+            ("inserted", |d, id| {
+                let p = id(d, "deep");
+                let flag = d.create_element(html5ever::QualName::new(
+                    None,
+                    html5ever::ns!(html),
+                    html5ever::LocalName::from("b"),
+                ));
+                d.set_attribute(flag, "class", "flag").unwrap();
+                d.append(p, flag).unwrap();
+            }),
+            ("nothing", |_, _| {}),
+        ];
+        for (name, mutate) in mutations {
+            mutate(&mut doc, &id);
+            let (styles, next, next_far) = round(&doc, Some(&prior));
+            assert_eq!(styles, fresh(&doc), "after {name}");
+            // Elements out of every anchor's reach (and before the changes:
+            // sibling combinators restyle later siblings) keep their styles.
+            assert!(Arc::ptr_eq(&far, &next_far), "after {name}");
+            (prior, far) = (next, next_far);
+        }
+    }
+
+    #[test]
+    fn container_sizes_compare_nan_heights_as_equal() {
+        let doc = crate::parser::parse(b"<p id=a></p><p id=b></p><p id=c></p>").unwrap();
+        let id = |name| doc.get_element_by_id(name).unwrap();
+        let a: ContainerSizes = [(id("a"), (10., f32::NAN)), (id("b"), (5., 6.))].into();
+        let mut b = a.clone();
+        assert!(changed_containers(&a, &b).is_empty());
+        b.insert(id("b"), (5., 7.));
+        b.insert(id("c"), (1., 1.));
+        let changed = changed_containers(&a, &b);
+        assert_eq!(changed.len(), 2);
+        assert!(changed.contains(&id("b")) && changed.contains(&id("c")));
     }
 
     #[test]

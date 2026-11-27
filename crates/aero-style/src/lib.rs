@@ -14,7 +14,9 @@ pub mod transform;
 pub mod values;
 pub mod variables;
 
-pub use cascade::{CascadeLevel, PresentationalHints, Pseudos, Reuse, StyleTree, Stylist};
+pub use cascade::{
+    CascadeLevel, PresentationalHints, Pseudos, Reuse, ReuseStyles, StyleTree, Stylist,
+};
 pub use computed::{
     BOTTOM, ComputedBackgroundSize, ComputedFlexBasis, ComputedImage, ComputedLineHeight,
     ComputedShadow, ComputedStyle, ComputedVerticalAlign, LEFT, RIGHT, TOP, TextDecoration,

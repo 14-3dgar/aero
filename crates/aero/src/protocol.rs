@@ -279,7 +279,7 @@ pub(crate) fn prepare_layout<'a>(
 /// `render::LayoutMemo`), with the inputs they hold for.
 #[cfg_attr(not(feature = "script"), allow(dead_code))]
 pub(crate) struct KeptLayout {
-    /// `None` when the document's styles depend on layout (`@container`).
+    /// `None` when the layout restyled for changed query container sizes.
     memo: Option<std::sync::Arc<render::LayoutMemo>>,
     /// The cascade's styles (`None` when they may not be reused).
     styles: Option<crate::style::StylePrior>,
@@ -377,7 +377,7 @@ pub(crate) fn prepare_layout_kept<'a>(
         let memo = keep
             .and_then(|(kept, resources)| kept.filter(|kept| kept.inputs == inputs(resources)))
             .and_then(|kept| kept.memo.clone());
-        let (list, restyled, memo) = render::layout_document_memo(
+        let (list, restyled, memo, measured) = render::layout_document_memo(
             doc,
             current,
             width,
@@ -387,6 +387,11 @@ pub(crate) fn prepare_layout_kept<'a>(
             keep.is_some(),
         )?;
         if let Some((_, resources)) = keep {
+            // The next cascade styles query containers at the sizes measured now.
+            let mut kept_styles = kept_styles;
+            if let (Some(kept), Some(measured)) = (&mut kept_styles, measured) {
+                kept.set_measured(measured);
+            }
             next_kept = Some(KeptLayout {
                 memo: memo.map(std::sync::Arc::new),
                 styles: kept_styles,

@@ -187,6 +187,71 @@ pub enum Simple {
     HostContext(Box<Selector>),
 }
 
+impl Simple {
+    /// Whether this is or contains `:has()`.
+    fn uses_has(&self) -> bool {
+        match self {
+            Simple::Has(_) => true,
+            Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                list.iter().any(Selector::uses_has)
+            }
+            Simple::Host(Some(arg)) | Simple::HostContext(arg) => arg.uses_has(),
+            _ => false,
+        }
+    }
+}
+
+/// An element whose `:has()` match a selector depends on: one matching
+/// `selector` (the anchor's compound without its `:has()`). When what the
+/// `:has()` looks at changes (the anchor's descendants and later siblings),
+/// the selector's matches may change within `reach` of the anchor.
+/// Beyond the anchor itself, only elements matching `subject` (the rule's
+/// subject compound without its `:has()`) may match differently.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HasAnchor {
+    pub selector: Selector,
+    pub reach: HasReach,
+    pub subject: Selector,
+}
+
+/// A selector of one compound of `simples`.
+fn compound_selector(simples: Vec<Simple>) -> Selector {
+    Selector {
+        compounds: vec![Compound {
+            simples,
+            combinator: None,
+        }],
+        pseudo_element: None,
+        slotted: None,
+        specificity: Specificity::default(),
+    }
+}
+
+impl HasAnchor {
+    fn new(simples: Vec<Simple>, reach: HasReach) -> Self {
+        HasAnchor {
+            selector: compound_selector(simples),
+            reach,
+            subject: compound_selector(Vec::new()),
+        }
+    }
+
+    fn simples(&self) -> &[Simple] {
+        &self.selector.compounds[0].simples
+    }
+}
+
+/// The elements a selector may match through a `:has()` anchor, by extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HasReach {
+    /// The anchor itself.
+    Anchor,
+    /// The anchor and its descendants.
+    Descendants,
+    /// The anchor, its later siblings and all their descendants.
+    Following,
+}
+
 /// One compound selector and the combinator that links it to the compound on its left.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Compound {
@@ -212,21 +277,91 @@ impl Selector {
     /// Whether the selector contains `:has()` (at any depth), whose matches
     /// depend on descendants and later siblings.
     pub fn uses_has(&self) -> bool {
-        fn simple(s: &Simple) -> bool {
-            match s {
-                Simple::Has(_) => true,
-                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
-                    list.iter().any(Selector::uses_has)
-                }
-                Simple::Host(Some(arg)) | Simple::HostContext(arg) => arg.uses_has(),
-                _ => false,
-            }
-        }
         self.compounds
             .iter()
             .flat_map(|c| &c.simples)
             .chain(self.slotted.iter().flatten())
-            .any(simple)
+            .any(Simple::uses_has)
+    }
+
+    /// The elements whose `:has()` matches the selector's matches depend
+    /// on, as compounds an anchor matches apart from its `:has()`, each with
+    /// the elements around the anchor that the selector may match through it
+    /// (see [`HasAnchor`]). `false` when a `:has()` is inside `::slotted()`
+    /// or `:host()`, whose anchors are not followed.
+    pub fn has_anchors(&self, out: &mut Vec<HasAnchor>) -> bool {
+        if self.slotted.iter().flatten().any(Simple::uses_has) {
+            return false;
+        }
+        let first = out.len();
+        for (k, compound) in self.compounds.iter().enumerate() {
+            // Compounds are right-to-left: the combinators between the subject
+            // and compound `k` are those of compounds 0..k.
+            let reach = if k == 0 {
+                HasReach::Anchor
+            } else if self.compounds[..k].iter().any(|c| {
+                matches!(
+                    c.combinator,
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+                )
+            }) {
+                HasReach::Following
+            } else {
+                HasReach::Descendants
+            };
+            let stripped = || -> Vec<Simple> {
+                compound
+                    .simples
+                    .iter()
+                    .filter(|s| !s.uses_has())
+                    .cloned()
+                    .collect()
+            };
+            for simple in &compound.simples {
+                match simple {
+                    Simple::Has(_) => out.push(HasAnchor::new(stripped(), reach)),
+                    Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                        for inner in list.iter().filter(|s| s.uses_has()) {
+                            let mut anchors = Vec::new();
+                            if !inner.has_anchors(&mut anchors) {
+                                return false;
+                            }
+                            for anchor in anchors {
+                                out.push(if anchor.reach == HasReach::Anchor {
+                                    // Anchored at this compound's element: it
+                                    // matters only where the rest of both match.
+                                    let mut simples = stripped();
+                                    simples.extend(anchor.simples().iter().cloned());
+                                    HasAnchor::new(simples, reach)
+                                } else {
+                                    HasAnchor {
+                                        reach: anchor.reach.max(reach),
+                                        ..anchor
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    Simple::Host(Some(arg)) | Simple::HostContext(arg) if arg.uses_has() => {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // What this selector matches through its anchors are its subjects.
+        let subject = compound_selector(
+            self.compounds[0]
+                .simples
+                .iter()
+                .filter(|s| !s.uses_has())
+                .cloned()
+                .collect(),
+        );
+        for anchor in &mut out[first..] {
+            anchor.subject = subject.clone();
+        }
+        true
     }
 
     /// Whether the selector has a `+` or `~` combinator (at any depth), so an

@@ -5854,13 +5854,23 @@ pub fn layout_document_with_styles<'a>(
     images: &super::ImageCache,
 ) -> anyhow::Result<(DisplayList, Option<StyledDocument<'a>>)> {
     layout_document_memo(document, styled, width, height, images, None, false)
-        .map(|(list, styles, _)| (list, styles))
+        .map(|(list, styles, _, _)| (list, styles))
 }
+
+/// A layout's display list, its final styles when a second cascade with
+/// measured query container sizes was needed, its memo (when kept), and the
+/// query container sizes it measured (documents with `@container` rules).
+pub(crate) type LaidOut<'a> = (
+    DisplayList,
+    Option<StyledDocument<'a>>,
+    Option<LayoutMemo>,
+    Option<std::sync::Arc<crate::style::ContainerSizes>>,
+);
 
 /// `layout_document_with_styles` that replays the unchanged parts of `memo`,
 /// the same document's previous layout under the same viewport, resources and
 /// fonts (the caller checks those), and returns this layout's memo if `keep`.
-/// Documents with `@container` rules neither use nor keep one.
+/// A layout that restyles for changed query container sizes keeps none.
 pub(crate) fn layout_document_memo<'a>(
     document: &'a Document,
     styled: &StyledDocument<'a>,
@@ -5869,9 +5879,9 @@ pub(crate) fn layout_document_memo<'a>(
     images: &super::ImageCache,
     memo: Option<std::sync::Arc<LayoutMemo>>,
     keep: bool,
-) -> anyhow::Result<(DisplayList, Option<StyledDocument<'a>>, Option<LayoutMemo>)> {
+) -> anyhow::Result<LaidOut<'a>> {
     let caching = LAYOUT_CACHING.with(std::cell::Cell::get);
-    let memoize = caching && !styled.has_container_rules;
+    let memoize = caching;
     let memo = memo.filter(|m| memoize && document.flat_epoch() <= m.version);
     let root =
         BoxRef::new(document_element(document).expect("styled documents have a root element"));
@@ -5946,16 +5956,32 @@ pub(crate) fn layout_document_memo<'a>(
             layout.items.extend(chunk.items);
         }
     }
-    // `@container` rules need container sizes: restyle with them and lay out again.
-    if styled.has_container_rules
-        && !layout.container_sizes.is_empty()
-        && let Some(restyled) =
-            styled.restyle_with_container_sizes(document, &layout.container_sizes)
-    {
-        let (list, final_styles) =
-            layout_document_with_styles(document, &restyled, width, height, images)?;
-        return Ok((list, Some(final_styles.unwrap_or(restyled)), None));
-    }
+    // `@container` rules need container sizes: the cascade used the sizes
+    // the last layout measured; if this layout measured others, restyle with
+    // them and lay out again. Containers in replayed subtrees were not laid
+    // out again, so they kept their sizes.
+    let measured = if styled.has_container_rules {
+        let mut sizes = (*styled.container_sizes).clone();
+        let changed = layout.container_sizes.iter().any(|(id, size)| {
+            sizes
+                .get(id)
+                .is_none_or(|old| !crate::style::same_size(*old, *size))
+        });
+        sizes.extend(layout.container_sizes.iter().map(|(id, size)| (*id, *size)));
+        if changed && let Some(restyled) = styled.restyle_with_container_sizes(document, &sizes) {
+            let (list, final_styles) =
+                layout_document_with_styles(document, &restyled, width, height, images)?;
+            return Ok((
+                list,
+                Some(final_styles.unwrap_or(restyled)),
+                None,
+                Some(std::sync::Arc::new(sizes)),
+            ));
+        }
+        Some(std::sync::Arc::new(sizes))
+    } else {
+        None
+    };
     let kept = (keep && memoize).then(|| layout.take_memo());
     // Canvas background: the root's, else the body's (HTML §15.3.2).
     let body_background = document
@@ -6032,6 +6058,7 @@ pub(crate) fn layout_document_memo<'a>(
         },
         None,
         kept,
+        measured,
     ))
 }
 
@@ -6262,7 +6289,7 @@ mod cache_tests {
         let styled = style_document(document, device).unwrap();
         let images = super::super::ImageCache::default();
         RECALLS.with(|r| r.set(0));
-        let (list, _, kept) =
+        let (list, _, kept, _) =
             layout_document_memo(document, &styled, 400, 300, &images, memo, true).unwrap();
         let boxes: Vec<String> = list
             .boxes
