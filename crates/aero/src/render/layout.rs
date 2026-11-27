@@ -327,6 +327,11 @@ impl HBox {
     }
 }
 
+/// Whether `width` depends on the containing block's width.
+fn percent_width(s: &ComputedStyle) -> bool {
+    matches!(s.width, ComputedSize::LengthPercentage(lp) if lp.has_percentage())
+}
+
 fn frame_h(s: &ComputedStyle, cb_width: f32) -> f32 {
     s.border_width[LEFT]
         + s.border_width[RIGHT]
@@ -938,6 +943,11 @@ impl<'a> Layout<'a> {
             {
                 return (0., w);
             }
+            // A replaced element with a percentage width is compressible: no
+            // min-content contribution, its natural width as max-content.
+            if percent_width(s) {
+                return (0., w);
+            }
             return (w, w);
         }
         if let Some(widget) = self.widget(e) {
@@ -1259,7 +1269,15 @@ impl<'a> Layout<'a> {
             (ComputedSize::LengthPercentage(lp), Some(cb)) => Some(lp.resolve(cb)),
             _ => None,
         };
-        let w = forced_width.or_else(|| s.width.resolve(cb_width).map(|v| content(v, fh)));
+        // In intrinsic sizing (no containing width yet) a percentage width
+        // has nothing to resolve against and behaves as `auto` (CSS Sizing 3
+        // §5.2.1: cyclic percentages of replaced elements).
+        let intrinsic_percent = cb_width <= 0. && percent_width(s);
+        let w = forced_width.or_else(|| {
+            (!intrinsic_percent)
+                .then(|| s.width.resolve(cb_width).map(|v| content(v, fh)))
+                .flatten()
+        });
         let h = height_of(s.height).map(|v| content(v, fv));
         let ratio = match s.aspect_ratio {
             (false, Some(r)) => r,
@@ -6321,6 +6339,18 @@ mod cache_tests {
             }
         }
         assert_eq!(green_width(&json), Some(400.));
+    }
+
+    #[test]
+    fn percentage_sized_replaced_elements_contribute_their_natural_width() {
+        // `svg { width: 100% }` in a shrink-to-fit box: the percentage is
+        // cyclic, so the box sizes to the natural width and the SVG fills it.
+        let html = br#"<!doctype html><style>body { margin: 0 } svg { width: 100%; height: 100% }</style>
+            <div style="display: inline-block"><svg viewBox="0 0 100 20" width="100" height="20"><rect width="100" height="20" fill="rgb(0, 0, 255)"/></svg></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(json.contains(r#""width":100.0,"height":20.0"#), "{json}");
     }
 
     #[test]
