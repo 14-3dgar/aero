@@ -922,6 +922,63 @@ fn parse_angle<'i>(input: &mut Parser<'i>) -> ParseResult<f32> {
     }
 }
 
+/// The contents of `image-set()` (CSS Images 4 §2.2): the option for a 1x
+/// display, the lowest resolution of at least 1x (else the highest), among
+/// options of types Aero decodes.
+fn parse_image_set<'i>(input: &mut Parser<'i>) -> ParseResult<Image> {
+    let options = input.parse_comma_separated(|i| {
+        let image = match i.try_parse(|i| i.expect_string().map(|s| s.to_string())) {
+            Ok(url) => Image::Url(url),
+            Err(_) => parse_image(i)?,
+        };
+        let mut resolution = 1.0;
+        let mut supported = true;
+        for _ in 0..2 {
+            if let Ok(x) = i.try_parse(|i| match i.next()?.clone() {
+                Token::Dimension { value, unit, .. } => Ok(match_ignore_ascii_case! { &unit,
+                    "x" | "dppx" => value,
+                    "dpi" => value / 96.0,
+                    "dpcm" => value * 2.54 / 96.0,
+                    _ => return invalid(i),
+                }),
+                _ => invalid(i),
+            }) {
+                resolution = x;
+            } else if let Ok(kind) = i.try_parse(|i| {
+                i.expect_function_matching("type")?;
+                i.parse_nested_block(|i| -> ParseResult<String> {
+                    Ok(i.expect_string()?.to_ascii_lowercase())
+                })
+            }) {
+                supported = matches!(
+                    kind.as_str(),
+                    "image/png"
+                        | "image/jpeg"
+                        | "image/gif"
+                        | "image/webp"
+                        | "image/svg+xml"
+                        | "image/avif"
+                        | "image/bmp"
+                );
+            }
+        }
+        Ok((image, resolution, supported))
+    })?;
+    let usable = || {
+        options
+            .iter()
+            .filter(|(_, resolution, supported)| *supported && *resolution > 0.0)
+    };
+    let chosen = usable()
+        .filter(|(_, resolution, _)| *resolution >= 1.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .or_else(|| usable().max_by(|a, b| a.1.total_cmp(&b.1)));
+    match chosen {
+        Some((image, _, _)) => Ok(image.clone()),
+        None => invalid(input),
+    }
+}
+
 fn parse_image<'i>(input: &mut Parser<'i>) -> ParseResult<Image> {
     if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
         return Ok(Image::None);
@@ -939,6 +996,7 @@ fn parse_image<'i>(input: &mut Parser<'i>) -> ParseResult<Image> {
             let url = input.parse_nested_block(|i| Ok(i.expect_string()?.to_string()))?;
             return Ok(Image::Url(url));
         }
+        "image-set" | "-webkit-image-set" => return input.parse_nested_block(parse_image_set),
         _ => return invalid(input),
     };
     input.parse_nested_block(|i| {
@@ -3205,6 +3263,27 @@ mod tests {
             panic!()
         };
         assert_eq!(images[1], Image::Url("a.png".into()));
+    }
+
+    #[test]
+    fn image_sets_pick_the_1x_option() {
+        let image = |css: &str| match &values("background-image", css)[0].1 {
+            Value::Images(images) => images[0].clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            image(r#"image-set(url("gauge@2x.png") 2x, url("gauge.png") 1x)"#),
+            Image::Url("gauge.png".into())
+        );
+        assert_eq!(
+            image(r#"-webkit-image-set("a.png" 1.5x, "b.png" 3x)"#),
+            Image::Url("a.png".into())
+        );
+        // Only higher resolutions: the closest; unknown types are skipped.
+        assert_eq!(
+            image(r#"image-set("a.jxl" type("image/jxl") 1x, "b.png" 0.5x)"#),
+            Image::Url("b.png".into())
+        );
     }
 
     #[test]
