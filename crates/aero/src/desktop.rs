@@ -1436,7 +1436,10 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
         .expect("open Aero window");
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit();
+                // Not from inside the close: on X11 GPUI calls this while it
+                // holds its client state, which quit borrows again (a panic
+                // on every window close).
+                cx.defer(|cx| cx.quit());
             }
         })
         .detach();
