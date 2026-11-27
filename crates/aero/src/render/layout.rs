@@ -2932,8 +2932,25 @@ impl<'a> Layout<'a> {
             _ => None,
         };
         let border_width = width + frame;
+        // Both insets and the width fixed: `auto` margins take the space left
+        // (CSS 2.1 §10.3.7), equally when both are auto (centering), with
+        // the left one 0 when it would be negative.
+        let auto_x = |free: f32, before: bool, after: bool| match (before, after) {
+            (true, true) => (free / 2.).max(0.),
+            (true, false) => free,
+            _ => 0.,
+        };
+        let margin_auto = |side: usize| s.margin[side].resolve(cb.width).is_none();
+        let shift_x = match (s.width.resolve(cb.width), l, r) {
+            (Some(_), Some(l), Some(r)) => auto_x(
+                cb.width - l - r - ml - mr - border_width,
+                margin_auto(LEFT),
+                margin_auto(RIGHT),
+            ),
+            _ => 0.,
+        };
         let x = match (l, r) {
-            (Some(l), _) => cb.x + l,
+            (Some(l), _) => cb.x + l + shift_x,
             (None, Some(r)) => cb.x + cb.width - r - mr - border_width - ml,
             (None, None) => d.static_x,
         };
@@ -2944,8 +2961,23 @@ impl<'a> Layout<'a> {
             cb_height: Some(cb.height),
             content_offset: 0.,
         };
+        // The same vertically with a definite height (§10.6.4).
+        let shift_y = match (s.height.resolve(cb.height), t, b) {
+            (Some(h), Some(t), Some(b)) => {
+                let border_height = match s.box_sizing {
+                    aero_style::BoxSizing::BorderBox => h.max(frame_v),
+                    aero_style::BoxSizing::ContentBox => h + frame_v,
+                };
+                auto_x(
+                    cb.height - t - b - mt - mb - border_height,
+                    margin_auto(TOP),
+                    margin_auto(BOTTOM),
+                )
+            }
+            _ => 0.,
+        };
         let y = match (t, b) {
-            (Some(t), _) => cb.y + t + mt,
+            (Some(t), _) => cb.y + t + mt + shift_y,
             // Bottom-anchored: measure the height first, then lay out in place.
             (None, Some(b)) => {
                 let start = self.items.len();
@@ -6289,6 +6321,33 @@ mod cache_tests {
             }
         }
         assert_eq!(green_width(&json), Some(400.));
+    }
+
+    #[test]
+    fn absolute_boxes_with_auto_margins_center_between_their_insets() {
+        let html = br#"<!doctype html><style>
+            body { margin: 0 }
+            .cb { position: relative; width: 600px; height: 400px }
+            .h { position: absolute; left: 0; right: 0; top: 0; width: 200px; height: 10px;
+                 margin: 0 auto; background: rgb(0, 128, 0) }
+            .v { position: absolute; inset: 0; width: 100px; height: 100px; margin: auto;
+                 background: rgb(0, 0, 255) }
+        </style><div class="cb"><div class="h"></div><div class="v"></div></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 1000, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(
+            json.contains(
+                r#"{"x":200.0,"y":0.0,"width":200.0,"height":10.0},"color":[0,128,0,255]"#
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                r#"{"x":250.0,"y":150.0,"width":100.0,"height":100.0},"color":[0,0,255,255]"#
+            ),
+            "{json}"
+        );
     }
 
     #[test]
