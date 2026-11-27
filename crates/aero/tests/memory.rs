@@ -53,6 +53,15 @@ fn detached_nodes_script_dropped_are_freed() {
         document.body.appendChild(keep);
         keep.remove();
         document.getElementById('target').bar = 'connected';
+        // Shadow roots are parentless too: they belong to their host's
+        // subtree, never to a group of their own (the handle of a shadow
+        // root kept in two groups was released while its wrapper lived, and
+        // the next node created got the shadow root's wrapper).
+        const host = document.body.appendChild(document.createElement('div'));
+        host.attachShadow({mode: 'open'}).appendChild(document.createElement('b')).inner = 'shadow';
+        const loose = document.createElement('div');
+        const looseRoot = loose.attachShadow({mode: 'open'});
+        looseRoot.appendChild(document.createElement('i'));
         let round = 0;
         const step = () => {
           const box = document.createElement('section');
@@ -65,11 +74,19 @@ fn detached_nodes_script_dropped_are_freed() {
           document.body.appendChild(box);
           box.remove();
           for (let i = 0; i < 200; i++) document.createElement('span').title = 'never inserted';
+          for (let i = 0; i < 50; i++) {
+            const made = document.createElement('a');
+            check(made instanceof HTMLAnchorElement, 'created nodes get their own wrappers (round ' + round + ')');
+            document.createElement('span').attachShadow({mode: 'open'});
+          }
           if (++round < 60) { setTimeout(step, 0); return; }
           check(keep.firstChild.foo === 'kept', 'detached group keeps expandos');
           check(keep.lastChild.note === 'child', 'unreferenced child of a kept subtree');
           check(keys.get(keep.lastChild) === 'weak', 'weak map keys of a kept subtree');
           check(document.getElementById('target').bar === 'connected', 'connected expando');
+          check(host.shadowRoot.firstChild.inner === 'shadow', 'connected shadow tree expando');
+          check(loose.shadowRoot === looseRoot && looseRoot.host === loose, 'detached host keeps its shadow root');
+          check(looseRoot.firstChild instanceof HTMLElement, 'detached shadow child');
           document.body.appendChild(keep);
           check(document.getElementById('kc').foo === 'kept', 'reattached');
           log.push('done');

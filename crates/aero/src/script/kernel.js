@@ -168,16 +168,23 @@
       members = null;
     }
     N.sweepCollect();
+    const dead = [];
     for (let i = 0; i < groups.length; i++) {
       const members = refs[i] === null ? undefined : refs[i].deref();
       if (members === undefined) {
-        for (const handle of groups[i]) N.releaseHandle(handle);
+        dead.push(groups[i]);
         continue;
       }
       for (const node of members) {
         groupOf.set(node, null);
         wrappers[handleOf(node)] = node;
       }
+    }
+    // Live groups are back first: a handle listed in a dead group whose
+    // wrapper lives on (in another group) must keep naming its node, or the
+    // next node given the handle would get that wrapper.
+    for (const handles of dead) {
+      for (const handle of handles) if (wrappers[handle] === undefined) N.releaseHandle(handle);
     }
   };
   N.loopInit((kind, id, argument) => {

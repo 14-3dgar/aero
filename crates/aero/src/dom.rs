@@ -740,7 +740,9 @@ impl Document {
             let Some(node) = self.get(root) else {
                 continue;
             };
-            if node.parent.is_some() || root == self.root {
+            // A shadow root is parentless but part of its host's subtree:
+            // freed with the host, kept with it, never a root of its own.
+            if node.parent.is_some() || root == self.root || self.shadow_data(root).is_some() {
                 continue;
             }
             nodes.clear();
@@ -833,6 +835,7 @@ impl Document {
             .filter(|&id| {
                 id != root
                     && self.get(id).is_some_and(|node| node.parent.is_none())
+                    && self.shadow_data(id).is_none()
                     && seen.insert(id)
             })
             .collect();
