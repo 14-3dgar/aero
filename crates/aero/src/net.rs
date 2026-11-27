@@ -4,12 +4,14 @@
 //! subresources a render reports missing, then hands the bytes over. This module is
 //! the network side of that: HTTP/1.1 over TLS with certificate verification (rustls,
 //! webpki roots), redirects, gzip/brotli, a session cookie jar, and limits on time
-//! and size. There is no cache, HTTP/2, CORS or partitioning yet.
+//! and size, and an in-memory HTTP cache (`http_cache`). There is no HTTP/2 or
+//! cache partitioning yet.
 use crate::subresource::MAX_RESOURCE_BYTES;
 use anyhow::{Context, Result, bail};
 use std::{sync::Arc, time::Duration};
 
 pub mod cookies;
+mod http_cache;
 mod script_fetch;
 mod sockets;
 pub use cookies::{CookieAccess, CookieJar};
@@ -156,6 +158,22 @@ pub struct Response {
     pub redirected: bool,
 }
 
+impl Response {
+    /// A cached 200 response for `url`.
+    fn from_cache(url: String, stored: http_cache::Stored, redirected: bool) -> Self {
+        Self {
+            url,
+            status: 200,
+            mime_type: stored.mime_type,
+            charset: stored.charset,
+            body: stored.body.as_ref().clone(),
+            status_text: stored.status_text,
+            headers: stored.headers,
+            redirected,
+        }
+    }
+}
+
 /// An HTTP client for one browsing session. Its cookie jar is shared by every
 /// request and by `document.cookie` (see [`cookies`]).
 pub struct Fetcher {
@@ -164,6 +182,8 @@ pub struct Fetcher {
     /// of requests whose pooled connection was dropped.
     fresh: ureq::Agent,
     cookies: Arc<CookieJar>,
+    /// GET responses kept for later loads of this session.
+    cache: http_cache::HttpCache,
 }
 
 impl Default for Fetcher {
@@ -187,6 +207,7 @@ impl Fetcher {
                 .build()
                 .into(),
             cookies,
+            cache: http_cache::HttpCache::default(),
         }
     }
 
@@ -264,35 +285,54 @@ impl Fetcher {
             if !matches!(current.scheme(), "http" | "https") {
                 bail!("unsupported scheme {}", current.scheme());
             }
-            let mut builder = ureq::http::Request::builder()
-                .method(request.method.clone())
-                .uri(current.as_str());
-            // Defaults only where the page set none (a second `Accept` makes
-            // some servers answer 400).
+            // The headers this hop sends. Defaults only where the page set
+            // none (a second `Accept` makes some servers answer 400).
             let has = |header: &str| {
                 request
                     .headers
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case(header))
             };
+            let mut outgoing: Vec<(String, String)> = Vec::new();
             if !has("accept") {
-                builder = builder.header("Accept", request.accept);
+                outgoing.push(("Accept".into(), request.accept.into()));
             }
             if !has("accept-language") {
-                builder = builder.header("Accept-Language", "en-US,en;q=0.9");
+                outgoing.push(("Accept-Language".into(), "en-US,en;q=0.9".into()));
             }
-            for (name, value) in &request.headers {
-                builder = builder.header(name.as_str(), value.as_str());
-            }
+            outgoing.extend(request.headers.iter().cloned());
             if let Some(origin) = &request.origin {
-                builder = builder.header("Origin", origin.as_str());
+                outgoing.push(("Origin".into(), origin.clone()));
             }
             if let Some(referer) = request.referrer.and_then(|r| referer_header(r, &current)) {
-                builder = builder.header("Referer", referer);
+                outgoing.push(("Referer".into(), referer));
             }
             let cookies = request.cookies.allows(&current);
             if cookies && let Some(cookie) = self.cookies.request_header(&current) {
-                builder = builder.header("Cookie", cookie);
+                outgoing.push(("Cookie".into(), cookie));
+            }
+            let cacheable = request.method == ureq::http::Method::GET
+                && request.body.is_empty()
+                && !http_cache::bypasses(&request.headers);
+            let mut conditions = Vec::new();
+            if cacheable {
+                match self.cache.lookup(&current, &outgoing) {
+                    http_cache::Lookup::Fresh(stored) => {
+                        trace(&format!("cache hit {current}"));
+                        return Ok(Response::from_cache(current.to_string(), stored, hop > 0));
+                    }
+                    http_cache::Lookup::Stale(found) => conditions = found,
+                    http_cache::Lookup::Miss => {}
+                }
+            }
+            let mut builder = ureq::http::Request::builder()
+                .method(request.method.clone())
+                .uri(current.as_str());
+            for (name, value) in &outgoing {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            for (name, value) in &conditions {
+                builder = builder.header(*name, value.as_str());
             }
             let http = builder
                 .body(())
@@ -366,7 +406,14 @@ impl Fetcher {
                 .filter_map(|(name, value)| {
                     Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
                 })
-                .collect();
+                .collect::<Vec<(String, String)>>();
+            if status == 304
+                && !conditions.is_empty()
+                && let Some(stored) = self.cache.revalidated(&current, &headers)
+            {
+                trace(&format!("cache revalidated {current}"));
+                return Ok(Response::from_cache(current.to_string(), stored, hop > 0));
+            }
             let body = response.body_mut();
             let mime_type = body.mime_type().map(str::to_ascii_lowercase);
             let charset = body.charset().map(str::to_ascii_lowercase);
@@ -375,6 +422,19 @@ impl Fetcher {
                 .limit(MAX_RESOURCE_BYTES)
                 .read_to_vec()
                 .with_context(|| format!("reading {}", request.url))?;
+            if cacheable && status == 200 {
+                self.cache.store(
+                    &current,
+                    &outgoing,
+                    http_cache::Stored {
+                        status_text: status_text.clone(),
+                        headers: headers.clone(),
+                        mime_type: mime_type.clone(),
+                        charset: charset.clone(),
+                        body: Arc::new(body.clone()),
+                    },
+                );
+            }
             return Ok(Response {
                 url: current.to_string(),
                 status,
@@ -778,6 +838,49 @@ mod tests {
     }
 
     /// Serves one canned response per connection and records each request head.
+    #[test]
+    fn get_responses_are_cached_and_revalidated() {
+        let reply = |headers: &str, body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (base, requests) = serve_recording(vec![
+            reply("Cache-Control: max-age=60\r\n", "fresh"),
+            reply("Cache-Control: no-cache\r\nETag: \"v1\"\r\n", "stale"),
+            "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".into(),
+            reply("Cache-Control: no-store, max-age=60\r\n", "first"),
+            reply("Cache-Control: no-store, max-age=60\r\n", "second"),
+        ]);
+        let fetcher = Fetcher::new();
+        let body = |path: &str| {
+            fetcher
+                .fetch_resource(&format!("{base}{path}"))
+                .map(String::from_utf8)
+        };
+        // Fresh: the second load sends no request.
+        assert_eq!(body("/fresh"), Some(Ok("fresh".into())));
+        assert_eq!(body("/fresh#part"), Some(Ok("fresh".into())));
+        // no-cache: revalidated, and the 304 keeps the stored body.
+        assert_eq!(body("/stale"), Some(Ok("stale".into())));
+        assert_eq!(body("/stale"), Some(Ok("stale".into())));
+        // no-store: never kept.
+        assert_eq!(body("/nostore"), Some(Ok("first".into())));
+        assert_eq!(body("/nostore"), Some(Ok("second".into())));
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert_eq!(sent.len(), 5, "{sent:?}");
+        assert!(sent[0].starts_with("GET /fresh "));
+        assert!(
+            sent[2].starts_with("GET /stale ")
+                && sent[2]
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v1\""),
+            "{}",
+            sent[2]
+        );
+    }
+
     fn serve_recording(responses: Vec<String>) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
