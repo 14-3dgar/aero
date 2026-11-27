@@ -1075,7 +1075,8 @@ mod tests {
         assert!(!s.contains(&"x") && !s.contains(&"Alpha"));
         let placeholder = texts(&list).into_iter().find(|t| t.0 == "Search").unwrap();
         assert_eq!(placeholder.5, [117, 117, 117, 255]);
-        // size=20 text field: 20 average characters wide plus 1px borders and 2px padding.
+        // size=20 text field: 20 average characters wide plus 2px borders
+        // (Chrome's inset frame) and 2px padding.
         let field = list
             .items
             .iter()
@@ -1088,7 +1089,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let expected = 20. * text_width("0", Face::Sans, 13.333) + 6.;
+        let expected = 20. * text_width("0", Face::Sans, 13.333) + 8.;
         assert!(
             (field.width - expected).abs() < 0.5,
             "{} vs {expected}",

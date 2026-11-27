@@ -2472,10 +2472,16 @@ impl<'a> Layout<'a> {
         }
         if s.visibility == Visibility::Visible {
             let paint_background = !self.background_propagated(e);
+            let native = match self.widget(e) {
+                Some(widgets::Widget::Text { .. }) => native_frame(s, false),
+                Some(widgets::Widget::Button(_)) => native_frame(s, true),
+                None if e.local_name() == "button" => native_frame(s, true),
+                _ => None,
+            };
             box_decorations(
                 &mut under,
                 border_box,
-                s,
+                native.as_ref().unwrap_or(s),
                 paint_background,
                 self.images,
                 &mut self.image_list.borrow_mut(),
@@ -4290,6 +4296,42 @@ fn translate(item: &mut DisplayItem, dx: f32, dy: f32) {
         | DisplayItem::PushScroll { .. }
         | DisplayItem::PopScroll => {}
     }
+}
+
+/// The style that paints a text field or button whose border and
+/// background are still the UA sheet's as Chrome's native look does: a 1px
+/// #767676 line with 2px corners, the rest of the 2px inset/outset frame
+/// showing the background. Author borders or backgrounds paint as CSS.
+fn native_frame(s: &ComputedStyle, button: bool) -> Option<ComputedStyle> {
+    let (style, background) = if button {
+        (
+            BorderStyle::Outset,
+            aero_style::Rgba::new(239, 239, 239, 255),
+        )
+    } else {
+        (
+            BorderStyle::Inset,
+            aero_style::Rgba::new(255, 255, 255, 255),
+        )
+    };
+    let frame = aero_style::Rgba::new(118, 118, 118, 255);
+    let default = s.border_style.iter().all(|b| *b == style)
+        && s.border_width.iter().all(|w| *w == 2.)
+        && s.border_color.iter().all(|c| *c == frame)
+        && s.border_radius
+            .iter()
+            .all(|(h, v)| h.resolve(1.) == 0. && v.resolve(1.) == 0.)
+        && s.background_color == background
+        && s.background_image.is_empty();
+    if !default {
+        return None;
+    }
+    let mut native = s.clone();
+    native.border_width = [1.; 4];
+    native.border_style = [BorderStyle::Solid; 4];
+    let corner = aero_style::ComputedLengthPercentage::Px(2.);
+    native.border_radius = [(corner, corner); 4];
+    Some(native)
 }
 
 /// Used corner radii of a border box.
@@ -6540,6 +6582,23 @@ mod cache_tests {
             json.contains(r#"{"Rect":{"rect":{"x":0.0,"y":30.0,"width":800.0,"height":105.0},"color":[0,0,255,255]}"#),
             "{json}"
         );
+    }
+
+    #[test]
+    fn default_controls_paint_chromes_native_frame() {
+        // The UA's 2px inset/outset frame takes layout room but paints as a
+        // 1px rounded #767676 line; an author background paints the CSS border.
+        let html = br#"<!doctype html><body style="margin: 0"><button>A</button> <button style="background: rgb(0, 0, 255)">B</button>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(
+            json.contains(r#""outer_radii":[[2.0,2.0],[2.0,2.0],[2.0,2.0],[2.0,2.0]]"#),
+            "{json}"
+        );
+        assert!(json.contains(r#""color":[118,118,118,255]"#), "{json}");
+        // The styled button's outset border: lighter top, darker bottom.
+        assert!(json.contains(r#""color":[59,59,59,255]"#), "{json}");
     }
 
     #[test]
