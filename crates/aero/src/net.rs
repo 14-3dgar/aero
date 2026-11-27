@@ -813,9 +813,39 @@ mod tests {
                 mode: mode.into(),
                 credentials: credentials.into(),
                 redirect: "follow".into(),
+                document: None,
             }),
         }
         .encode()
+    }
+
+    #[test]
+    fn requests_from_a_frame_document_use_its_origin() {
+        // The top-level page is another origin; the iframe document that
+        // asks is the server's own, so no CORS headers are needed and the
+        // response is a basic one.
+        let (base, requests) = serve_recording(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(),
+        ]);
+        let mut request = HttpRequest::decode(&page_request(
+            format!("{base}/api"),
+            "POST",
+            &[],
+            "cors",
+            "same-origin",
+        ))
+        .unwrap();
+        request.script.as_mut().unwrap().document = Some(format!("{base}/frame.html"));
+        let response = Fetcher::new()
+            .fetch_resource_from(&request.encode(), Some("http://page.test/index.html"))
+            .and_then(|bytes| FetchedResponse::decode(&bytes))
+            .unwrap();
+        assert_eq!((response.kind.as_str(), response.status), ("basic", 200));
+        let sent = requests.recv().unwrap();
+        assert!(
+            sent.contains(&format!("referer: {base}/frame.html")),
+            "{sent}"
+        );
     }
 
     #[test]

@@ -17,6 +17,12 @@ pub struct ScriptFetch {
     pub credentials: String,
     /// `follow`, `error` or `manual`.
     pub redirect: String,
+    /// The URL of the document whose script made the request (its origin
+    /// and referrer), when it is not the top-level page's: a request from
+    /// an iframe's document is same-origin with that document, not with
+    /// the page around it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
 }
 
 impl Default for ScriptFetch {
@@ -25,6 +31,7 @@ impl Default for ScriptFetch {
             mode: "cors".into(),
             credentials: "same-origin".into(),
             redirect: "follow".into(),
+            document: None,
         }
     }
 }
@@ -163,7 +170,11 @@ impl Fetcher {
     ) -> Result<FetchedResponse> {
         let options = request.script.clone().unwrap_or_default();
         let target = url::Url::parse(&request.url)?;
-        let page = page.and_then(|page| url::Url::parse(page).ok());
+        let page = options
+            .document
+            .as_deref()
+            .or(page)
+            .and_then(|page| url::Url::parse(page).ok());
         let origin = page.as_ref().map(|page| page.origin());
         let same_origin = origin
             .as_ref()

@@ -264,6 +264,7 @@ native!(fetch_start, false, realm, |ctx| {
                 mode: ctx.string(4)?,
                 credentials: ctx.string(5)?,
                 redirect: ctx.string(6)?,
+                document: None,
             }),
         })
     } else {
@@ -282,6 +283,14 @@ native!(fetch_start, false, realm, |ctx| {
             (url, _) => break url.and_then(|url| url::Url::parse(&url).ok()),
         }
     };
+    // A child document's requests carry its own origin (the browser
+    // otherwise uses the top-level page's).
+    let mut wire = wire;
+    if owner != 0
+        && let Some(script) = wire.as_mut().and_then(|wire| wire.script.as_mut())
+    {
+        script.document = origin.as_ref().map(url::Url::to_string);
+    }
     let immediate = match url.scheme() {
         "data" => Some(crate::subresource::decode_data_url(url.as_str())),
         "http" | "https" => None,
