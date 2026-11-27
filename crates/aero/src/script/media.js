@@ -749,7 +749,9 @@
       appendBuffer(data) {
         const state = bufferState(this);
         let bytes;
-        if (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer)) bytes = new Uint8Array(data);
+        // By brand, not instanceof: buffers from other realms (a worker's
+        // message) count too.
+        if (isArrayBuffer(data)) bytes = new Uint8Array(data);
         else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
         else throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
         if (state.removed) throw invalidState('This SourceBuffer has been removed from the parent media source.');
