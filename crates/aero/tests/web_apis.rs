@@ -519,12 +519,16 @@ fn focus_scrolls_into_view(engine: &ScriptEngine) {
          const box = document.getElementById('box');
          document.getElementById('first').focus({preventScroll: true});
          log.push(box.scrollTop);
+         // Focusing the focused element does nothing, scrolling included.
+         document.getElementById('first').focus();
+         log.push(box.scrollTop);
+         document.getElementById('first').blur();
          document.getElementById('first').focus();
          log.push(box.scrollTop > 200 && box.scrollTop < 320);
          document.getElementById('second').focus();
          log.push(box.scrollTop > 500);",
     );
-    assert_eq!(result, "0,true,true");
+    assert_eq!(result, "0,0,true,true");
 }
 
 fn document_all(engine: &ScriptEngine) {

@@ -258,6 +258,9 @@
     if (!focusable(node)) return;
     const handle = handleOf(node), record = documentRealm(handle);
     if (record === null) return;
+    // Focusing the focused element does nothing (HTML "focusing steps"), so
+    // it does not scroll either (and needs no layout).
+    if (N.focused(handleOf(record.document)) === handle) return;
     changeFocus(record, node);
     if (scroll && N.focused(handleOf(record.document)) === handle) scrollIntoView(handle, 'nearest', 'nearest');
   };
