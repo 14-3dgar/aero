@@ -1,6 +1,7 @@
 //! Experimental synchronous DOM bindings. This is a correctness bootstrap, not
 //! generated WebIDL or the production JIT binding path. DOM storage is still UTF-8.
 mod bindings;
+mod blocking;
 mod broker;
 mod browsing_context;
 pub mod client;
@@ -348,10 +349,14 @@ impl ScriptEngine {
         // links inserted after the load need, as render inputs.
         top.host_styles = progressive;
         let max_tasks = self.limits.max_tasks;
-        let mut scheduler = Scheduler::new(loader);
+        // Shared with natives that must wait for a resource (`importScripts`)
+        // while script runs, when the source closure does not hold it.
+        let scheduler = Rc::new(RefCell::new(Scheduler::new(loader)));
+        let _blocking = blocking::BlockingGuard::install(Rc::clone(&scheduler));
         let mut timer_last = false;
         let mut wait_tasks = 0;
         let next_source = move |phase| {
+            let mut scheduler = scheduler.borrow_mut();
             if matches!(phase, SourcePhase::TurnStart) {
                 wait_tasks = 0;
                 timer_last = false;

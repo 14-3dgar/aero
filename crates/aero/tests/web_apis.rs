@@ -64,6 +64,7 @@ fn urls_navigation_storage_and_encoding() {
     title_ignores_svg_titles(&engine);
     image_load_events(&engine);
     scope_selector(&engine);
+    import_scripts_over_the_network(&engine);
     dedicated_workers(&engine);
     streams(&engine);
     encoding_base64_and_crypto(&engine);
@@ -629,4 +630,34 @@ fn scope_selector(engine: &ScriptEngine) {
            document.querySelectorAll(':scope > body').length);",
     );
     assert_eq!(log, "2,1,true,true,true,true,1");
+}
+
+/// `importScripts` loads http(s) scripts, waiting for them; a failed load
+/// throws a NetworkError.
+fn import_scripts_over_the_network(engine: &ScriptEngine) {
+    let html = "<body><script>
+         const source = `importScripts('https://example.test/lib.js');
+           let missing = '';
+           try { importScripts('https://example.test/missing.js'); } catch (e) { missing = e.name; }
+           postMessage([self.libValue, missing].join());`;
+         const worker = new Worker(URL.createObjectURL(new Blob([source])));
+         worker.onmessage = e => document.body.setAttribute('data-log', e.data);
+         </script>";
+    let mut loader = |url: &str| -> anyhow::Result<Option<Vec<u8>>> {
+        Ok((url == "https://example.test/lib.js").then(|| b"self.libValue = 42;".to_vec()))
+    };
+    let result = engine
+        .execute_html_with_resources(
+            html.as_bytes(),
+            Duration::from_secs(5),
+            Some(URL),
+            &mut loader,
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let body = result.document.find_element("body").unwrap();
+    let aero::dom::NodeKind::Element(element) = &result.document.node(body).kind else {
+        unreachable!()
+    };
+    assert_eq!(element.attr("data-log"), Some("42,NetworkError"));
 }

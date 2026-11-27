@@ -160,8 +160,13 @@
       }, writable: true, enumerable: true, configurable: true},
       close: {value: function close() { scopeThis(this); realm.workerClose(); }, writable: true, enumerable: true, configurable: true},
     });
-    // The source of a script importScripts can load without blocking on
-    // the network: a blob: URL of this agent or a data: URL; else null.
+    // The source of a script for importScripts: a blob: URL of this agent, a
+    // data: URL, or an http(s) URL fetched while the worker waits; null
+    // when it cannot be loaded.
+    const scriptSource = url => {
+      if (/^https?:/i.test(url)) return N.fetchBlocking(url);
+      return localScript(url);
+    };
     const localScript = url => {
       if (url.startsWith('blob:')) {
         const blob = K.stores.get('blob')?.get(url.replace(/#.*$/, ''));
@@ -177,12 +182,12 @@
     };
     Object.defineProperty(WorkerGlobalScope.prototype, 'importScripts', {value: function importScripts(...urls) {
       scopeThis(this);
-      // Every script loads before any runs. Network URLs would need a
-      // blocking fetch, which natives cannot make yet.
+      // Every script loads before any runs.
       const sources = urls.map(input => {
         const url = new URL(String(input), workerURL).href;
-        const source = localScript(url);
-        if (source === null) throw new DOMException(`Failed to load '${url}': importScripts only loads blob: and data: URLs`, 'NetworkError');
+        let source = null, reason = '';
+        try { source = scriptSource(url); } catch (error) { reason = `: ${error?.message ?? error}`; }
+        if (source === null) throw new DOMException(`Failed to load '${url}'${reason}`, 'NetworkError');
         return source;
       });
       for (const source of sources) evalScript(source);

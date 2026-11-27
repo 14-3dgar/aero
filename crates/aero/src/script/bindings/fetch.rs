@@ -181,6 +181,21 @@ fn content_type(url: &str) -> &'static str {
     }
 }
 
+// `fetchBlocking(url)`: the text at the http(s) URL `url` (UTF-8, lossy),
+// or null for a network error, waiting for it: for `importScripts`, which
+// must run the script before it returns.
+native!(fetch_blocking, false, realm, |ctx| {
+    let text = ctx.string(0)?;
+    let url = url::Url::parse(&text).map_err(|_| anyhow::anyhow!("invalid URL {text}"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "unsupported URL scheme {}:",
+        url.scheme()
+    );
+    let bytes = crate::script::blocking::fetch(url.as_str())?;
+    Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+});
+
 // `fetchStart(url, method, headers, body, mode, credentials, redirect)`:
 // queues a request for the absolute URL `url` and returns its fetch id. An
 // http(s) request goes to the browser as a page request (`net::ScriptFetch`:

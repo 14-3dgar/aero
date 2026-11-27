@@ -569,6 +569,15 @@ impl<'a> Scheduler<'a> {
         }
         Ok(())
     }
+    /// Fetches `url` and waits for it (`importScripts`): the loader's
+    /// blocking request, outside the asynchronous queue.
+    pub fn blocking(&mut self, url: &str) -> Result<Option<Vec<u8>>> {
+        let loader = self
+            .loader
+            .as_deref_mut()
+            .ok_or_else(|| anyhow::anyhow!("no resource loader"))?;
+        loader.blocking(url)
+    }
     pub fn poll(&mut self) -> Result<()> {
         self.start_fetches()?;
         while let Some(reply) = match self.loader.as_deref_mut() {
