@@ -70,6 +70,7 @@ fn body_attribute(result: &ScriptResult, name: &str) -> Option<String> {
 fn iframes_and_browsing_contexts() {
     let mut engine = ScriptEngine::new().unwrap();
     fixture_page(&engine);
+    borrowed_history_methods(&engine);
     navigation_order_and_failures(&engine);
     nested_frames_and_test_hook(&engine);
     // The gc() test hook from here on.
@@ -143,6 +144,30 @@ fn fixture_page(engine: &ScriptEngine) {
     assert_eq!(
         body_attribute(&result, "data-log").as_deref(),
         Some("blank,loaded,removed,srcdoc")
+    );
+}
+
+fn borrowed_history_methods(engine: &ScriptEngine) {
+    // Methods taken from an about:blank iframe's realm act on the history
+    // and location they are called on (pages borrow pristine ones).
+    let result = run(
+        engine,
+        br#"<!doctype html><body><script>
+        const frame = document.body.appendChild(document.createElement('iframe'));
+        const blank = frame.contentWindow;
+        const trace = [];
+        blank.History.prototype.replaceState.call(history, {a: 1}, '', '?replaced');
+        blank.History.prototype.pushState.call(history, {b: 2}, '', '#pushed');
+        trace.push(location.search + location.hash, history.state.b, history.length);
+        trace.push(Object.getOwnPropertyDescriptor(blank.Location.prototype, 'href').get.call(location).endsWith('?replaced#pushed'));
+        trace.push(blank.location.href, blank.history.length, blank.History.prototype.pushState.length);
+        document.body.setAttribute('data-trace', trace.join());
+        </script>"#,
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        body_attribute(&result, "data-trace").as_deref(),
+        Some("?replaced#pushed,2,2,true,about:blank,1,2")
     );
 }
 

@@ -250,6 +250,36 @@
   const history = Object.create(History.prototype);
   histories.set(history, realm);
 
+  // A History or Location method taken from another realm (pages borrow
+  // pristine ones from an about:blank iframe) acts on its `this`'s document,
+  // not on its own realm's: calls on another realm's object go to that
+  // realm's implementation.
+  const forwardToOwner = (Class, table, key) => {
+    const originals = {};
+    for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(Class.prototype))) {
+      if (name === 'constructor') continue;
+      originals[name] = descriptor;
+      const forwarded = {};
+      for (const kind of ['value', 'get', 'set']) {
+        const own = descriptor[kind];
+        if (typeof own !== 'function') continue;
+        const method = {[name](...args) {
+          const owner = table.get(this);
+          if (owner !== undefined && owner !== realm && owner[key] !== undefined)
+            return Reflect.apply(owner[key][name][kind], this, args);
+          return Reflect.apply(own, this, args);
+        }}[name];
+        Object.defineProperty(method, 'length', {value: own.length});
+        if (kind !== 'value') Object.defineProperty(method, 'name', {value: `${kind} ${name}`});
+        forwarded[kind] = method;
+      }
+      Object.defineProperty(Class.prototype, name, {...descriptor, ...forwarded});
+    }
+    realm[key] = originals;
+  };
+  forwardToOwner(History, histories, 'historyMembers');
+  forwardToOwner(Location, locations, 'locationMembers');
+
   // Following a hyperlink: the anchor's realm navigates its own document.
   // An <a> navigates even when disconnected, but not from a document made by
   // script (not fully active). Downloads and other browsing contexts
