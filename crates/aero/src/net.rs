@@ -160,6 +160,9 @@ pub struct Response {
 /// request and by `document.cookie` (see [`cookies`]).
 pub struct Fetcher {
     agent: ureq::Agent,
+    /// Keeps no idle connections, so each request opens a new one: retries
+    /// of requests whose pooled connection was dropped.
+    fresh: ureq::Agent,
     cookies: Arc<CookieJar>,
 }
 
@@ -176,7 +179,19 @@ impl Fetcher {
     }
 
     pub fn with_cookies(cookies: Arc<CookieJar>) -> Self {
-        let config = ureq::Agent::config_builder()
+        Self {
+            agent: Self::config().build().into(),
+            fresh: Self::config()
+                .max_idle_connections(0)
+                .max_idle_connections_per_host(0)
+                .build()
+                .into(),
+            cookies,
+        }
+    }
+
+    fn config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+        ureq::Agent::config_builder()
             .user_agent(USER_AGENT)
             // Redirects are followed in `execute`, so each hop's cookies
             // are stored and sent.
@@ -186,11 +201,6 @@ impl Fetcher {
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_recv_response(Some(RESPONSE_TIMEOUT))
             .timeout_global(Some(REQUEST_TIMEOUT))
-            .build();
-        Self {
-            agent: config.into(),
-            cookies,
-        }
     }
 
     pub fn cookies(&self) -> &CookieJar {
@@ -287,28 +297,25 @@ impl Fetcher {
             let http = builder
                 .body(())
                 .with_context(|| format!("building request to {current}"))?;
-            let send = |http: ureq::http::Request<()>| {
+            let send = |agent: &ureq::Agent, http: ureq::http::Request<()>| {
                 if request.body.is_empty() {
-                    self.agent.run(http)
+                    agent.run(http)
                 } else {
-                    self.agent.run(http.map(|()| request.body.clone()))
+                    agent.run(http.map(|()| request.body.clone()))
                 }
             };
-            let mut sent = send(http.clone());
+            let mut sent = send(&self.agent, http.clone());
             // A pooled keep-alive connection the server closed meanwhile
             // fails before any response: idempotent requests are retried
-            // on another connection, as browsers do (RFC 9110 §9.2.2).
+            // once on a new connection (not another pooled one, which may
+            // have closed too), as browsers do (RFC 9110 §9.2.2).
             let idempotent = matches!(
                 request.method.as_str(),
                 "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE"
             );
-            // Several idle connections can have closed together.
-            for _ in 0..3 {
-                if !(idempotent && sent.as_ref().err().is_some_and(connection_dropped)) {
-                    break;
-                }
+            if idempotent && sent.as_ref().err().is_some_and(connection_dropped) {
                 trace(&format!("retrying {current} on a new connection"));
-                sent = send(http.clone());
+                sent = send(&self.fresh, http);
             }
             let mut response =
                 sent.with_context(|| format!("{} {}", request.method, request.url))?;
@@ -568,6 +575,48 @@ mod tests {
         let base = serve(vec![String::new(), ok]);
         let fetcher = Fetcher::new();
         assert_eq!(fetcher.fetch(&format!("{base}/a")).unwrap().body, b"ok");
+    }
+
+    #[test]
+    fn requests_retry_on_a_new_connection_when_every_pooled_one_closed() {
+        // Three keep-alive connections fill the pool and the server then
+        // drops them all: the retry must not take another stale one.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (closed, close) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            let mut kept = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                stream.write_all(ok).unwrap();
+                kept.push(stream);
+            }
+            drop(kept);
+            closed.send(()).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            stream.write_all(ok).unwrap();
+        });
+        let fetcher = Arc::new(Fetcher::new());
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let requests: Vec<_> = (0..3)
+            .map(|i| {
+                let (fetcher, barrier, url) =
+                    (fetcher.clone(), barrier.clone(), format!("{base}/{i}"));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    fetcher.fetch(&url).unwrap().body
+                })
+            })
+            .collect();
+        for request in requests {
+            assert_eq!(request.join().unwrap(), b"ok");
+        }
+        close.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(fetcher.fetch(&format!("{base}/next")).unwrap().body, b"ok");
     }
 
     #[test]
