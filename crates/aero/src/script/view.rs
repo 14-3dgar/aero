@@ -124,6 +124,9 @@ pub(super) struct ViewState {
     link_events: std::collections::HashMap<crate::dom::NodeId, String>,
     url_locked: bool,
     resource_bytes: usize,
+    /// Subresources a child frame document's last paint lacked: the browser
+    /// fetches them for the top-level view, which passes them on.
+    pub requested: Vec<String>,
 }
 
 impl ViewState {
@@ -143,6 +146,7 @@ impl ViewState {
             style_sync: None,
             rendering: false,
             link_events: std::collections::HashMap::new(),
+            requested: Vec::new(),
         })
     }
 

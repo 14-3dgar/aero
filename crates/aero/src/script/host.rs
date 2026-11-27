@@ -461,6 +461,20 @@ pub(super) fn update_render_view(
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
         let mut view = agent.top().view.borrow_mut();
         view.render_inputs(request)?;
+        // Child frame documents get the resources their paints asked for.
+        for frame in agent.frames.values() {
+            let Ok(entry) = agent.entry(frame.realm) else {
+                continue;
+            };
+            let mut child = entry.view.borrow_mut();
+            let requested = std::mem::take(&mut child.requested);
+            for resource in &view.inputs.resources {
+                if requested.contains(&resource.url) {
+                    // Past the child's limits it renders without them.
+                    let _ = child.supply(resource.clone());
+                }
+            }
+        }
         Ok(view.inputs.resources.clone())
     })
 }
@@ -502,7 +516,7 @@ pub(super) fn paint() -> anyhow::Result<(
             let view = agent.top().view.borrow();
             (view.inputs.width as f32, view.inputs.height as f32)
         };
-        let (offsets, missing) = agent.observe(0, |document, snapshot| {
+        let (offsets, mut missing) = agent.observe(0, |document, snapshot| {
             let offsets = &document.scroll_offsets;
             list.add_scrollbars(|node| {
                 let offset = offsets.get(&node).copied().unwrap_or_default();
@@ -510,6 +524,22 @@ pub(super) fn paint() -> anyhow::Result<(
             });
             (offsets.clone(), snapshot.missing().to_vec())
         })?;
+        // The browser fetches for the top-level view: child frame documents'
+        // lacking subresources go out with its own.
+        let children: Vec<usize> = agent.frames.values().map(|frame| frame.realm).collect();
+        for realm in children {
+            let Ok(wanted) = agent.observe(realm, |_, snapshot| snapshot.missing().to_vec()) else {
+                continue;
+            };
+            if let Ok(entry) = agent.entry(realm) {
+                entry.view.borrow_mut().requested.clone_from(&wanted);
+            }
+            for url in wanted {
+                if !missing.contains(&url) {
+                    missing.push(url);
+                }
+            }
+        }
         Ok((list, offsets, missing))
     })
 }
