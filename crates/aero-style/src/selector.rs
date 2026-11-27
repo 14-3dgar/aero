@@ -755,7 +755,8 @@ fn parse_pseudo_element(name: &str) -> Option<PseudoElement> {
         "before" => PseudoElement::Before,
         "after" => PseudoElement::After,
         "marker" => PseudoElement::Marker,
-        "placeholder" => PseudoElement::Placeholder,
+        // Chrome's legacy alias (it drops rules with other prefixes).
+        "placeholder" | "-webkit-input-placeholder" => PseudoElement::Placeholder,
         "selection" | "first-line" | "first-letter" | "backdrop"
         | "file-selector-button" | "target-text" | "spelling-error" | "grammar-error"
         | "details-content" | "cue" | "view-transition" | "search-text" => PseudoElement::Unrendered,

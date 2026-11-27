@@ -6456,8 +6456,9 @@ mod cache_tests {
         // Page `::placeholder` rules color the text; without one the UA
         // gray applies, never the field's own color.
         let html = br#"<!doctype html><style>input { color: rgb(0, 0, 255) }
-            .a::placeholder { color: rgb(0, 128, 0); font-size: 30px }</style>
-            <input class=a placeholder=First><input placeholder=Second>"#;
+            .a::placeholder { color: rgb(0, 128, 0); font-size: 30px }
+            .b::-webkit-input-placeholder { color: rgb(128, 0, 0) }</style>
+            <input class=a placeholder=First><input placeholder=Second><input class=b placeholder=Third>"#;
         let document = crate::parser::parse(html).unwrap();
         let list = layout_viewport(&document, 800, 600).unwrap();
         let items = serde_json::to_value(&list.items).unwrap();
@@ -6479,6 +6480,8 @@ mod cache_tests {
             text("Second")["color"],
             serde_json::json!([117, 117, 117, 255])
         );
+        // Chrome's prefixed alias.
+        assert_eq!(text("Third")["color"], serde_json::json!([128, 0, 0, 255]));
     }
 
     #[test]
