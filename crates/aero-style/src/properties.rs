@@ -33,6 +33,7 @@ keyword_enum!(Display {
     TableHeaderGroup = "table-header-group", TableFooterGroup = "table-footer-group",
     TableRow = "table-row", TableCell = "table-cell", TableColumnGroup = "table-column-group",
     TableColumn = "table-column", TableCaption = "table-caption",
+    WebkitBox = "-webkit-box", WebkitInlineBox = "-webkit-inline-box",
 });
 
 impl Display {
@@ -44,6 +45,7 @@ impl Display {
                 | Self::InlineFlex
                 | Self::InlineGrid
                 | Self::InlineTable
+                | Self::WebkitInlineBox
         )
     }
     /// CSS Display §2.7 blockification.
@@ -53,6 +55,7 @@ impl Display {
             Self::InlineFlex => Self::Flex,
             Self::InlineGrid => Self::Grid,
             Self::InlineTable => Self::Table,
+            Self::WebkitInlineBox => Self::WebkitBox,
             Self::TableRowGroup
             | Self::TableHeaderGroup
             | Self::TableFooterGroup
@@ -199,6 +202,9 @@ keyword_enum!(Cursor {
 });
 keyword_enum!(ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" });
 keyword_enum!(TextOverflow { Clip = "clip", Ellipsis = "ellipsis" });
+keyword_enum!(BoxOrient {
+    Horizontal = "horizontal", Vertical = "vertical", InlineAxis = "inline-axis", BlockAxis = "block-axis",
+});
 keyword_enum!(BorderCollapse { Separate = "separate", Collapse = "collapse" });
 keyword_enum!(CaptionSide { Top = "top", Bottom = "bottom" });
 keyword_enum!(TableLayout { Auto = "auto", Fixed = "fixed" });
@@ -521,6 +527,8 @@ longhands! {
     OutlineColor = "outline-color", inherited: false;
     OutlineOffset = "outline-offset", inherited: false;
     TextOverflow = "text-overflow", inherited: false;
+    WebkitLineClamp = "-webkit-line-clamp", inherited: false;
+    WebkitBoxOrient = "-webkit-box-orient", inherited: false;
     Filter = "filter", inherited: false;
     Clip = "clip", inherited: false;
     ClipPath = "clip-path", inherited: false;
@@ -626,6 +634,9 @@ pub enum Value {
     AspectRatio(bool, Option<f32>),
     ObjectFit(ObjectFit),
     TextOverflow(TextOverflow),
+    /// `-webkit-line-clamp`: `None` for `none`.
+    LineClamp(Option<u32>),
+    BoxOrient(BoxOrient),
     /// Outline style keywords plus `auto`.
     OutlineStyle(Option<BorderStyle>),
     Filter(Vec<FilterFn<Length>>),
@@ -1674,6 +1685,20 @@ pub fn parse_longhand<'i>(id: LonghandId, input: &mut Parser<'i>) -> ParseResult
             let _ = input.try_parse(TextOverflow::parse);
             Value::TextOverflow(v)
         }
+        L::WebkitLineClamp => {
+            if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+                Value::LineClamp(None)
+            } else {
+                let lines = input.expect_integer()?;
+                Value::LineClamp(Some(
+                    u32::try_from(lines)
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(crate::values::err)?,
+                ))
+            }
+        }
+        L::WebkitBoxOrient => Value::BoxOrient(BoxOrient::parse(input)?),
         L::Transform => Value::Transform(crate::transform::parse_transform(input)?),
         L::TranslateProperty => {
             Value::Transform(crate::transform::parse_translate_property(input)?)
@@ -1804,8 +1829,8 @@ const KNOWN_UNSUPPORTED: &[&str] = &[
 fn value_uses_unsupported_function(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
-        "attr(", "anchor(", "round(", "mod(", "rem(", "circle(", "ellipse(", "polygon(",
-        "path(", "url(",
+        "attr(", "anchor(", "round(", "mod(", "rem(", "circle(", "ellipse(", "polygon(", "path(",
+        "url(",
     ]
     .iter()
     .any(|f| lower.contains(f))

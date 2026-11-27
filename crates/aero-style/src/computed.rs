@@ -234,6 +234,11 @@ pub struct ComputedStyle {
     pub outline_color: Rgba,
     pub outline_offset: f32,
     pub text_overflow: TextOverflow,
+    /// `-webkit-line-clamp`, kept only on a vertical `-webkit-box` (which
+    /// computes to `flow-root` or `inline-block`): its lines past this
+    /// many are not shown and the last one ends in "…".
+    pub line_clamp: Option<u32>,
+    pub box_orient: BoxOrient,
     /// Filters with lengths in px and colors resolved.
     pub filter: Arc<[FilterFn<f32>]>,
     /// `clip: rect()` offsets in px from the border box's top/left edges (top, right,
@@ -466,6 +471,8 @@ impl ComputedStyle {
             outline_color: Rgba::BLACK,
             outline_offset: 0.0,
             text_overflow: TextOverflow::Clip,
+            line_clamp: None,
+            box_orient: BoxOrient::Horizontal,
             filter: Arc::from([]),
             clip: None,
             clip_path: None,
@@ -822,6 +829,8 @@ impl ComputedStyle {
             L::OutlineColor => self.outline_color.to_string(),
             L::OutlineOffset => format!("{}px", fmt_num(self.outline_offset)),
             L::TextOverflow => self.text_overflow.as_str().into(),
+            L::WebkitLineClamp => self.line_clamp.map_or("none".into(), |n| n.to_string()),
+            L::WebkitBoxOrient => self.box_orient.as_str().into(),
             L::Filter => format!("{:?}", self.filter),
             L::Clip => format!("{:?}", self.clip),
             L::ClipPath => format!("{:?}", self.clip_path),
@@ -1286,6 +1295,8 @@ fn copy_property(style: &mut ComputedStyle, from: &ComputedStyle, id: LonghandId
         L::OutlineColor => style.outline_color = from.outline_color,
         L::OutlineOffset => style.outline_offset = from.outline_offset,
         L::TextOverflow => style.text_overflow = from.text_overflow,
+        L::WebkitLineClamp => style.line_clamp = from.line_clamp,
+        L::WebkitBoxOrient => style.box_orient = from.box_orient,
         L::Filter => style.filter = from.filter.clone(),
         L::Clip => style.clip = from.clip,
         L::ClipPath => style.clip_path = from.clip_path,
@@ -1552,6 +1563,8 @@ fn apply_value(
         (L::OutlineColor, Value::Color(c)) => style.outline_color = c.resolve(style.color),
         (L::OutlineOffset, Value::BorderWidth(l)) => style.outline_offset = l.to_px(cx),
         (L::TextOverflow, Value::TextOverflow(v)) => style.text_overflow = *v,
+        (L::WebkitLineClamp, Value::LineClamp(v)) => style.line_clamp = *v,
+        (L::WebkitBoxOrient, Value::BoxOrient(v)) => style.box_orient = *v,
         (L::Clip, Value::ClipRect(sides)) => {
             style.clip = sides.map(|sides| sides.map(|s| s.map(|l| l.to_px(cx))))
         }
@@ -1669,6 +1682,22 @@ fn fixup(style: &mut ComputedStyle, parent: &ComputedStyle, cx: ComputeContext) 
         Some(BorderStyle::None | BorderStyle::Hidden)
     ) {
         style.outline_width = 0.0;
+    }
+    // Legacy `-webkit-box`: a vertical one is a block container, where
+    // `-webkit-line-clamp` applies; a horizontal one is a flex row.
+    let vertical = matches!(style.box_orient, BoxOrient::Vertical | BoxOrient::BlockAxis);
+    style.display = match (style.display, vertical) {
+        (Display::WebkitBox, true) => Display::FlowRoot,
+        (Display::WebkitBox, false) => Display::Flex,
+        (Display::WebkitInlineBox, true) => Display::InlineBlock,
+        (Display::WebkitInlineBox, false) => Display::InlineFlex,
+        (display, _) => {
+            style.line_clamp = None;
+            display
+        }
+    };
+    if !vertical {
+        style.line_clamp = None;
     }
     // Blockification: root element, floats, absolutely positioned boxes and
     // flex and grid items (CSS Display 3 §2.7).

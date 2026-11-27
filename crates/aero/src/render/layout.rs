@@ -3186,12 +3186,17 @@ impl<'a> Layout<'a> {
             inline_depth: 0,
             relative: (0., 0.),
             caps_scale: 1.,
+            clamp: container.line_clamp,
+            lines: 0,
+            discarding: false,
+            ending: false,
         };
         f.start_line();
         let link = self.link.clone();
         for &n in nodes {
             self.inline_node(&mut f, n, link.as_deref(), depth + 1)?;
         }
+        f.ending = true;
         f.flush();
         let fragments = f.geometry.finish();
         f.items.extend(
@@ -5016,6 +5021,15 @@ struct InlineFormatter<'s> {
     relative: (f32, f32),
     /// Font size factor of the fragment being placed (synthesized small caps).
     caps_scale: f32,
+    /// `-webkit-line-clamp` of the container: lines kept before the rest is
+    /// discarded, the last kept one ending in "…".
+    clamp: Option<u32>,
+    /// Lines placed so far.
+    lines: u32,
+    /// The clamp was reached: later content takes no space and paints nothing.
+    discarding: bool,
+    /// The flush in progress is the last one (no content follows).
+    ending: bool,
 }
 
 impl InlineFormatter<'_> {
@@ -5073,6 +5087,11 @@ impl InlineFormatter<'_> {
 
     fn flush(&mut self) {
         let soft_wrap = std::mem::take(&mut self.soft_wrap);
+        if self.discarding {
+            self.line.clear();
+            self.start_line();
+            return;
+        }
         if self.line.is_empty() {
             let edges = self.geometry.has_edges();
             let baseline = if edges {
@@ -5133,8 +5152,15 @@ impl InlineFormatter<'_> {
                 .line
                 .last()
                 .is_some_and(|i| i.x + i.width > self.right + 0.5);
-        let mut fragments = ellipsized.then(|| self.geometry.fragments(&self.line, baseline, true));
-        self.apply_ellipsis();
+        // The clamp's last line, with content after it.
+        let clamped = !self.ending && self.clamp.is_some_and(|n| self.lines + 1 >= n);
+        let mut fragments =
+            (ellipsized || clamped).then(|| self.geometry.fragments(&self.line, baseline, true));
+        if clamped {
+            self.ellipsize();
+        } else {
+            self.apply_ellipsis();
+        }
         let line_end = self
             .line
             .last()
@@ -5359,6 +5385,8 @@ impl InlineFormatter<'_> {
         }
         self.y = baseline + below;
         self.first_line = false;
+        self.lines += 1;
+        self.discarding = clamped;
         self.start_line();
     }
 
@@ -5393,6 +5421,13 @@ impl InlineFormatter<'_> {
         if end <= self.right + 0.5 {
             return;
         }
+        self.ellipsize();
+    }
+
+    /// Ends the line with "…", dropping the content that would not fit
+    /// before it.
+    fn ellipsize(&mut self) {
+        let c = self.container;
         let face = Face::for_style(c);
         let ellipsis = text_width("…", face, c.font_size);
         let limit = self.right - ellipsis;
@@ -5457,6 +5492,9 @@ impl InlineFormatter<'_> {
     }
 
     fn force_break(&mut self, s: &ComputedStyle) {
+        if self.discarding {
+            return;
+        }
         if self.line.is_empty() {
             let height = line_height(s).max(line_height(self.container));
             let (ascent, descent) = Face::for_style(s).metrics(s.font_size);
@@ -6251,6 +6289,31 @@ mod cache_tests {
             }
         }
         assert_eq!(green_width(&json), Some(400.));
+    }
+
+    #[test]
+    fn line_clamp_keeps_lines_and_ends_the_last_in_an_ellipsis() {
+        // `-webkit-line-clamp` on a vertical `-webkit-box` (YouTube's titles).
+        let html = br#"<!doctype html><style>
+            body { margin: 0; font: 16px/20px sans-serif }
+            .t { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+                 overflow: hidden; width: 200px }
+            .after { height: 10px; background: rgb(0, 128, 0) }
+        </style>
+        <div class="t"><span>one two three four five six seven eight nine ten eleven twelve
+        thirteen fourteen fifteen</span></div><div class="after"></div>
+        <div class="t">short</div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 1000, 300).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        // Two 20px lines, then the next block.
+        assert!(
+            json.contains(r#""Rect":{"rect":{"x":0.0,"y":40.0"#),
+            "{json}"
+        );
+        assert_eq!(json.matches(r#""text":"…""#).count(), 1);
+        assert!(!json.contains("fifteen"));
+        assert!(json.contains(r#""text":"short""#));
     }
 
     #[test]

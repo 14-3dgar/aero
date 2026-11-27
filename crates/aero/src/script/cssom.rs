@@ -750,7 +750,8 @@ pub(super) fn specified(value: &Value, id: LonghandId) -> String {
         WordBreak,
         Cursor,
         ObjectFit,
-        TextOverflow
+        TextOverflow,
+        BoxOrient
     );
     match value {
         Value::Color(c) => color(*c),
@@ -845,6 +846,7 @@ pub(super) fn specified(value: &Value, id: LonghandId) -> String {
         Value::LengthPercentage(l) => l.to_string(),
         Value::BorderWidth(l) => l.to_string(),
         Value::ZIndex(n) => n.map_or("auto".into(), |n| n.to_string()),
+        Value::LineClamp(n) => n.map_or("none".into(), |n| n.to_string()),
         Value::Opacity(n) | Value::Number(n) => n.to_string(),
         Value::Integer(n) => n.to_string(),
         Value::FlexBasis(b) => match b {
