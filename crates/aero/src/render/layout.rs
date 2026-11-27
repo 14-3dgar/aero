@@ -327,6 +327,30 @@ impl HBox {
     }
 }
 
+/// `text` as `text-transform` shows it (capitalize uppercases the first
+/// letter after whitespace or the text's start).
+fn transformed_text<'t>(text: &'t str, s: &ComputedStyle) -> std::borrow::Cow<'t, str> {
+    use aero_style::TextTransform;
+    match s.text_transform {
+        TextTransform::None | TextTransform::FullWidth => text.into(),
+        TextTransform::Uppercase => text.to_uppercase().into(),
+        TextTransform::Lowercase => text.to_lowercase().into(),
+        TextTransform::Capitalize => {
+            let mut previous_space = true;
+            let mut out = String::with_capacity(text.len());
+            for c in text.chars() {
+                if previous_space {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.push(c);
+                }
+                previous_space = c.is_whitespace();
+            }
+            out.into()
+        }
+    }
+}
+
 /// Whether `width` depends on the containing block's width.
 fn percent_width(s: &ComputedStyle) -> bool {
     matches!(s.width, ComputedSize::LengthPercentage(lp) if lp.has_percentage())
@@ -1135,18 +1159,8 @@ impl<'a> Layout<'a> {
             {
                 let face = Face::for_style(s);
                 // Match the inline formatter: transformed text, letter and word spacing.
-                let transformed;
-                let text = match s.text_transform {
-                    aero_style::TextTransform::Uppercase => {
-                        transformed = text.to_uppercase();
-                        transformed.as_str()
-                    }
-                    aero_style::TextTransform::Lowercase => {
-                        transformed = text.to_lowercase();
-                        transformed.as_str()
-                    }
-                    _ => text,
-                };
+                let transformed = transformed_text(text, s);
+                let text = transformed.as_ref();
                 let measure = |t: &str| {
                     let spacing = s.letter_spacing * t.chars().count() as f32;
                     match synthetic_caps(t, s) {
@@ -5869,34 +5883,8 @@ impl InlineFormatter<'_> {
     }
 
     fn text(&mut self, node: NodeId, text: &str, s: &ComputedStyle, href: Option<&str>) {
-        let transformed;
-        let text = match s.text_transform {
-            aero_style::TextTransform::None | aero_style::TextTransform::FullWidth => text,
-            aero_style::TextTransform::Uppercase => {
-                transformed = text.to_uppercase();
-                &transformed
-            }
-            aero_style::TextTransform::Lowercase => {
-                transformed = text.to_lowercase();
-                &transformed
-            }
-            aero_style::TextTransform::Capitalize => {
-                let mut previous_space = true;
-                transformed = text
-                    .chars()
-                    .flat_map(|c| {
-                        let out: Vec<char> = if previous_space {
-                            c.to_uppercase().collect()
-                        } else {
-                            vec![c]
-                        };
-                        previous_space = c.is_whitespace();
-                        out
-                    })
-                    .collect();
-                &transformed
-            }
-        };
+        let transformed = transformed_text(text, s);
+        let text = transformed.as_ref();
         let (preserve_spaces, preserve_newlines, wrap) = match s.white_space {
             WhiteSpace::Normal => (false, false, true),
             WhiteSpace::Nowrap => (false, false, false),
@@ -6599,6 +6587,32 @@ mod cache_tests {
         assert!(json.contains(r#""color":[118,118,118,255]"#), "{json}");
         // The styled button's outset border: lighter top, darker bottom.
         assert!(json.contains(r#""color":[59,59,59,255]"#), "{json}");
+    }
+
+    #[test]
+    fn shrink_to_fit_widths_measure_transformed_text() {
+        // Capitals are wider: measuring the untransformed text would make
+        // the inline-block too narrow and wrap its last word.
+        for transform in ["capitalize", "uppercase"] {
+            let html = format!(
+                r#"<!doctype html><a style="display: inline-block; text-transform: {transform}">add pane trend lines</a>"#
+            );
+            let document = crate::parser::parse(html.as_bytes()).unwrap();
+            let list = layout_viewport(&document, 800, 600).unwrap();
+            let baselines: Vec<f32> = list
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    DisplayItem::Text { baseline, .. } => Some(*baseline),
+                    _ => None,
+                })
+                .collect();
+            assert!(!baselines.is_empty());
+            assert!(
+                baselines.iter().all(|b| *b == baselines[0]),
+                "{transform}: {baselines:?}"
+            );
+        }
     }
 
     #[test]
