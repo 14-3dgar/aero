@@ -987,6 +987,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     // fetch() (script/bindings/fetch.rs).
     (c"fetchStart", Some(fetch::fetch_start), 1),
     (c"fetchBlocking", Some(fetch::fetch_blocking), 1),
+    (c"socketRequest", Some(fetch::socket_request), 1),
     (c"fetchCancel", Some(fetch::fetch_cancel), 1),
     (c"documentCookies", Some(fetch::document_cookies), 0),
     (c"cookieStore", Some(fetch::cookie_store), 1),

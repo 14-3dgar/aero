@@ -65,6 +65,7 @@ fn urls_navigation_storage_and_encoding() {
     image_load_events(&engine);
     scope_selector(&engine);
     import_scripts_over_the_network(&engine);
+    websockets(&engine);
     dedicated_workers(&engine);
     streams(&engine);
     encoding_base64_and_crypto(&engine);
@@ -667,4 +668,97 @@ fn import_scripts_over_the_network(engine: &ScriptEngine) {
         unreachable!()
     };
     assert_eq!(element.attr("data-log"), Some("42,NetworkError"));
+}
+
+/// WebSocket over scripted browser answers (net/sockets.rs has the real
+/// sockets): events, ordered sends, the close handshake and API errors.
+fn websockets(engine: &ScriptEngine) {
+    let html = "<body><script>
+         const log = [];
+         try { new WebSocket('ftp://x.test/'); } catch (e) { log.push(e.name); }
+         try { new WebSocket('wss://x.test/#a'); } catch (e) { log.push(e.name); }
+         try { new WebSocket('wss://x.test/', ['a', 'a']); } catch (e) { log.push(e.name); }
+         const ws = new WebSocket('https://example.test/chat', 'chat');
+         log.push(ws.url, ws.readyState);
+         try { ws.send('early'); } catch (e) { log.push(e.name); }
+         ws.binaryType = 'arraybuffer';
+         ws.onopen = () => {
+           log.push('open', ws.protocol, ws.readyState);
+           ws.send('a'); ws.send(new Uint8Array([1, 2]));
+           log.push(ws.bufferedAmount);
+         };
+         ws.onmessage = e => {
+           log.push(typeof e.data === 'string' ? e.data : new Uint8Array(e.data).join('.'), e.origin);
+           if (e.data === 'echo') {
+             try { ws.close(1001); } catch (e) { log.push(e.name); }
+             ws.close(1000, 'bye');
+             log.push(ws.readyState);
+           }
+         };
+         ws.onclose = e => {
+           log.push('close', e.code, e.reason, e.wasClean, ws.readyState, e instanceof CloseEvent);
+           document.body.setAttribute('data-log', log.join());
+         };
+         </script>";
+    let sent = std::cell::RefCell::new(Vec::new());
+    let polls = std::cell::Cell::new(0);
+    let mut loader = |url: &str| -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(access) = aero::net::SocketAccess::decode(url) else {
+            return Ok(None);
+        };
+        let answer = match access {
+            aero::net::SocketAccess::Open { url, protocols } => {
+                assert_eq!(
+                    (url.as_str(), protocols),
+                    ("wss://example.test/chat", vec!["chat".to_string()])
+                );
+                r#"{"id":7,"protocol":"chat","extensions":""}"#.to_string()
+            }
+            aero::net::SocketAccess::Send { frames, .. } => {
+                sent.borrow_mut()
+                    .push(serde_json::to_string(&frames).unwrap());
+                "{}".into()
+            }
+            aero::net::SocketAccess::Poll { .. } => {
+                polls.set(polls.get() + 1);
+                let closing = sent.borrow().iter().any(|frames| frames.contains("close"));
+                if closing {
+                    r#"{"events":[{"kind":"closed","code":1000,"reason":"bye","clean":true}]}"#
+                        .into()
+                } else if polls.get() == 1 {
+                    r#"{"events":[{"kind":"binary","data":"AQI="},{"kind":"text","data":"echo"}]}"#
+                        .into()
+                } else {
+                    r#"{"events":[]}"#.into()
+                }
+            }
+        };
+        Ok(Some(answer.into_bytes()))
+    };
+    let result = engine
+        .execute_html_with_resources(
+            html.as_bytes(),
+            Duration::from_secs(5),
+            Some(URL),
+            &mut loader,
+        )
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let body = result.document.find_element("body").unwrap();
+    let aero::dom::NodeKind::Element(element) = &result.document.node(body).kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        element.attr("data-log"),
+        Some(
+            "SyntaxError,SyntaxError,SyntaxError,wss://example.test/chat,0,InvalidStateError,open,chat,1,3,\
+             1.2,wss://example.test,echo,wss://example.test,InvalidAccessError,2,close,1000,bye,true,3,true"
+        )
+    );
+    let sent = sent.borrow().join("|");
+    // One batch in flight at a time, in order, the close last.
+    assert_eq!(
+        sent,
+        r#"[{"kind":"text","data":"a"}]|[{"kind":"binary","data":"AQI="}]|[{"kind":"close","code":1000,"reason":"bye"}]"#
+    );
 }

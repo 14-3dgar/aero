@@ -11,8 +11,10 @@ use std::{sync::Arc, time::Duration};
 
 pub mod cookies;
 mod script_fetch;
+mod sockets;
 pub use cookies::{CookieAccess, CookieJar};
 pub use script_fetch::{FetchedResponse, ScriptFetch};
+pub use sockets::SocketAccess;
 
 /// Sent as `User-Agent`. Sites gate markup on known engines; the `Chrome/` and
 /// `Safari/` tokens get the same pages other Blink-compatible browsers receive.
@@ -376,6 +378,9 @@ impl Fetcher {
         if let Some(access) = CookieAccess::decode(url) {
             return self.cookies.access(&access, referrer);
         }
+        if let Some(access) = SocketAccess::decode(url) {
+            return sockets::access(&access, referrer, &self.cookies);
+        }
         let result = match HttpRequest::decode(url) {
             Some(request) if request.script.is_some() => {
                 return self.script_fetch(&request, referrer);
@@ -489,6 +494,9 @@ pub fn is_network_url(url: &str) -> bool {
     }
     if let Some(access) = CookieAccess::decode(url) {
         return is_network_url(access.url());
+    }
+    if SocketAccess::decode(url).is_some() {
+        return true;
     }
     url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }

@@ -65,3 +65,4 @@ mozjs = { version = "=0.26.7", optional = true }
 libc = { version = "0.2", optional = true }
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }

@@ -196,6 +196,42 @@ native!(fetch_blocking, false, realm, |ctx| {
     Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
 });
 
+// `socketRequest(json)`: queues a WebSocket operation for the browser (a
+// `net::SocketAccess` as JSON; websocket.js) and returns its fetch id. Its
+// completion carries the browser's JSON answer, or null when it failed.
+native!(socket_request, false, realm, |ctx| {
+    let access: crate::net::SocketAccess = serde_json::from_str(&ctx.string(0)?)
+        .map_err(|error| anyhow::anyhow!("invalid socket request: {error}"))?;
+    if let crate::net::SocketAccess::Open { url, .. } = &access {
+        let url = url::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid URL {url}"))?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "ws" | "wss"),
+            "unsupported URL scheme {}:",
+            url.scheme()
+        );
+    }
+    let wire = access.encode();
+    let realm = ctx.realm;
+    Ok(STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.next = state
+            .next
+            .checked_add(1)
+            .filter(|id| *id <= i32::MAX as u32)
+            .unwrap_or(1);
+        let id = state.next;
+        state.live.insert(id, realm);
+        state.waiting.push_back(Request {
+            realm,
+            id,
+            url: wire.clone(),
+            wire: Some(wire),
+            immediate: None,
+        });
+        id as i32
+    }))
+});
+
 // `fetchStart(url, method, headers, body, mode, credentials, redirect)`:
 // queues a request for the absolute URL `url` and returns its fetch id. An
 // http(s) request goes to the browser as a page request (`net::ScriptFetch`:
