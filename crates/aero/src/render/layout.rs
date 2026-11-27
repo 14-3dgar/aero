@@ -2495,6 +2495,7 @@ impl<'a> Layout<'a> {
             s,
             start,
             my_order,
+            cb_width,
             border_box,
             Rect {
                 x: content_x,
@@ -2628,6 +2629,7 @@ impl<'a> Layout<'a> {
         s: &ComputedStyle,
         start: usize,
         my_order: u32,
+        cb_width: f32,
         border_box: Rect,
         content_box: Rect,
     ) {
@@ -2658,14 +2660,21 @@ impl<'a> Layout<'a> {
             self.items.push(DisplayItem::PopSticky);
         }
         if s.position == Position::Sticky && self.items.len() > start {
-            let inset = |side: usize| s.inset[side].resolve(self.viewport.height);
+            let (width, height) = (self.viewport.width, self.viewport.height);
+            let margin = [TOP, RIGHT, BOTTOM, LEFT]
+                .map(|side| s.margin[side].resolve(cb_width).unwrap_or(0.));
             self.items.insert(
                 start,
                 DisplayItem::PushSticky {
-                    rect: border_box,
+                    sticky: super::StickyBox {
+                        rect: border_box,
+                        margin,
+                        top: s.inset[TOP].resolve(height),
+                        bottom: s.inset[BOTTOM].resolve(height),
+                        min_x: s.inset[LEFT].resolve(width),
+                        max_x: s.inset[RIGHT].resolve(width).map(|right| width - right),
+                    },
                     container: None,
-                    top: inset(TOP),
-                    bottom: inset(BOTTOM),
                 },
             );
             self.items.push(DisplayItem::PopSticky);
@@ -4109,10 +4118,9 @@ fn translate(item: &mut DisplayItem, dx: f32, dy: f32) {
             *x += dx;
             *y += dy;
         }
-        DisplayItem::PushSticky {
-            rect, container, ..
-        } => {
-            shift(rect);
+        DisplayItem::PushSticky { sticky, container } => {
+            // `min_x`/`max_x` are viewport bounds: they stay.
+            shift(&mut sticky.rect);
             if let Some(c) = container {
                 shift(c);
             }

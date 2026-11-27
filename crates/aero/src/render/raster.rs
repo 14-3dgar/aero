@@ -1080,28 +1080,38 @@ fn draw_background(
 /// How far a sticky box moves at `scroll` (CSS Positioned Layout §3.4): enough to keep
 /// its `top`/`bottom` distance from the viewport edges, but not out of `container`.
 pub(super) fn sticky_shift(
-    rect: Rect,
+    sticky: &super::StickyBox,
     container: Option<Rect>,
-    top: Option<f32>,
-    bottom: Option<f32>,
     scroll: f32,
     viewport_height: f32,
-) -> f32 {
+) -> (f32, f32) {
+    let r = sticky.rect;
     let mut dy = 0f32;
-    if let Some(top) = top {
-        dy = dy.max(scroll + top - rect.y);
+    if let Some(top) = sticky.top {
+        dy = dy.max(scroll + top - r.y);
     }
-    if let Some(bottom) = bottom {
-        dy = dy.min(scroll + viewport_height - bottom - (rect.y + rect.height));
+    if let Some(bottom) = sticky.bottom {
+        dy = dy.min(scroll + viewport_height - bottom - (r.y + r.height));
     }
-    match container {
-        Some(c) => {
-            let down = (c.y + c.height - (rect.y + rect.height)).max(0.);
-            let up = (c.y - rect.y).min(0.);
-            dy.clamp(up, down)
-        }
-        None => dy,
+    let mut dx = 0f32;
+    if let Some(min_x) = sticky.min_x {
+        dx = dx.max(min_x - r.x);
     }
+    if let Some(max_x) = sticky.max_x {
+        dx = dx.min(max_x - (r.x + r.width));
+    }
+    if let Some(c) = container {
+        // The containing block less the box's margins bounds the shift; a box
+        // that already overflows it is not moved further out.
+        let [mt, mr, mb, ml] = sticky.margin;
+        let up = (c.y + mt - r.y).min(0.);
+        let down = (c.y + c.height - mb - (r.y + r.height)).max(0.);
+        let back = (c.x + ml - r.x).min(0.);
+        let forward = (c.x + c.width - mr - (r.x + r.width)).max(0.);
+        dy = dy.clamp(up, down);
+        dx = dx.clamp(back, forward);
+    }
+    (dx, dy)
 }
 
 /// Bilinear scaling of `image` into `r`.
@@ -1408,15 +1418,9 @@ fn rasterize_band(
             ..*r
         };
         match item {
-            DisplayItem::PushSticky {
-                rect,
-                container,
-                top,
-                bottom,
-            } => shifts.push((
-                0.,
-                sticky_shift(*rect, *container, *top, *bottom, page_scroll, height as f32),
-            )),
+            DisplayItem::PushSticky { sticky, container } => {
+                shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32))
+            }
             DisplayItem::PushFixed => shifts.push((0., page_scroll)),
             DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
             // Layout flattens groups before returning a display list.
@@ -1601,6 +1605,42 @@ fn rasterize_band(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_boxes_shift_on_both_axes_within_their_containing_block() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        // GitHub's PR toolbar: `left: 0; right: 0` with -32px side margins pull
+        // a box that starts at x = -8 back to the viewport edge; the margins
+        // widen the containing block it must stay in.
+        let toolbar = crate::render::StickyBox {
+            rect: rect(-8., 318., 1000., 60.),
+            margin: [-16., -32., 0., -32.],
+            top: Some(0.),
+            bottom: None,
+            min_x: Some(0.),
+            max_x: Some(1000.),
+        };
+        let container = Some(rect(24., 300., 952., 2000.));
+        assert_eq!(sticky_shift(&toolbar, container, 0., 680.), (8., 0.));
+        assert_eq!(sticky_shift(&toolbar, container, 400., 680.), (8., 82.));
+        // A containing block without room keeps the box where it is.
+        let boxed = crate::render::StickyBox {
+            rect: rect(400., 50., 100., 10.),
+            margin: [0., 0., 10., 0.],
+            top: Some(5.),
+            bottom: None,
+            min_x: Some(450.),
+            max_x: None,
+        };
+        let container = Some(rect(0., 0., 500., 200.));
+        // The bottom margin stays inside: 200 - 10 - 60 = 130 at most.
+        assert_eq!(sticky_shift(&boxed, container, 1000., 100.), (0., 130.));
+    }
 
     fn list(items: Vec<DisplayItem>) -> DisplayList {
         DisplayList {

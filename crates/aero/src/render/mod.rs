@@ -15,6 +15,23 @@ use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// A `position: sticky` box and what constrains its shift (CSS Position §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StickyBox {
+    /// Border box.
+    pub rect: Rect,
+    /// Margins (top, right, bottom, left), kept inside the containing block.
+    pub margin: [f32; 4],
+    /// `top` and `bottom` insets: distances from the viewport edges.
+    pub top: Option<f32>,
+    pub bottom: Option<f32>,
+    /// `left` and `right` as viewport x bounds of the border box. The page
+    /// never scrolls horizontally, so layout resolves them against its
+    /// viewport width.
+    pub min_x: Option<f32>,
+    pub max_x: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f32,
@@ -327,15 +344,13 @@ pub enum DisplayItem {
         color: [u8; 4],
         inset: bool,
     },
-    /// Following items belong to a `position: sticky` box with border box `rect`; at
-    /// raster time they shift with the scroll offset so the box keeps its `top`/`bottom`
-    /// distance from the viewport edges while staying inside `container` (the
+    /// Following items belong to the `position: sticky` box `sticky`; at
+    /// raster time they shift with the scroll offset so the box keeps its inset
+    /// distances from the viewport edges while staying inside `container` (the
     /// containing block's content box).
     PushSticky {
-        rect: Rect,
+        sticky: StickyBox,
         container: Option<Rect>,
-        top: Option<f32>,
-        bottom: Option<f32>,
     },
     PopSticky,
     /// Following items belong to a `position: fixed` box: they stay put in the viewport
@@ -653,14 +668,11 @@ impl DisplayList {
                 ..*r
             };
             match item {
-                DisplayItem::PushSticky {
-                    rect,
-                    container,
-                    top,
-                    bottom,
-                } => shifts.push((
-                    0.,
-                    raster::sticky_shift(*rect, *container, *top, *bottom, scroll, viewport_height),
+                DisplayItem::PushSticky { sticky, container } => shifts.push(raster::sticky_shift(
+                    sticky,
+                    *container,
+                    scroll,
+                    viewport_height,
                 )),
                 DisplayItem::PushFixed => shifts.push((0., scroll)),
                 DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),

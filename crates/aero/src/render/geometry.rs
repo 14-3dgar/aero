@@ -53,10 +53,8 @@ impl BoxMetrics {
 enum Effect {
     Transform([f32; 6]),
     Sticky {
-        rect: Rect,
+        sticky: super::StickyBox,
         container: Option<Rect>,
-        top: Option<f32>,
-        bottom: Option<f32>,
     },
     Fixed,
     Scroll(NodeId),
@@ -102,20 +100,11 @@ impl BoxFragment {
                     scroll_x += f64::from(x);
                     scroll_y += f64::from(y);
                 }
-                Effect::Sticky {
-                    rect,
-                    container,
-                    top,
-                    bottom,
-                } => {
-                    scroll_y -= f64::from(raster::sticky_shift(
-                        *rect,
-                        *container,
-                        *top,
-                        *bottom,
-                        scroll,
-                        viewport_height,
-                    ));
+                Effect::Sticky { sticky, container } => {
+                    let (dx, dy) =
+                        raster::sticky_shift(sticky, *container, scroll, viewport_height);
+                    scroll_x -= f64::from(dx);
+                    scroll_y -= f64::from(dy);
                 }
                 Effect::Transform(transform) => {
                     let [a, b, c, d, e, f] = transform.map(f64::from);
@@ -199,16 +188,9 @@ impl BoxCollector {
     pub fn keep(&mut self, item: &DisplayItem) -> bool {
         let effect = match item {
             DisplayItem::PushTransform { matrix } => Some(Effect::Transform(*matrix)),
-            DisplayItem::PushSticky {
-                rect,
-                container,
-                top,
-                bottom,
-            } => Some(Effect::Sticky {
-                rect: *rect,
+            DisplayItem::PushSticky { sticky, container } => Some(Effect::Sticky {
+                sticky: *sticky,
                 container: *container,
-                top: *top,
-                bottom: *bottom,
             }),
             DisplayItem::PushFixed => Some(Effect::Fixed),
             DisplayItem::PushScroll { node } => Some(Effect::Scroll(*node)),
@@ -601,10 +583,17 @@ mod tests {
             marker(node, rect),
             DisplayItem::PopSticky,
             DisplayItem::PushSticky {
-                rect: Rect {
-                    y: 50.,
-                    height: 10.,
-                    ..rect
+                sticky: crate::render::StickyBox {
+                    rect: Rect {
+                        y: 50.,
+                        height: 10.,
+                        ..rect
+                    },
+                    margin: [0.; 4],
+                    top: Some(5.),
+                    bottom: None,
+                    min_x: None,
+                    max_x: None,
                 },
                 container: Some(Rect {
                     x: 0.,
@@ -612,8 +601,6 @@ mod tests {
                     width: 100.,
                     height: 200.,
                 }),
-                top: Some(5.),
-                bottom: None,
             },
             marker(
                 node,
