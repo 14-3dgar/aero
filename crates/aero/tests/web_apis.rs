@@ -483,6 +483,11 @@ fn platform_interfaces(engine: &ScriptEngine) {
          check(file instanceof Blob && file.name === 'a:b.txt' && file.lastModified === 5 && file.size === 2, 'file');
          check(document.fonts.status === 'loaded' && document.fonts.check('1em x') && visualViewport.scale === 1, 'fonts, viewport');
          check(new Audio('x.mp3') instanceof HTMLAudioElement && navigator.vendor === 'Google Inc.', 'audio, vendor');
+         check(navigator.sendBeacon('/log', 'event=1') === true && navigator.sendBeacon('https://example.test/b') === true, 'beacon');
+         check(navigator.sendBeacon('/log', 'x'.repeat(70000)) === false, 'beacon quota');
+         let refused = false;
+         try { navigator.sendBeacon('ftp://example.test/'); } catch (error) { refused = error instanceof TypeError; }
+         check(refused, 'beacon scheme');
          const reader = new FileReader();
          reader.onload = () => { log.push(reader.result); out(); };
          reader.readAsDataURL(file);

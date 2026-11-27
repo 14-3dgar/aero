@@ -291,9 +291,37 @@
     clearWatch() {}
   }
   const geolocation = Object.create(Geolocation.prototype);
+  // Beacon: a keepalive POST whose outcome the page never sees. Bodies over
+  // the keepalive quota (64 KiB) are refused with false.
+  const BEACON_QUOTA = 65536;
+  const safelistedTypes = ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'];
+  const sendBeacon = function sendBeacon(url, data = null) {
+    if (!arguments.length) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present.");
+    let target;
+    try { target = new URL(String(url), document.baseURI); } catch (_) {
+      throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed or unsupported.");
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:')
+      throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).");
+    const init = {method: 'POST', credentials: 'include', keepalive: true, mode: 'no-cors'};
+    if (data !== null && data !== undefined) {
+      const request = new Request(target.href, {method: 'POST', body: data});
+      const type = (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+      if (type !== '' && !safelistedTypes.includes(type)) init.mode = 'cors';
+      const size = typeof data === 'string' ? new TextEncoder().encode(data).length
+        : data instanceof Blob ? data.size
+        : ArrayBuffer.isView(data) ? data.byteLength
+        : data instanceof ArrayBuffer ? data.byteLength : 0;
+      if (size > BEACON_QUOTA) return false;
+      init.body = request.body === null ? null : data;
+    }
+    fetch(target.href, init).catch(() => {});
+    return true;
+  };
   Object.defineProperties(Navigator.prototype, {
     permissions: {get() { return permissions; }, enumerable: true, configurable: true},
     geolocation: {get() { return geolocation; }, enumerable: true, configurable: true},
+    sendBeacon: {value: sendBeacon, writable: true, enumerable: true, configurable: true},
   });
 
   // Prioritized Task Scheduling: tasks run as timers; priorities only order
