@@ -5192,7 +5192,9 @@ impl InlineFormatter<'_> {
             self.container.font_size,
             line_height(self.container),
         );
-        let (mut above, mut below) = (0f32, 0f32);
+        // A line-height below the font's height gives boxes a negative extent
+        // on one side, so the extremes start unbounded, not at the baseline.
+        let (mut above, mut below) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         // Quirks mode line height calculation quirk: the root inline box (the strut)
         // counts only when the line holds text directly in the block.
         let use_strut = !self.quirks || self.line.iter().any(|i| i.direct);
@@ -5215,6 +5217,9 @@ impl InlineFormatter<'_> {
                 above = above.max(atom.baseline + item.raise);
                 below = below.max(atom.height - atom.baseline - item.raise);
             }
+        }
+        if above == f32::NEG_INFINITY {
+            (above, below) = (0., 0.);
         }
         let baseline = self.y + above;
         self.first_baseline.get_or_insert(baseline);
@@ -6449,6 +6454,22 @@ mod cache_tests {
         assert!(!json.contains("fallback"), "{json}");
         // The color well's swatch.
         assert!(json.contains(r#""color":[0,255,0,255]"#), "{json}");
+    }
+
+    #[test]
+    fn line_heights_below_the_font_size_shrink_the_line() {
+        // An 80px font on a 19.6px line-height: the line is 19.6px (glyphs
+        // overflow it), not the font's ascent.
+        let html = br#"<!doctype html><body style="margin: 0"><div style="font: 80px/19.6px sans-serif">todos</div><p style="margin: 0; height: 10px; background: rgb(0, 0, 255)"></p>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let json = serde_json::to_value(&list.items).unwrap().to_string();
+        assert!(
+            json.contains(
+                r#"{"Rect":{"rect":{"x":0.0,"y":19.600000381469727,"width":800.0,"height":10.0}"#
+            ),
+            "{json}"
+        );
     }
 
     #[test]
