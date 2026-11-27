@@ -843,7 +843,8 @@ impl<'a> Layout<'a> {
             stretch_cols,
         );
         let col_offsets =
-            track_offsets(&col_sizes, col_gap, Some(content_width), s.justify_content);        let stretch_rows =
+            track_offsets(&col_sizes, col_gap, Some(content_width), s.justify_content);
+        let stretch_rows =
             definite_height.is_some() && matches!(s.align_content, A::Normal | A::Stretch);
         // The grid area height before row sizing, when it doesn't depend on the items:
         // fixed rows, or the only row of a definite-height grid that stretches it.
