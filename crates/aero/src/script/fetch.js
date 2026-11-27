@@ -494,6 +494,31 @@
       fetches.set(id, {resolve, reject, signal, abort, head, local});
     });
   };
+  // WebAssembly's streaming APIs over a whole body: the embedding has no
+  // stream consumer, so the response is read first, then compiled off the
+  // JS thread by WebAssembly.compile/instantiate.
+  // Reference: https://webassembly.github.io/spec/web-api/#streaming-modules
+  if (typeof WebAssembly === 'object') {
+    const wasmCompile = WebAssembly.compile, wasmInstantiate = WebAssembly.instantiate;
+    const wasmBytes = async source => {
+      const response = await source;
+      if (!(response instanceof Response)) throw new TypeError('WebAssembly: the source must be a Response');
+      const type = response.headers.get('content-type');
+      if (type === null || type.split(';')[0].trim().toLowerCase() !== 'application/wasm') {
+        throw new TypeError(`WebAssembly: Response has unsupported MIME type '${type ?? ''}' expected 'application/wasm'`);
+      }
+      if (!response.ok) throw new TypeError(`WebAssembly: Response has a failing HTTP status ${response.status}`);
+      return response.arrayBuffer();
+    };
+    Object.defineProperties(WebAssembly, {
+      compileStreaming: {value: async function compileStreaming(source) {
+        return Reflect.apply(wasmCompile, WebAssembly, [await wasmBytes(source)]);
+      }, writable: true, configurable: true},
+      instantiateStreaming: {value: async function instantiateStreaming(source, importObject = undefined) {
+        return Reflect.apply(wasmInstantiate, WebAssembly, [await wasmBytes(source), importObject]);
+      }, writable: true, configurable: true},
+    });
+  }
   Object.defineProperty(globalThis, Symbol.for('aero.fetch'), {value: Object.freeze({
     // The networking task of fetch `id`: its response arrived (or failed).
     complete(id) {
