@@ -26,9 +26,12 @@ impl Agent {
     }
 }
 
-fn context(document: &Document) -> MatchContext {
+/// Matching for a query on `node`, its scoping root (`:scope`; a document
+/// or fragment has none, so `:scope` is `:root` there).
+fn context(document: &Document, node: NodeId) -> MatchContext {
     MatchContext {
         quirks: matches!(document.quirks, html5ever::interface::QuirksMode::Quirks),
+        scope: DomElement::new(document, node).map(|e| aero_style::Element::opaque(&e)),
     }
 }
 
@@ -96,7 +99,7 @@ fn summary_bits(selectors: &[Selector], context: &MatchContext) -> Option<u128> 
 const WALK_BUDGET: usize = 1024;
 
 fn select(document: &Document, node: NodeId, selectors: &[Selector], first: bool) -> Vec<NodeId> {
-    let context = context(document);
+    let context = context(document, node);
     if let Some(id) = subject_id(selectors, &context)
         && let Some(found) = document.indexed_ids_under(node, id)
     {
@@ -220,7 +223,7 @@ fn closest_match(
     selectors: &[Selector],
     only_self: bool,
 ) -> Option<NodeId> {
-    let context = context(document);
+    let context = context(document, node);
     let mut candidate = Some(node);
     while let Some(current) = candidate {
         let element = DomElement::new(document, current)?;

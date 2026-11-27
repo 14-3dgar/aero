@@ -136,6 +136,9 @@ impl<'a> El<'a> {
 }
 
 impl Element for El<'_> {
+    fn opaque(&self) -> u64 {
+        self.index as u64
+    }
     fn parent_element(&self) -> Option<Self> {
         self.node().parent.map(|p| self.tree.el(p))
     }

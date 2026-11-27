@@ -63,6 +63,7 @@ fn urls_navigation_storage_and_encoding() {
     document_all(&engine);
     title_ignores_svg_titles(&engine);
     image_load_events(&engine);
+    scope_selector(&engine);
     dedicated_workers(&engine);
     streams(&engine);
     encoding_base64_and_crypto(&engine);
@@ -612,4 +613,20 @@ fn image_load_events(engine: &ScriptEngine) {
          document.body.append(good, bad);",
     );
     assert_eq!(result, "load,64,40,true,error,0,true");
+}
+
+/// `:scope` is the element a query runs on, and `:root` for document queries.
+fn scope_selector(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "const tree = document.createElement('ul');
+         tree.innerHTML = '<li class=n>a<ul><li class=n>b</li></ul></li><li class=n>c</li>';
+         document.body.append(tree);
+         const item = tree.firstElementChild;
+         log.push(tree.querySelectorAll(':scope > .n').length, item.querySelectorAll(':scope > ul > .n').length,
+           tree.matches(':scope'), item.closest(':scope') === item, item.closest(':scope ul') === null,
+           document.querySelector(':scope') === document.documentElement,
+           document.querySelectorAll(':scope > body').length);",
+    );
+    assert_eq!(log, "2,1,true,true,true,true,1");
 }

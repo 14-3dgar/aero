@@ -151,6 +151,8 @@ pub enum Simple {
         case_insensitive: bool,
     },
     Root,
+    /// `:scope`: the query's scoping root (`MatchContext::scope`), else `:root`.
+    Scope,
     Empty,
     /// `:nth-child(an+b)` and friends: (a, b, of_type, from_end)
     Nth {
@@ -411,7 +413,7 @@ impl Selector {
         /// whether its arguments do (in the subject compound).
         fn simple(s: &Simple) -> (bool, bool) {
             match s {
-                Simple::Nth { .. } | Simple::Empty | Simple::Root => (true, false),
+                Simple::Nth { .. } | Simple::Empty | Simple::Root | Simple::Scope => (true, false),
                 Simple::Has(_) => (true, true),
                 Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
                     list.iter().fold((false, false), |(p, n), sel| {
@@ -801,7 +803,7 @@ fn parse_pseudo_class(name: &str) -> Option<Simple> {
         "disabled" => Simple::State(ElementState::DISABLED),
         "enabled" => Simple::State(ElementState::ENABLED),
         "target" => Simple::State(ElementState::TARGET),
-        "scope" => Simple::Root,
+        "scope" => Simple::Scope,
         "read-write" | "-moz-read-write" => Simple::ReadWrite(true),
         "read-only" | "-moz-read-only" => Simple::ReadWrite(false),
         "placeholder-shown" | "-moz-placeholder-shown" => Simple::PlaceholderShown,
@@ -971,6 +973,10 @@ fn parse_attribute<'i>(input: &mut Parser<'i>) -> ParseResult<Simple> {
 pub struct MatchContext {
     /// Quirks mode makes class and id matching ASCII case-insensitive.
     pub quirks: bool,
+    /// The scoping root `:scope` matches ([`Element::opaque`]): the element a
+    /// DOM query (`querySelector`, `matches`, `closest`) runs on. `None`
+    /// (stylesheets, document queries) makes `:scope` match the root element.
+    pub scope: Option<u64>,
 }
 
 impl Selector {
@@ -1273,6 +1279,10 @@ fn matches_simple<E: Element>(simple: &Simple, e: E, cx: &MatchContext) -> bool 
             }
         }
         Simple::Root => e.parent_element().is_none() && e.is_document_element(),
+        Simple::Scope => match cx.scope {
+            Some(scope) => e.opaque() == scope,
+            None => e.parent_element().is_none() && e.is_document_element(),
+        },
         Simple::Empty => e.is_empty(),
         Simple::Nth {
             a,
@@ -1395,7 +1405,10 @@ mod tests {
             seed ^= seed << 17;
             seed % n
         };
-        let cx = MatchContext { quirks: false };
+        let cx = MatchContext {
+            quirks: false,
+            scope: None,
+        };
         let classes = [
             ("class", "a"),
             ("class", "b"),

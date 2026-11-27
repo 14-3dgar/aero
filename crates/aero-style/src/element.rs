@@ -29,6 +29,9 @@ impl std::ops::BitOr for ElementState {
 }
 
 pub trait Element: Copy + Eq + std::hash::Hash {
+    /// A key that tells this element apart from the others of its document
+    /// (`MatchContext::scope`).
+    fn opaque(&self) -> u64;
     fn parent_element(&self) -> Option<Self>;
     fn prev_sibling_element(&self) -> Option<Self>;
     fn next_sibling_element(&self) -> Option<Self>;

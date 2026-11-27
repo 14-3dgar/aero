@@ -1318,6 +1318,7 @@ impl Stylist {
     fn revalidation_set<E: Element>(&self, element: E, scope: MatchScope<'_>) -> Vec<usize> {
         let cx = MatchContext {
             quirks: self.quirks_mode,
+            scope: None,
         };
         let mut candidates = Vec::new();
         let tree = element.tree_scope();
@@ -1494,6 +1495,7 @@ impl Stylist {
         };
         let cx = MatchContext {
             quirks: self.quirks_mode,
+            scope: None,
         };
         let usable = |entry: &IndexedSelector| {
             entry.sets_content
@@ -1751,6 +1753,7 @@ impl Stylist {
     ) -> Vec<Matched<'a>> {
         let cx = MatchContext {
             quirks: self.quirks_mode,
+            scope: None,
         };
         let mut matched = Vec::new();
         let mut candidates: Vec<usize> = Vec::new();
@@ -1953,7 +1956,8 @@ fn compound_keys(simples: &[Simple]) -> Vec<IndexKey> {
             Simple::Id(id) => vec![IndexKey::Id(id.clone())],
             Simple::Class(c) => vec![IndexKey::Class(c.clone())],
             Simple::Type(t) => vec![IndexKey::Tag(t.clone())],
-            Simple::Root => vec![IndexKey::Root],
+            // Stylesheets have no scoping root: `:scope` is `:root` there.
+            Simple::Root | Simple::Scope => vec![IndexKey::Root],
             Simple::Attr { name, .. } => vec![IndexKey::Attr(name.clone())],
             Simple::Is(list) | Simple::Where(list) if list.len() <= MAX_ALTERNATIVE_KEYS => {
                 let keys: Vec<IndexKey> = list.iter().flat_map(index_keys).collect();

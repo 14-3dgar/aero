@@ -118,6 +118,9 @@ impl<'a> DomElement<'a> {
 }
 
 impl Element for DomElement<'_> {
+    fn opaque(&self) -> u64 {
+        self.id.arena_index() as u64
+    }
     #[cfg(feature = "script")]
     fn inline_declarations(&self) -> Option<&[Declaration]> {
         self.element()
@@ -751,7 +754,10 @@ impl<'a> Snapshot<'a> {
     /// reach, the elements that match its subject compound.
     fn mark_has_changes(&mut self, version: u64, anchors: &[HasAnchor], quirks: bool) {
         let n = self.nodes.len();
-        let cx = aero_style::selector::MatchContext { quirks };
+        let cx = aero_style::selector::MatchContext {
+            quirks,
+            scope: None,
+        };
         let mut visited = vec![false; n];
         let mut changed = vec![false; n];
         // Per element: the anchors whose reach starts there.
@@ -1203,6 +1209,9 @@ impl<'s, 'a> SnapElement<'s, 'a> {
 }
 
 impl Element for SnapElement<'_, '_> {
+    fn opaque(&self) -> u64 {
+        u64::from(self.index)
+    }
     #[cfg(feature = "script")]
     fn inline_declarations(&self) -> Option<&[Declaration]> {
         self.node().inline
