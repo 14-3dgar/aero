@@ -85,6 +85,8 @@
       else if (kind === IDLE || kind === IDLE_TIMEOUT) applyCallback(entry.callback, globalThis, [idleDeadline(argument, kind === IDLE_TIMEOUT)]);
       else applyCallback(entry.callback, globalThis, entry.args);
     } catch (error) { reportException(error); }
+    // The callback may have removed this realm's own browsing context.
+    if (realm.discarded) return;
     if (realm.checkImages) realm.checkImages();
     if (realm.checkMedia) realm.checkMedia();
   };
