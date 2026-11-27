@@ -321,11 +321,19 @@ webgl_native!(webgl_get, |cx, args| {
     let what = uint(args, 1);
     let (a, b, c) = (uint(args, 2), uint(args, 3), uint(args, 4));
     let count = (uint(args, 5) as usize).clamp(1, 64);
+    // Lists of implementation-dependent length are not WebGL parameters.
+    const LISTS: [u32; 3] = [0x86A3, 0x87FF, 0x8DF8];
+    if what <= 2 && LISTS.contains(&a) {
+        return Ok(DoubleValue(0.));
+    }
     let values = with(context(args)?, |fns, _| {
-        let mut ints = vec![0i32; count];
-        let mut floats = vec![0f32; count];
-        let mut flags = vec![0u8; count];
-        // SAFETY: each query writes at most `count` values.
+        // Room for the largest single result (a mat4 uniform), whatever
+        // `count` the caller asked for.
+        let room = count.max(16);
+        let mut ints = vec![0i32; room];
+        let mut floats = vec![0f32; room];
+        let mut flags = vec![0u8; room];
+        // SAFETY: no query writes more than `room` values.
         unsafe {
             match what {
                 0 => (fns.GetIntegerv)(a, ints.as_mut_ptr()),
@@ -357,10 +365,13 @@ webgl_native!(webgl_get, |cx, args| {
             }
         }
         match what {
-            1 | 8 | 11 | 18 => floats.iter().map(|v| *v as f64).collect::<Vec<f64>>(),
-            2 => flags.iter().map(|v| f64::from(*v)).collect(),
-            14 => ints.iter().map(|v| f64::from(*v as u32)).collect(),
-            _ => ints.iter().map(|v| f64::from(*v)).collect(),
+            1 | 8 | 11 | 18 => floats[..count]
+                .iter()
+                .map(|v| *v as f64)
+                .collect::<Vec<f64>>(),
+            2 => flags[..count].iter().map(|v| f64::from(*v)).collect(),
+            14 => ints[..count].iter().map(|v| f64::from(*v as u32)).collect(),
+            _ => ints[..count].iter().map(|v| f64::from(*v)).collect(),
         }
     })?;
     if count == 1 {
@@ -447,6 +458,91 @@ fn sized_format(internal: i32, format: u32, kind: u32) -> (i32, u32) {
     (internal as i32, kind)
 }
 
+/// Bytes per pixel of `format` and `kind` in client memory (16, the
+/// largest, for combinations GLES does not have).
+fn pixel_bytes(format: u32, kind: u32) -> usize {
+    let packed = match kind {
+        0x8363 | 0x8033 | 0x8034 => Some(2), // UNSIGNED_SHORT_5_6_5, _4_4_4_4, _5_5_5_1
+        0x8368 | 0x8C3B | 0x8C3E | 0x84FA => Some(4), // _2_10_10_10_REV, 10F_11F_11F_REV, 5_9_9_9_REV, UNSIGNED_INT_24_8
+        0x8DAD => Some(8),                            // FLOAT_32_UNSIGNED_INT_24_8_REV
+        _ => None,
+    };
+    if let Some(bytes) = packed {
+        return bytes;
+    }
+    let size = match kind {
+        0x1400 | 0x1401 => 1,                   // BYTE, UNSIGNED_BYTE
+        0x1402 | 0x1403 | 0x140B | 0x8D61 => 2, // SHORT, UNSIGNED_SHORT, HALF_FLOAT(_OES)
+        0x1404..=0x1406 => 4,                   // INT, UNSIGNED_INT, FLOAT
+        _ => return 16,
+    };
+    let components = match format {
+        0x1908 | 0x8D99 | 0x8C42 => 4, // RGBA, RGBA_INTEGER, SRGB_ALPHA
+        0x1907 | 0x8D98 | 0x8C40 => 3, // RGB, RGB_INTEGER, SRGB
+        0x190A | 0x8227 | 0x8228 | 0x84F9 => 2, // LUMINANCE_ALPHA, RG, RG_INTEGER, DEPTH_STENCIL
+        _ => 1,
+    };
+    size * components
+}
+
+/// An upper bound of the client memory bytes a pixel transfer of `width` x
+/// `height` x `depth` pixels touches, given the pixel store state of the
+/// current context (the unpack state when `unpack`, else the pack state).
+///
+/// # Safety
+/// The context must be current.
+unsafe fn transfer_size(
+    fns: &gl::Fns,
+    unpack: bool,
+    [width, height, depth]: [i32; 3],
+    format: u32,
+    kind: u32,
+) -> usize {
+    let get = |pname: u32| {
+        let mut value = 0;
+        // SAFETY: the caller made the context current.
+        unsafe { (fns.GetIntegerv)(pname, &mut value) };
+        value.max(0) as usize
+    };
+    let (alignment, row_length, skip_rows, skip_pixels) = if unpack {
+        (get(0x0CF5), get(0x0CF2), get(0x0CF3), get(0x0CF4))
+    } else {
+        (get(0x0D05), get(0x0D02), get(0x0D03), get(0x0D04))
+    };
+    let (image_height, skip_images) = if unpack {
+        (get(0x806E), get(0x806D))
+    } else {
+        (0, 0)
+    };
+    let [width, height, depth] = [width, height, depth].map(|n| n.max(0) as usize);
+    let bytes = pixel_bytes(format, kind);
+    let row_pixels = if row_length > 0 { row_length } else { width };
+    let alignment = alignment.max(1);
+    let row = (row_pixels * bytes).div_ceil(alignment) * alignment;
+    let rows = if image_height > 0 {
+        image_height
+    } else {
+        height
+    };
+    (skip_images + depth)
+        .saturating_mul(rows)
+        .saturating_add(skip_rows)
+        .saturating_mul(row)
+        .saturating_add(skip_pixels * bytes)
+        .saturating_add(row)
+}
+
+/// The buffer bound to `binding` (PIXEL_PACK_BUFFER_BINDING and the like).
+///
+/// # Safety
+/// The context must be current.
+unsafe fn bound_buffer(fns: &gl::Fns, binding: u32) -> i32 {
+    let mut name = 0;
+    // SAFETY: the caller made the context current.
+    unsafe { (fns.GetIntegerv)(binding, &mut name) };
+    name
+}
+
 // `webglTexImage(id, fn, data, ...args)`: fn 0 texImage2D(target, level,
 // internal, width, height, border, format, type), 1 texSubImage2D(target, level,
 // x, y, width, height, format, type), 2 texImage3D(target, level, internal,
@@ -458,15 +554,38 @@ fn sized_format(internal: i32, format: u32, kind: u32) -> (i32, u32) {
 webgl_native!(webgl_tex_image, |cx, args| {
     let function = uint(args, 1);
     let data = unsafe { bytes(args, 2) };
-    let pointer: *const c_void = match &data {
-        Some(data) => data.as_ptr().cast(),
-        None if args.value(2).is_number() => args.num(2) as usize as *const c_void,
-        None => std::ptr::null(),
-    };
+    let offset = data.is_none() && args.value(2).is_number();
     let size = data.as_ref().map_or(0, |data| data.len() as i32);
     let i = |n: u32| int(args, n + 3);
     let u = |n: u32| uint(args, n + 3);
+    // The extent and client format of the uncompressed calls.
+    let extent = match function {
+        0 | 1 => Some(([i(3), i(4), 1], u(6), u(7))),
+        2 => Some(([i(3), i(4), i(5)], u(7), u(8))),
+        3 => Some(([i(5), i(6), i(7)], u(8), u(9))),
+        _ => None,
+    };
     with(context(args)?, |fns, _| unsafe {
+        // Client memory goes to GLES only with no unpack buffer bound, an
+        // offset only with one (WebGL's INVALID_OPERATION cases do nothing).
+        if (bound_buffer(fns, 0x88EF) != 0) != offset && (offset || data.is_some()) {
+            return;
+        }
+        // Data shorter than the transfer reads is padded with zeros.
+        let padded;
+        let pointer: *const c_void = match (&data, extent) {
+            (Some(data), Some((extent, format, kind)))
+                if data.len() < transfer_size(fns, true, extent, format, kind) =>
+            {
+                let mut copy = data.to_vec();
+                copy.resize(transfer_size(fns, true, extent, format, kind), 0);
+                padded = copy;
+                padded.as_ptr().cast()
+            }
+            (Some(data), _) => data.as_ptr().cast(),
+            (None, _) if offset => args.num(2) as usize as *const c_void,
+            (None, _) => std::ptr::null(),
+        };
         match function {
             0 => {
                 let (internal, kind) = sized_format(i(2), u(6), u(7));
@@ -690,12 +809,23 @@ webgl_native!(webgl_read_pixels, |cx, args| {
     let [x, y, w, h] = [1, 2, 3, 4].map(|i| int(args, i));
     let (format, kind) = (uint(args, 5), uint(args, 6));
     let data = unsafe { bytes(args, 7) };
-    let pointer: *mut c_void = match data {
-        Some(data) => data.as_mut_ptr().cast(),
-        None => args.num(7) as usize as *mut c_void,
-    };
     with(context(args)?, |fns, _| unsafe {
-        (fns.ReadPixels)(x, y, w, h, format, kind, pointer)
+        let packing = bound_buffer(fns, 0x88ED) != 0;
+        match data {
+            // Read into memory sized for the pack state, then copy what fits.
+            Some(data) if !packing => {
+                let mut pixels = vec![0u8; transfer_size(fns, false, [w, h, 1], format, kind)];
+                (fns.ReadPixels)(x, y, w, h, format, kind, pixels.as_mut_ptr().cast());
+                let length = data.len().min(pixels.len());
+                data[..length].copy_from_slice(&pixels[..length]);
+            }
+            None if packing => {
+                let offset = args.num(7) as usize as *mut c_void;
+                (fns.ReadPixels)(x, y, w, h, format, kind, offset);
+            }
+            // WebGL's INVALID_OPERATION cases do nothing.
+            _ => {}
+        }
     })?;
     Ok(UndefinedValue())
 });
@@ -720,7 +850,11 @@ webgl_native!(webgl_clear_buffer, |cx, args| {
     let Some(data) = (unsafe { bytes(args, 4) }) else {
         anyhow::bail!("clearBuffer: expected values");
     };
-    let p = data.as_ptr();
+    // GLES reads four values for a color buffer.
+    let mut values = [0u8; 16];
+    let length = data.len().min(16);
+    values[..length].copy_from_slice(&data[..length]);
+    let p = values.as_ptr();
     let id = context(args)?;
     with(id, |fns, _| unsafe {
         match kind {
