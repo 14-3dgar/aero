@@ -328,6 +328,38 @@ fn stylesheet_owners_in(
     sheets
 }
 
+/// `<link rel=preload|modulepreload|prefetch href>` elements of the document
+/// tree (not stylesheets), with their href: they fetch their resource and
+/// fire `load` or `error`, which pages wait on before showing a route.
+#[cfg(feature = "script")]
+pub(crate) fn preload_links(doc: &Document) -> Vec<(NodeId, String)> {
+    let mut links = Vec::new();
+    let mut pending = vec![doc.root];
+    while let Some(id) = pending.pop() {
+        if let Some(e) = DomElement::new(doc, id)
+            && e.is_html()
+            && e.local_name() == "link"
+        {
+            let rel = e.attr("rel").unwrap_or_default().to_ascii_lowercase();
+            let tokens: Vec<&str> = rel.split_ascii_whitespace().collect();
+            if !tokens.contains(&"stylesheet")
+                && tokens
+                    .iter()
+                    .any(|t| matches!(*t, "preload" | "modulepreload" | "prefetch"))
+                && let Some(href) = e.attr("href").filter(|h| !h.trim().is_empty())
+            {
+                links.push((id, href.to_owned()));
+            }
+        }
+        let mut child = doc.node(id).last_child;
+        while let Some(c) = child {
+            pending.push(c);
+            child = doc.node(c).previous_sibling;
+        }
+    }
+    links
+}
+
 /// The `<style>` and `<link rel=stylesheet>` elements that own a sheet, in
 /// tree order (`document.styleSheets`).
 #[cfg(feature = "script")]

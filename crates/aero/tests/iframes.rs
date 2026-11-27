@@ -82,6 +82,7 @@ fn iframes_and_browsing_contexts() {
     inherited_base_urls_and_blank_navigations(&engine);
     names_reused_indices_and_self_removal(&engine);
     dynamic_stylesheets_and_link_events(&engine);
+    preload_link_events(&engine);
     cross_origin_frames(&engine);
 }
 
@@ -413,6 +414,37 @@ fn names_reused_indices_and_self_removal(engine: &ScriptEngine) {
         Some(
             "true,function,true,true,true,true,TypeError,TypeError,true,about:blank,marks:1,false,true,true"
         )
+    );
+}
+
+fn preload_link_events(engine: &ScriptEngine) {
+    // Preload links fetch their resource and fire load (error when the
+    // fetch fails), without applying it: routers wait on them.
+    let result = run(
+        engine,
+        br#"<!doctype html><head></head><body><p id=top>t</p><script>
+        const trace = [];
+        const add = (rel, as, href) => new Promise(done => {
+          const link = document.createElement('link');
+          link.rel = rel; link.as = as; link.href = href;
+          link.onload = () => { trace.push(rel + ':load'); done(); };
+          link.onerror = () => { trace.push(rel + ':error'); done(); };
+          document.head.append(link);
+        });
+        window.onload = async () => {
+          await add('preload', 'style', 'mark.css?preload');
+          trace.push(getComputedStyle(document.getElementById('top')).width !== '123px');
+          await add('modulepreload', 'script', 'child.html');
+          await add('preload', 'style', 'https://other.test/second.html');
+          await add('preload', 'style', 'missing.css');
+          document.body.setAttribute('data-trace', trace.join());
+        };
+        </script>"#,
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        body_attribute(&result, "data-trace").as_deref(),
+        Some("preload:load,true,modulepreload:load,preload:load,preload:error")
     );
 }
 

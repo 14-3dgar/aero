@@ -524,6 +524,14 @@ pub(super) fn paint() -> anyhow::Result<(
             });
             (offsets.clone(), snapshot.missing().to_vec())
         })?;
+        {
+            let top = agent.top();
+            for url in super::view::missing_preloads(&top.document, &top.view) {
+                if !missing.contains(&url) {
+                    missing.push(url);
+                }
+            }
+        }
         // The browser fetches for the top-level view: child frame documents'
         // lacking subresources go out with its own.
         let children: Vec<usize> = agent.frames.values().map(|frame| frame.realm).collect();

@@ -312,6 +312,27 @@ pub(super) fn missing_styles(
     resources.into_missing()
 }
 
+/// Preload link URLs of the document not yet among the view's resources:
+/// when the host supplies stylesheets (`start` false below), paint reports
+/// them with the other missing resources so they load too.
+pub(super) fn missing_preloads(
+    document: &std::rc::Rc<std::cell::RefCell<crate::dom::Document>>,
+    view: &std::rc::Rc<std::cell::RefCell<ViewState>>,
+) -> Vec<String> {
+    let (Ok(document), Ok(view)) = (document.try_borrow(), view.try_borrow()) else {
+        return Vec::new();
+    };
+    let resources =
+        crate::subresource::Subresources::new(view.resource_url(), &view.inputs.resources);
+    crate::style::preload_links(&document)
+        .into_iter()
+        .filter_map(|(_, href)| resources.resolve(&href, None))
+        .filter(|url| url.scheme() != "data")
+        .map(|url| url.to_string())
+        .filter(|url| !view.inputs.resources.iter().any(|r| &r.url == url))
+        .collect()
+}
+
 /// Supplies `realm`'s completed stylesheets to its view, starts the ones its
 /// document now depends on (cancelling those it no longer does) unless
 /// `start` is false (the host supplies them as render inputs), and queues
@@ -377,6 +398,24 @@ pub(super) fn synchronize_async_styles(
                 events.push((node, url.to_string(), loaded));
             }
             active.extend(urls);
+        }
+        // Preload links fetch with the sheets and fire their event once
+        // their resource is in (never render-blocking).
+        for (node, href) in crate::style::preload_links(&document) {
+            let Some(url) = resources.resolve(&href, None) else {
+                continue;
+            };
+            if url.scheme() == "data" {
+                let loaded = crate::subresource::decode_data_url(url.as_str()).is_some();
+                events.push((node, url.to_string(), loaded));
+                continue;
+            }
+            match view.inputs.resources.iter().find(|r| r.url == url.as_str()) {
+                Some(resource) => events.push((node, url.to_string(), resource.bytes.is_some())),
+                None => {
+                    active.insert(url.to_string());
+                }
+            }
         }
         (active, blocking, events)
     };
