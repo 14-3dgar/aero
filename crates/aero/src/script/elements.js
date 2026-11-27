@@ -578,10 +578,27 @@
     const value = parseInteger(N.getAttribute(htmlHandle(node, IMG_TAGS), attribute));
     return value === null || value < 0 ? 0 : value;
   };
+  const imageDimension = (node, attribute, natural) => {
+    const handle = htmlHandle(node, IMG_TAGS);
+    if (N.isConnected(handle)) {
+      const rects = N.clientRects(handle);
+      if (rects.length >= 4) {
+        // The content box: the client rect less padding and borders.
+        const style = getComputedStyle(node);
+        const sides = natural === 2 ? ['left', 'right'] : ['top', 'bottom'];
+        let edges = 0;
+        for (const side of sides) edges += parseFloat(style[`padding-${side}`]) + parseFloat(style[`border-${side}-width`]);
+        return Math.max(0, Math.round(rects[natural] - (edges || 0)));
+      }
+    }
+    if (N.hasAttribute(handle, attribute)) return imageSize(node, attribute);
+    return imageState(node)[natural];
+  };
   const HTMLImageElement = defineInterface('HTMLImageElement', IMG_TAGS, {members: {
-    get width() { return imageSize(this, 'width'); },
+    // The rendered size, else the attribute, else the natural size.
+    get width() { return imageDimension(this, 'width', 2); },
     set width(value) { setAttribute(htmlHandle(this, IMG_TAGS), 'width', String(Number(value) >>> 0)); },
-    get height() { return imageSize(this, 'height'); },
+    get height() { return imageDimension(this, 'height', 3); },
     set height(value) { setAttribute(htmlHandle(this, IMG_TAGS), 'height', String(Number(value) >>> 0)); },
     get naturalWidth() { return imageState(this)[2]; },
     get naturalHeight() { return imageState(this)[3]; },

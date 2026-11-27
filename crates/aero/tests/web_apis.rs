@@ -634,6 +634,15 @@ fn image_load_events(engine: &ScriptEngine) {
          image.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAIAAADBrGu+AAAAV0lEQVR4nO3PQQkAMAzAwAqrfyZrIvY4BoEIuMzZ/brhgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAseu6I+gLWOzJlMAAAAAElFTkSuQmCC';",
     );
     assert_eq!(result, "load,64,true");
+    // width and height: the attribute, else the natural size (not rendered).
+    let result = run_log(
+        engine,
+        "const sized = new Image(40, 20);
+         const image = new Image();
+         image.onload = () => { log.push(image.width, image.height, sized.width, sized.height); out(); };
+         image.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAIAAADBrGu+AAAAV0lEQVR4nO3PQQkAMAzAwAqrfyZrIvY4BoEIuMzZ/brhgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAseu6I+gLWOzJlMAAAAAElFTkSuQmCC';",
+    );
+    assert_eq!(result, "64,40,40,20");
 }
 
 /// `:scope` is the element a query runs on, and `:root` for document queries.
@@ -875,6 +884,11 @@ fn webgl(engine: &ScriptEngine) {
           gl.clear(gl.COLOR_BUFFER_BIT);
           gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
           log.push(pixel.join(' '));
+          // Results larger than one value and short buffers stay in bounds.
+          check(gl.getUniform(program, gl.getUniformLocation(program, 'c')) !== undefined, 'vec4 uniform');
+          gl.readPixels(0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 64, 64, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, 4096);
         }
         "#,
     );
