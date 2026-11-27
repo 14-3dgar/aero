@@ -287,11 +287,29 @@ impl Fetcher {
             let http = builder
                 .body(())
                 .with_context(|| format!("building request to {current}"))?;
-            let sent = if request.body.is_empty() {
-                self.agent.run(http)
-            } else {
-                self.agent.run(http.map(|()| request.body.clone()))
+            let send = |http: ureq::http::Request<()>| {
+                if request.body.is_empty() {
+                    self.agent.run(http)
+                } else {
+                    self.agent.run(http.map(|()| request.body.clone()))
+                }
             };
+            let mut sent = send(http.clone());
+            // A pooled keep-alive connection the server closed meanwhile
+            // fails before any response: idempotent requests are retried
+            // on another connection, as browsers do (RFC 9110 §9.2.2).
+            let idempotent = matches!(
+                request.method.as_str(),
+                "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE"
+            );
+            // Several idle connections can have closed together.
+            for _ in 0..3 {
+                if !(idempotent && sent.as_ref().err().is_some_and(connection_dropped)) {
+                    break;
+                }
+                trace(&format!("retrying {current} on a new connection"));
+                sent = send(http.clone());
+            }
             let mut response =
                 sent.with_context(|| format!("{} {}", request.method, request.url))?;
             if cookies {
@@ -464,6 +482,18 @@ fn meta_charset(prefix: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     None
 }
 
+/// Whether a request failed because its connection closed under it.
+fn connection_dropped(error: &ureq::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(error, ureq::Error::Io(error) if matches!(
+        error.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+    ))
+}
+
 fn trace(message: &str) {
     if std::env::var_os("AERO_TRACE").is_some() {
         eprintln!("net: {message}");
@@ -527,6 +557,17 @@ mod tests {
             }
         });
         format!("http://{address}")
+    }
+
+    #[test]
+    fn requests_on_connections_the_server_closed_are_retried() {
+        // The first connection closes without an answer (a keep-alive
+        // connection the server dropped as the request went out): the GET
+        // is sent again on a new one.
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string();
+        let base = serve(vec![String::new(), ok]);
+        let fetcher = Fetcher::new();
+        assert_eq!(fetcher.fetch(&format!("{base}/a")).unwrap().body, b"ok");
     }
 
     #[test]
