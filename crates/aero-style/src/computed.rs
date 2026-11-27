@@ -580,12 +580,12 @@ impl ComputedStyle {
             return String::new();
         }
         let mut out = String::new();
-        for (name, value) in own {
+        for (name, value) in own.iter() {
             if inherited.get(name) != Some(value) {
                 let _ = writeln!(out, "{name}: {value}");
             }
         }
-        for name in inherited.keys().filter(|n| !own.contains_key(*n)) {
+        for name in inherited.keys().filter(|n| !own.contains_key(n)) {
             let _ = writeln!(out, "{name}: <removed>");
         }
         out

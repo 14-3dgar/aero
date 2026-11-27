@@ -3,8 +3,144 @@ use cssparser::{ParseError, Parser, Token};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-/// Computed custom properties of an element (inherited), with `var()` already substituted.
-pub type CustomMap = BTreeMap<Arc<str>, Arc<str>>;
+/// Computed custom properties of an element (inherited), with `var()` already
+/// substituted. Pages declare hundreds or thousands of variables on the root
+/// and a few more on many descendants, so an element's map is its own changes
+/// layered over its parent's map (shared), instead of a full copy each: a
+/// lookup walks at most [`MAX_LAYERS`] layers, past which the map is
+/// flattened.
+#[derive(Clone, Default)]
+pub struct CustomMap {
+    base: Option<Arc<CustomMap>>,
+    /// Values set (`Some`) or removed (`None`) over `base`.
+    own: BTreeMap<Arc<str>, Option<Arc<str>>>,
+    len: usize,
+    depth: usize,
+}
+
+const MAX_LAYERS: usize = 8;
+/// Maps smaller than this are copied rather than layered.
+const LAYER_MIN_LEN: usize = 32;
+
+impl CustomMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A map starting with `parent`'s values, sharing them when it is large.
+    pub fn layered(parent: &Arc<CustomMap>) -> Self {
+        if parent.depth + 1 >= MAX_LAYERS || parent.len < LAYER_MIN_LEN {
+            return parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        }
+        Self {
+            base: Some(parent.clone()),
+            own: BTreeMap::new(),
+            len: parent.len,
+            depth: parent.depth + 1,
+        }
+    }
+
+    pub fn get_key_value(&self, name: &str) -> Option<(&Arc<str>, &Arc<str>)> {
+        let mut layer = self;
+        loop {
+            if let Some((key, value)) = layer.own.get_key_value(name) {
+                return value.as_ref().map(|value| (key, value));
+            }
+            layer = layer.base.as_deref()?;
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Arc<str>> {
+        self.get_key_value(name).map(|(_, value)| value)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn insert(&mut self, name: Arc<str>, value: Arc<str>) {
+        if !self.contains_key(&name) {
+            self.len += 1;
+        }
+        self.own.insert(name, Some(value));
+    }
+
+    pub fn remove(&mut self, name: &Arc<str>) {
+        if self.contains_key(name) {
+            self.len -= 1;
+        }
+        if self
+            .base
+            .as_ref()
+            .is_some_and(|base| base.contains_key(name))
+        {
+            self.own.insert(name.clone(), None);
+        } else {
+            self.own.remove(name);
+        }
+    }
+
+    /// The properties in name order.
+    pub fn iter(&self) -> impl Iterator<Item = (&Arc<str>, &Arc<str>)> + '_ {
+        let mut layers = vec![self];
+        while let Some(base) = layers.last().and_then(|layer| layer.base.as_deref()) {
+            layers.push(base);
+        }
+        let mut merged: BTreeMap<&Arc<str>, &Arc<str>> = BTreeMap::new();
+        for layer in layers.into_iter().rev() {
+            for (name, value) in &layer.own {
+                match value {
+                    Some(value) => merged.insert(name, value),
+                    None => merged.remove(name),
+                };
+            }
+        }
+        merged.into_iter()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &Arc<str>> + '_ {
+        self.iter().map(|(name, _)| name)
+    }
+}
+
+impl PartialEq for CustomMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+}
+
+impl std::fmt::Debug for CustomMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl FromIterator<(Arc<str>, Arc<str>)> for CustomMap {
+    fn from_iter<I: IntoIterator<Item = (Arc<str>, Arc<str>)>>(pairs: I) -> Self {
+        let own: BTreeMap<_, _> = pairs.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        Self {
+            base: None,
+            len: own.len(),
+            own,
+            depth: 0,
+        }
+    }
+}
+
+impl std::ops::Index<&str> for CustomMap {
+    type Output = Arc<str>;
+    fn index(&self, name: &str) -> &Arc<str> {
+        self.get(name).expect("no such custom property")
+    }
+}
 
 /// Whether the remaining tokens contain a `var()` or `env()` function at any nesting
 /// depth (both are substituted at computed-value time).
@@ -55,9 +191,13 @@ const MAX_DEPTH: usize = 32;
 /// `env()` uses its fallback.
 fn environment_variable(name: &str) -> Option<&'static str> {
     let name = name.to_ascii_lowercase();
-    let inset = ["safe-area-inset-", "safe-area-max-inset-", "keyboard-inset-"]
-        .iter()
-        .find_map(|prefix| name.strip_prefix(prefix))?;
+    let inset = [
+        "safe-area-inset-",
+        "safe-area-max-inset-",
+        "keyboard-inset-",
+    ]
+    .iter()
+    .find_map(|prefix| name.strip_prefix(prefix))?;
     matches!(
         inset,
         "top" | "right" | "bottom" | "left" | "width" | "height"
@@ -265,7 +405,7 @@ fn apply_uncached(
     if resolved.is_empty() {
         return parent.cloned();
     }
-    let mut map = parent_map.cloned().unwrap_or_default();
+    let mut map = parent.map(CustomMap::layered).unwrap_or_default();
     for (name, value) in resolved {
         match value {
             Some(v) => map.insert(name, v),
@@ -348,6 +488,31 @@ mod tests {
     }
 
     #[test]
+    fn layered_maps_share_their_parent_and_read_through() {
+        let names: Vec<String> = (0..40).map(|i| format!("--v{i}")).collect();
+        let root = Arc::new(
+            names
+                .iter()
+                .map(|n| (Arc::from(n.as_str()), Arc::from("1")))
+                .collect::<CustomMap>(),
+        );
+        let mut map = Arc::clone(&root);
+        for depth in 0..20 {
+            let mut child = CustomMap::layered(&map);
+            child.insert(Arc::from(format!("--d{depth}").as_str()), Arc::from("x"));
+            child.remove(&Arc::from("--v0"));
+            assert!(child.depth < MAX_LAYERS);
+            map = Arc::new(child);
+        }
+        assert_eq!(map.len(), 39 + 20);
+        assert_eq!(map.iter().count(), map.len());
+        assert!(map.get("--v0").is_none() && map.contains_key("--v39") && map.contains_key("--d0"));
+        assert_eq!(map.get("--d19").map(|v| &**v), Some("x"));
+        let flat: CustomMap = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(flat, *map);
+    }
+
+    #[test]
     fn env_substitutes_insets_and_falls_back_for_unknown_names() {
         let mut none = |_: &str| None;
         let out = substitute("max(22px, env(safe-area-inset-left))", &mut none).unwrap();
@@ -356,9 +521,15 @@ mod tests {
         assert!(out.contains("7px"), "{out}");
         assert!(substitute("env(titlebar-area-x)", &mut none).is_none());
         let mut inner = |n: &str| (n == "--pad").then(|| Arc::from("env(safe-area-inset-top)"));
-        let out = substitute("var(--missing, env(SAFE-AREA-INSET-RIGHT, 9px))", &mut inner).unwrap();
+        let out = substitute(
+            "var(--missing, env(SAFE-AREA-INSET-RIGHT, 9px))",
+            &mut inner,
+        )
+        .unwrap();
         assert!(out.contains("0px"), "{out}");
-        assert!(contains_var(&mut Parser::new("calc(1px + env(safe-area-inset-top))")));
+        assert!(contains_var(&mut Parser::new(
+            "calc(1px + env(safe-area-inset-top))"
+        )));
     }
 
     #[test]
