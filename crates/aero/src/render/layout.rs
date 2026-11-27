@@ -2866,6 +2866,56 @@ impl<'a> Layout<'a> {
             .fold(y, f32::max)
     }
 
+    /// Takes the floats `f` placed after their lines into this formatting
+    /// context's floats.
+    fn take_late_floats(&mut self, f: &mut InlineFormatter<'a>) {
+        if let Some(floats) = self.bfcs.last_mut() {
+            floats.append(&mut f.late_placed);
+        }
+        f.late_placed.clear();
+    }
+
+    /// Lays out float `e` at the origin, for the inline formatter to place
+    /// once the line at `y` ends.
+    fn late_float(
+        &mut self,
+        e: BoxRef<'a>,
+        cb_width: f32,
+        y: f32,
+        depth: usize,
+    ) -> anyhow::Result<LateFloat> {
+        let s = self.style(e);
+        let left = !matches!(s.float, Float::Right | Float::InlineEnd);
+        let width = self.shrink_to_fit(e, cb_width);
+        let margin_top = s.margin[TOP].resolve(cb_width).unwrap_or(0.);
+        let margin_bottom = s.margin[BOTTOM].resolve(cb_width).unwrap_or(0.);
+        let start = self.items.len();
+        let out = self.scoped(|l| {
+            l.block(
+                e,
+                cb_width,
+                0.,
+                0.,
+                Sizing {
+                    width: Some(width),
+                    height: None,
+                    formatting_root: true,
+                    cb_height: None,
+                    content_offset: 0.,
+                },
+                depth,
+            )
+        })?;
+        Ok(LateFloat {
+            items: self.items.split_off(start),
+            width: out.margin_right_edge.max(0.),
+            height: margin_top + out.height + margin_bottom,
+            margin_top,
+            left,
+            min_top: self.clearance(s, y),
+        })
+    }
+
     /// Lays out and places a float within `[cb_left, cb_left + cb_width]`, no higher than `y`.
     fn place_float(
         &mut self,
@@ -2929,16 +2979,15 @@ impl<'a> Layout<'a> {
                 return Ok(None);
             }
         }
-        let x = loop {
-            let (l, r) = float_space(self.floats(), top, outer_height, cb_left, cb_right);
-            if r - l >= outer_width - 0.01 || (l <= cb_left && r >= cb_right) {
-                break if left { l } else { r - outer_width };
-            }
-            match next_float_bottom(self.floats(), top) {
-                Some(bottom) => top = bottom,
-                None => break if left { l } else { r - outer_width },
-            }
-        };
+        let (x, top) = position_float(
+            self.floats(),
+            top,
+            outer_width,
+            outer_height,
+            cb_left,
+            cb_right,
+            left,
+        );
         for item in &mut self.items[start..] {
             translate(item, x, top + margin_top);
         }
@@ -3354,6 +3403,8 @@ impl<'a> Layout<'a> {
             lines: 0,
             discarding: false,
             ending: false,
+            late: Vec::new(),
+            late_placed: Vec::new(),
         };
         f.start_line();
         let link = self.link.clone();
@@ -3362,6 +3413,7 @@ impl<'a> Layout<'a> {
         }
         f.ending = true;
         f.flush();
+        self.take_late_floats(&mut f);
         let fragments = f.geometry.finish();
         f.items.extend(
             fragments
@@ -3430,22 +3482,30 @@ impl<'a> Layout<'a> {
                 if s.float != Float::None {
                     // A float that fits beside the line's content starts at the line's top
                     // and narrows it (CSS 2 §9.5.1); otherwise it goes below the line.
+                    self.take_late_floats(f);
                     if !f.line.is_empty() {
                         let used = f.x - f.left;
                         let width = f.base_right - f.base_left;
-                        if let Some(float) = self.place_float_beside(
-                            e,
-                            f.base_left,
-                            width,
-                            f.y,
-                            Some(used),
-                            depth + 1,
-                        )? {
+                        // Floats keep their order: none goes beside the line
+                        // once an earlier one waits for the line's end.
+                        if f.late.is_empty()
+                            && let Some(float) = self.place_float_beside(
+                                e,
+                                f.base_left,
+                                width,
+                                f.y,
+                                Some(used),
+                                depth + 1,
+                            )?
+                        {
                             f.floats.push(float);
                             f.float_placed();
                             return Ok(());
                         }
-                        f.flush();
+                        // Otherwise it goes below the line, which goes on.
+                        let late = self.late_float(e, width, f.y, depth + 1)?;
+                        f.late.push(late);
+                        return Ok(());
                     }
                     let float = self.place_float(
                         e,
@@ -5230,6 +5290,48 @@ struct InlineFormatter<'s> {
     discarding: bool,
     /// The flush in progress is the last one (no content follows).
     ending: bool,
+    /// Floats that did not fit beside the current line, to place when the
+    /// next line starts (CSS 2 §9.5.1).
+    late: Vec<LateFloat>,
+    /// Late floats placed since the layout last took them into its floats.
+    late_placed: Vec<FloatBox>,
+}
+
+/// A float laid out at the origin, waiting for the line it follows to end.
+struct LateFloat {
+    items: Vec<DisplayItem>,
+    width: f32,
+    height: f32,
+    margin_top: f32,
+    left: bool,
+    /// The highest its top may go (clearance).
+    min_top: f32,
+}
+
+/// Where a float of `width` × `height` goes at or below `top` among
+/// `floats` within `[cb_left, cb_right]`: its x and top.
+fn position_float(
+    floats: &[FloatBox],
+    mut top: f32,
+    width: f32,
+    height: f32,
+    cb_left: f32,
+    cb_right: f32,
+    left: bool,
+) -> (f32, f32) {
+    if let Some(last) = floats.last() {
+        top = top.max(last.rect.y);
+    }
+    loop {
+        let (l, r) = float_space(floats, top, height, cb_left, cb_right);
+        if r - l >= width - 0.01 || (l <= cb_left && r >= cb_right) {
+            return (if left { l } else { r - width }, top);
+        }
+        match next_float_bottom(floats, top) {
+            Some(bottom) => top = bottom,
+            None => return (if left { l } else { r - width }, top),
+        }
+    }
 }
 
 impl InlineFormatter<'_> {
@@ -5256,8 +5358,58 @@ impl InlineFormatter<'_> {
         self.right = r.max(l);
     }
 
+    /// Moves an empty line below floats until a word of `width` fits beside
+    /// them (or no float is left).
+    fn clear_floats_for(&mut self, width: f32, wrap: bool) {
+        let mut guard = 0;
+        while wrap
+            && self.line.is_empty()
+            && self.x + width > self.right + FIT_TOLERANCE
+            && (self.left > self.base_left || self.right < self.base_right)
+            && guard < 64
+        {
+            let Some(bottom) = next_float_bottom(&self.floats, self.y) else {
+                break;
+            };
+            self.y = bottom;
+            self.start_line();
+            guard += 1;
+        }
+    }
+
+    /// Places the floats deferred past the previous line, from `y` down.
+    fn place_late_floats(&mut self) {
+        for mut float in std::mem::take(&mut self.late) {
+            let (x, top) = position_float(
+                &self.floats,
+                self.y.max(float.min_top),
+                float.width,
+                float.height,
+                self.base_left,
+                self.base_right,
+                float.left,
+            );
+            for item in &mut float.items {
+                translate(item, x, top + float.margin_top);
+            }
+            self.items.append(&mut float.items);
+            let placed = FloatBox {
+                rect: Rect {
+                    x,
+                    y: top,
+                    width: float.width,
+                    height: float.height,
+                },
+                left: float.left,
+            };
+            self.floats.push(placed);
+            self.late_placed.push(placed);
+        }
+    }
+
     /// Computes the current line's edges at `y`, avoiding floats.
     fn start_line(&mut self) {
+        self.place_late_floats();
         let height = line_height(self.container);
         let (l, r) = float_space(
             &self.floats,
@@ -5795,21 +5947,7 @@ impl InlineFormatter<'_> {
         atomic: Option<Box<Atomic>>,
     ) {
         let face = Face::for_style(s);
-        // A word that does not fit beside floats on an empty line moves below them.
-        let mut guard = 0;
-        while wrap
-            && self.line.is_empty()
-            && self.x + width > self.right + FIT_TOLERANCE
-            && (self.left > self.base_left || self.right < self.base_right)
-            && guard < 64
-        {
-            let Some(bottom) = next_float_bottom(&self.floats, self.y) else {
-                break;
-            };
-            self.y = bottom;
-            self.start_line();
-            guard += 1;
-        }
+        self.clear_floats_for(width, wrap);
         let space = match self.pending_space {
             Some((face, size, word_spacing, letter_spacing)) if !self.line.is_empty() => {
                 text_width(" ", face, size) + word_spacing + letter_spacing
@@ -5823,6 +5961,8 @@ impl InlineFormatter<'_> {
             if break_before {
                 self.soft_wrap = true;
                 self.flush();
+                // The new line may start beside floats (some placed by the flush).
+                self.clear_floats_for(width, wrap);
             } else if let Some(k) = self
                 .line
                 .iter()
@@ -6598,6 +6738,38 @@ mod cache_tests {
         assert!(json.contains(r#""color":[118,118,118,255]"#), "{json}");
         // The styled button's outset border: lighter top, darker bottom.
         assert!(json.contains(r#""color":[59,59,59,255]"#), "{json}");
+    }
+
+    #[test]
+    fn floats_that_do_not_fit_go_below_the_line_without_ending_it() {
+        let html = br#"<!doctype html><body style="margin: 0; font: 16px sans-serif">
+            <div style="width: 300px"><span style="display: inline-block; width: 200px; height: 10px"></span><div style="float: right; width: 120px; height: 30px; background: blue"></div> tail</div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let float = list
+            .items
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Rect {
+                    rect,
+                    color: [0, 0, 255, 255],
+                } => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
+        let tail = list
+            .items
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Text {
+                    text, baseline, x, ..
+                } if &**text == "tail" => Some((*x, *baseline)),
+                _ => None,
+            })
+            .unwrap();
+        // "tail" stays on the first line; the float starts below it, at the right.
+        assert!(tail.0 > 200. && tail.1 < float.y, "{tail:?} {float:?}");
+        assert_eq!(float.x, 180.);
     }
 
     #[test]
