@@ -806,8 +806,11 @@ unsafe extern "C" fn sweep_collect(raw: *mut RawJSContext, argc: u32, vp: *mut V
         let args = CallArgs::from_vp(vp, argc);
         jsapi::ClearKeptObjects(raw);
         // An incremental collection in progress keeps what was allocated
-        // during its marking (the sweep's groups); finish it first.
-        jsapi::JS_GC(raw, jsapi::GCReason::API);
+        // during its marking (the sweep's groups); finish it first. (A full
+        // collection here would mark the whole heap twice.)
+        if jsapi::JS::IsIncrementalGCInProgress(raw) {
+            jsapi::JS::FinishIncrementalGC(raw, jsapi::GCReason::API);
+        }
         jsapi::JS::PrepareForFullGC(raw);
         jsapi::JS::NonIncrementalGC(raw, jsapi::JS::GCOptions::Normal, jsapi::GCReason::API);
         args.rval().set(UndefinedValue());
