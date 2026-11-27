@@ -808,8 +808,8 @@ impl<'a> Layout<'a> {
         }
         let mut children = Vec::new();
         let mut run: Vec<Flow<'a>> = Vec::new();
-        let flush_run = |run: &mut Vec<Flow<'a>>, children: &mut Vec<Child<'a>>| {
-            let meaningful = run.iter().any(|&n| match n {
+        let meaningful = |run: &[Flow<'a>]| {
+            run.iter().any(|&n| match n {
                 Flow::Text(id) => match &self.doc.node(id).kind {
                     NodeKind::Text(t) => {
                         !is_collapsible_space(t)
@@ -823,8 +823,10 @@ impl<'a> Layout<'a> {
                     _ => false,
                 },
                 _ => true,
-            });
-            if meaningful {
+            })
+        };
+        let flush_run = |run: &mut Vec<Flow<'a>>, children: &mut Vec<Child<'a>>| {
+            if meaningful(run) {
                 children.push(Child::Inline(std::mem::take(run)));
             } else {
                 run.clear();
@@ -832,7 +834,16 @@ impl<'a> Layout<'a> {
         };
         for n in nodes {
             match n {
-                Flow::Box(e) if is_block_level(self.style(e).display) => {
+                // A float amid inline content belongs to that content's
+                // anonymous block, so it can sit beside the current line.
+                // So does an absolutely positioned box that was inline-level:
+                // its static position follows that content.
+                Flow::Box(e)
+                    if is_block_level(self.style(e).display)
+                        && !((self.style(e).float != Float::None
+                            || (is_absolute(self.style(e)) && self.style(e).inline_static))
+                            && meaningful(&run)) =>
+                {
                     flush_run(&mut run, &mut children);
                     children.push(Child::Block(e));
                 }
@@ -6587,6 +6598,39 @@ mod cache_tests {
         assert!(json.contains(r#""color":[118,118,118,255]"#), "{json}");
         // The styled button's outset border: lighter top, darker bottom.
         assert!(json.contains(r#""color":[59,59,59,255]"#), "{json}");
+    }
+
+    #[test]
+    fn floats_and_inline_abspos_stay_with_inline_content_before_blocks() {
+        // With a block sibling after them, a float and an originally inline
+        // absolutely positioned box still belong to the line before them.
+        let html = br#"<!doctype html><body style="margin: 0; font: 16px sans-serif">
+            <span style="display: inline-block; width: 100px; height: 20px"></span>
+            <div id=f style="float: left; width: 50px; height: 20px; background: red"></div>
+            <span style="position: absolute; top: 100px; display: inline-block; width: 10px; height: 10px; background: blue"></span>
+            <div style="margin-top: 50px">block</div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 800, 600).unwrap();
+        let rect = |color: [u8; 4]| {
+            list.items
+                .iter()
+                .find_map(|i| match i {
+                    DisplayItem::Rect { rect, color: c } if *c == color => Some(*rect),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let float = rect([255, 0, 0, 255]);
+        assert_eq!(
+            (float.x, float.y),
+            (0., 0.),
+            "float beside the line: {float:?}"
+        );
+        let abs = rect([0, 0, 255, 255]);
+        assert!(
+            abs.x > 100.,
+            "static position after the line's content: {abs:?}"
+        );
     }
 
     #[test]

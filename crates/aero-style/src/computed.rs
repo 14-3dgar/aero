@@ -83,6 +83,9 @@ pub const LEFT: usize = 3;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {
     pub display: Display,
+    /// Whether the box was inline-level before blockification: an
+    /// absolutely positioned one takes its static position from the line.
+    pub inline_static: bool,
     pub position: Position,
     pub float: Float,
     pub clear: Clear,
@@ -330,6 +333,7 @@ impl ComputedStyle {
         Self {
             display: Display::Inline,
             position: Position::Static,
+            inline_static: false,
             float: Float::None,
             clear: Clear::None,
             color: Rgba::BLACK,
@@ -1710,6 +1714,7 @@ fn fixup(style: &mut ComputedStyle, parent: &ComputedStyle, cx: ComputeContext) 
         || style.float != Float::None
         || matches!(style.position, Position::Absolute | Position::Fixed)
     {
+        style.inline_static = style.display.is_inline_level();
         style.display = style.display.blockify();
     }
     if matches!(style.position, Position::Absolute | Position::Fixed) {
