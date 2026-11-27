@@ -321,6 +321,13 @@ pub enum DisplayItem {
     },
     PopFilter,
     /// Radii are (horizontal, vertical) for the TL, TR, BR, BL corners.
+    /// A convex quadrilateral filled with `color` (a mitered border side):
+    /// `points` are relative to `rect`'s origin, and `rect` bounds them.
+    Quad {
+        rect: Rect,
+        points: [(f32, f32); 4],
+        color: [u8; 4],
+    },
     RoundedRect {
         rect: Rect,
         radii: [(f32, f32); 4],

@@ -722,6 +722,67 @@ fn fill_rrect(canvas: &mut Canvas, r: Rect, radii: [(f32, f32); 4], color: [u8; 
     }
 }
 
+/// Fills the convex quadrilateral `points` (relative to `r`'s origin, any
+/// winding), anti-aliased by 4×4 supersampling where an edge crosses a pixel.
+fn fill_quad(canvas: &mut Canvas, r: Rect, points: [(f32, f32); 4], color: [u8; 4], clip: Rect) {
+    let p = points.map(|(x, y)| (r.x + x, r.y + y));
+    // Signed area: edges face inward for a positive orientation.
+    let area: f32 = (0..4)
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % 4]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    if area.abs() < 1e-3 {
+        return;
+    }
+    let sign = area.signum();
+    // Each edge as a normalized line: distance = nx * x + ny * y + c (> 0 inside).
+    let mut edges = Vec::with_capacity(4);
+    for i in 0..4 {
+        let (a, b) = (p[i], p[(i + 1) % 4]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-4 {
+            continue;
+        }
+        let (nx, ny) = (-dy * sign / len, dx * sign / len);
+        edges.push((nx, ny, -(nx * a.0 + ny * a.1)));
+    }
+    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    for y in y0..y1.min(canvas.height) {
+        for x in x0..x1.min(canvas.width) {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let distance = edges
+                .iter()
+                .map(|(nx, ny, c)| nx * px + ny * py + c)
+                .fold(f32::INFINITY, f32::min);
+            let coverage = if distance >= 0.71 {
+                1.
+            } else if distance <= -0.71 {
+                0.
+            } else {
+                let mut hits = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let (qx, qy) = (
+                            x as f32 + (sx as f32 + 0.5) / 4.,
+                            y as f32 + (sy as f32 + 0.5) / 4.,
+                        );
+                        if edges.iter().all(|(nx, ny, c)| nx * qx + ny * qy + c >= 0.) {
+                            hits += 1;
+                        }
+                    }
+                }
+                hits as f32 / 16.
+            };
+            if coverage > 0. {
+                canvas.blend(x, y, color, coverage);
+            }
+        }
+    }
+}
+
 fn fill_ring(
     canvas: &mut Canvas,
     outer: Rect,
@@ -1362,6 +1423,7 @@ fn group_bounds(items: &[DisplayItem], start: usize) -> Option<Rect> {
             }
             DisplayItem::Rect { rect: r, .. }
             | DisplayItem::RoundedRect { rect: r, .. }
+            | DisplayItem::Quad { rect: r, .. }
             | DisplayItem::Image { rect: r, .. }
             | DisplayItem::MaskedColor { rect: r, .. }
             | DisplayItem::BackgroundImage { rect: r, .. }
@@ -1662,6 +1724,11 @@ fn rasterize_band(
             DisplayItem::RoundedRect { rect, radii, color } => {
                 fill_rrect(&mut canvas, scrolled(rect), *radii, *color, clip)
             }
+            DisplayItem::Quad {
+                rect,
+                points,
+                color,
+            } => fill_quad(&mut canvas, scrolled(rect), *points, *color, clip),
             DisplayItem::RoundedBorder {
                 outer,
                 outer_radii,

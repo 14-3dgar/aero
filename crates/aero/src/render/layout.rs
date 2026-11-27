@@ -4325,6 +4325,7 @@ fn translate(item: &mut DisplayItem, dx: f32, dy: f32) {
         | DisplayItem::Image { rect, .. }
         | DisplayItem::PushClip { rect }
         | DisplayItem::RoundedRect { rect, .. }
+        | DisplayItem::Quad { rect, .. }
         | DisplayItem::BoxShadow { rect, .. }
         | DisplayItem::LinearGradient { rect, .. } => shift(rect),
         DisplayItem::RoundedBorder { outer, inner, .. } => {
@@ -4803,9 +4804,10 @@ fn push_borders(out: &mut Vec<DisplayItem>, b: Rect, s: &ComputedStyle) {
             height: b.height,
         },
     ];
-    for (i, rect) in sides.into_iter().enumerate() {
+    // Each side's painted color, or None when it paints nothing.
+    let colors: [Option<[u8; 4]>; 4] = std::array::from_fn(|i| {
         if w[i] <= 0. || matches!(s.border_style[i], BorderStyle::None | BorderStyle::Hidden) {
-            continue;
+            return None;
         }
         let mut color = s.border_color[i];
         // Approximate 3D styles with a darker/lighter shade of the border color.
@@ -4815,9 +4817,98 @@ fn push_borders(out: &mut Vec<DisplayItem>, b: Rect, s: &ComputedStyle) {
             | (BorderStyle::Outset | BorderStyle::Ridge, RIGHT | BOTTOM) => color = dark(color),
             _ => {}
         }
-        if color.a > 0 {
-            push_border_side(out, rect, i, w[i], s.border_style[i], rgba(color));
+        (color.a > 0).then(|| rgba(color))
+    });
+    for (i, rect) in sides.into_iter().enumerate() {
+        let Some(color) = colors[i] else {
+            continue;
+        };
+        let patterned = matches!(
+            s.border_style[i],
+            BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double
+        );
+        // Where a side meets one of another color (or one that paints nothing
+        // but has width), the corner is split along its diagonal (CSS
+        // Backgrounds 3 §4.4); sides of one color join square, as before.
+        let (before, after) = match i {
+            TOP => (LEFT, RIGHT),
+            RIGHT => (TOP, BOTTOM),
+            BOTTOM => (LEFT, RIGHT),
+            _ => (TOP, BOTTOM),
+        };
+        let miter = |j: usize| w[j] > 0. && colors[j] != Some(color);
+        let (miter_start, miter_end) = (miter(before), miter(after));
+        // Vertical sides yield shared corners to the horizontal ones.
+        let horizontal = matches!(i, TOP | BOTTOM);
+        let yield_start = !horizontal && !miter_start && colors[before].is_some();
+        let yield_end = !horizontal && !miter_end && colors[after].is_some();
+        if patterned || (!miter_start && !miter_end && !yield_start && !yield_end) {
+            push_border_side(out, rect, i, w[i], s.border_style[i], color);
+            continue;
         }
+        // Outer and inner edges along the side, as (start, end) offsets from the
+        // rect's start on its long axis.
+        let length = if horizontal { rect.width } else { rect.height };
+        let (outer_start, inner_start) = match (miter_start, yield_start) {
+            (true, _) => (0., w[before]),
+            (false, true) => (w[before], w[before]),
+            _ => (0., 0.),
+        };
+        let (outer_end, inner_end) = match (miter_end, yield_end) {
+            (true, _) => (length, length - w[after]),
+            (false, true) => (length - w[after], length - w[after]),
+            _ => (length, length),
+        };
+        if !miter_start && !miter_end {
+            // Only yielding: still a rectangle.
+            let r = if horizontal {
+                Rect {
+                    x: rect.x + outer_start,
+                    width: outer_end - outer_start,
+                    ..rect
+                }
+            } else {
+                Rect {
+                    y: rect.y + outer_start,
+                    height: outer_end - outer_start,
+                    ..rect
+                }
+            };
+            push_border_side(out, r, i, w[i], s.border_style[i], color);
+            continue;
+        }
+        let t = w[i];
+        let points = match i {
+            TOP => [
+                (outer_start, 0.),
+                (outer_end, 0.),
+                (inner_end, t),
+                (inner_start, t),
+            ],
+            BOTTOM => [
+                (inner_start, 0.),
+                (inner_end, 0.),
+                (outer_end, t),
+                (outer_start, t),
+            ],
+            LEFT => [
+                (0., outer_start),
+                (t, inner_start),
+                (t, inner_end),
+                (0., outer_end),
+            ],
+            _ => [
+                (t, outer_start),
+                (t, outer_end),
+                (0., inner_end),
+                (0., inner_start),
+            ],
+        };
+        out.push(DisplayItem::Quad {
+            rect,
+            points,
+            color,
+        });
     }
 }
 
@@ -6738,6 +6829,26 @@ mod cache_tests {
         assert!(json.contains(r#""color":[118,118,118,255]"#), "{json}");
         // The styled button's outset border: lighter top, darker bottom.
         assert!(json.contains(r#""color":[59,59,59,255]"#), "{json}");
+    }
+
+    #[test]
+    fn borders_of_different_colors_meet_at_mitered_corners() {
+        // The classic CSS triangle: a colored top border between transparent
+        // side borders narrows to a point.
+        let html = br#"<!doctype html><body style="margin: 0"><div style="width: 0; height: 0;
+            border-top: 20px solid rgb(0, 0, 0); border-left: 20px solid transparent; border-right: 20px solid transparent"></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 100, 50).unwrap();
+        let image = super::super::raster::rasterize(&list, 50, 0.).unwrap();
+        let dark = |x: u32, y: u32| image.get_pixel(x, y).0[0] < 64;
+        assert!(
+            dark(20, 1) && dark(2, 1) && dark(37, 1),
+            "top row spans the width"
+        );
+        assert!(
+            dark(20, 17) && !dark(10, 17) && !dark(30, 17),
+            "it narrows to the middle"
+        );
     }
 
     #[test]
