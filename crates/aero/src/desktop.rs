@@ -1362,8 +1362,21 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
             |window, cx| {
                 let browser = cx.new(|cx| {
                     cx.spawn(async move |this, cx| {
+                        // Events (navigations, failures) are acted on here,
+                        // not only when the window next paints: a covered or
+                        // hidden window gets no frames, and its page would
+                        // never follow a link.
                         while woken.recv().await.is_ok() {
-                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            let driven = this.update(cx, |this: &mut Browser, cx| {
+                                let epoch = this.epoch;
+                                this.drive_live(cx);
+                                // A navigation opens its document right away.
+                                if this.epoch != epoch {
+                                    this.drive_live(cx);
+                                }
+                                cx.notify();
+                            });
+                            if driven.is_err() {
                                 break;
                             }
                         }
