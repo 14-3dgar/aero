@@ -27,8 +27,43 @@ pub(super) fn kernel_source() -> Source {
     source
 }
 
+const BOOTSTRAP_NAME: &std::ffi::CStr = c"aero-bootstrap.js";
+
+/// A bootstrap source with its code cache digest.
+type Bootstrap = (std::rc::Rc<str>, [u8; 32]);
+
+/// The realm bootstrap (realm.js with its parts spliced in) for `limits`,
+/// with its code cache digest. Built once per thread and setting: every
+/// realm runs the same text, so the code cache compiles it once too.
+fn bootstrap(limits: &super::ScriptLimits) -> Bootstrap {
+    thread_local! {
+        static BUILT: std::cell::RefCell<Option<(bool, Bootstrap)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let hooks = limits.test_hooks();
+    BUILT.with(|built| {
+        let mut built = built.borrow_mut();
+        match &*built {
+            Some((key, (code, digest))) if *key == hooks => (std::rc::Rc::clone(code), *digest),
+            _ => {
+                let code: std::rc::Rc<str> = build_realm_source(limits).into();
+                let digest = super::code_cache::digest(&code);
+                *built = Some((hooks, (std::rc::Rc::clone(&code), digest)));
+                (code, digest)
+            }
+        }
+    })
+}
+
+/// The realm bootstrap as a source (the agent's first realm).
 pub(super) fn realm_source(limits: &super::ScriptLimits) -> Source {
-    let mut source = Source::inline(
+    let mut source = Source::inline(bootstrap(limits).0.to_string());
+    source.name = Some(BOOTSTRAP_NAME.to_str().expect("ASCII name").into());
+    source
+}
+
+fn build_realm_source(limits: &super::ScriptLimits) -> String {
+    let source = Source::inline(
         include_str!("realm.js")
             .replace("// AERO_CONSOLE_BINDINGS", include_str!("console.js"))
             .replace("// AERO_EVENT_BINDINGS", include_str!("events.js"))
@@ -93,8 +128,7 @@ pub(super) fn realm_source(limits: &super::ScriptLimits) -> Source {
                 include_str!("stylesheet_element.js"),
             ),
     );
-    source.name = Some("aero-bootstrap.js".into());
-    source
+    source.code
 }
 
 /// The compartment of a live object. `JS::GetCompartmentForRealm` is inline:
@@ -186,13 +220,21 @@ fn define_kernel(cx: &mut JSContext, global: HandleObject, kernel: HandleObject)
     }
 }
 
-/// Runs `source` in `global`; false with the exception pending on failure.
-fn evaluate(cx: &mut JSContext, global: HandleObject, source: &Source) -> bool {
+/// Runs the realm bootstrap in `global` (compiled through the code cache);
+/// false with the exception pending on failure.
+fn run_bootstrap(cx: &mut JSContext, global: HandleObject, limits: &super::ScriptLimits) -> bool {
+    let (code, digest) = bootstrap(limits);
+    let mut realm = AutoRealm::new_from_handle(cx, global);
+    let (_, cx) = realm.global_and_reborrow();
+    let options = CompileOptionsWrapper::new(cx, BOOTSTRAP_NAME.to_owned(), 1);
+    rooted!(&in(cx) let script = super::code_cache::compile_digested(cx, &options, &code, digest));
     rooted!(&in(cx) let mut value = UndefinedValue());
-    let name = std::ffi::CString::new(source.name.clone().unwrap_or_default().replace('\0', "%00"))
-        .expect("NUL bytes replaced");
-    let options = CompileOptionsWrapper::new(cx, name, 1);
-    mozjs::rust::evaluate_script(cx, global, &source.code, value.handle_mut(), options).is_ok()
+    let ok = !script.get().is_null()
+        && unsafe { JS_ExecuteScript(cx, script.handle(), value.handle_mut()) };
+    if !ok {
+        mozjs::panic::maybe_resume_unwind();
+    }
+    ok
 }
 
 /// Keeps the kernel object (the completion value of kernel.js in the
@@ -263,7 +305,7 @@ pub(super) fn create_child(
     if !define_kernel(cx, global.handle(), kernel.handle()) {
         return fail(Some("realm kernel could not be defined"));
     }
-    if !evaluate(cx, global.handle(), &realm_source(&super::host::limits())) {
+    if !run_bootstrap(cx, global.handle(), &super::host::limits()) {
         // A termination (no pending exception) stays uncatchable.
         return fail(None);
     }

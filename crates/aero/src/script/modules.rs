@@ -782,8 +782,7 @@ pub(super) fn evaluate_classic(
     let mut ac = AutoRealm::new_from_handle(cx, global);
     let (_, cx) = ac.global_and_reborrow();
     unsafe {
-        let mut source = mozjs::rust::transform_str_to_source_text(code);
-        rooted!(&in(cx) let script = Compile1(cx, options.ptr, &mut source));
+        rooted!(&in(cx) let script = super::code_cache::compile(cx, &options, code));
         if script.get().is_null() {
             mozjs::panic::maybe_resume_unwind();
             return Err(());

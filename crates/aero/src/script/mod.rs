@@ -5,6 +5,7 @@ mod blocking;
 mod broker;
 mod browsing_context;
 pub mod client;
+mod code_cache;
 mod collections;
 mod computed_style;
 mod console;
@@ -56,6 +57,14 @@ pub struct ScriptEngine {
     engine: JSEngine,
     limits: ScriptLimits,
     clock: Option<ClockMode>,
+}
+
+impl Drop for ScriptEngine {
+    fn drop(&mut self) {
+        // Cached stencils are released while SpiderMonkey is still
+        // initialized (before `runtime` and `engine` drop).
+        code_cache::clear();
+    }
 }
 
 pub struct ScriptResult {
