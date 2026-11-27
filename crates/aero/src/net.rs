@@ -375,6 +375,13 @@ impl Fetcher {
     /// `Referer` header browsers send by default (some servers refuse loads
     /// without one, such as some web font hosts).
     pub fn fetch_resource_from(&self, url: &str, referrer: Option<&str>) -> Option<Vec<u8>> {
+        if std::env::var_os("AERO_TRACE").is_some() {
+            let shown = HttpRequest::decode(url).map_or_else(
+                || url.chars().take(200).collect(),
+                |request| format!("{} {}", request.method, request.url),
+            );
+            trace(&format!("request {shown}"));
+        }
         if let Some(access) = CookieAccess::decode(url) {
             return self.cookies.access(&access, referrer);
         }
