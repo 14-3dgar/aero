@@ -13,7 +13,26 @@ use std::time::Duration;
 
 const BASE: &str = "file:///fixture/iframe/";
 
+/// Documents of another origin (cross_origin_frames).
+const OTHER: &str = "https://other.test/";
+const OTHER_FRAME: &str = r#"<!doctype html><body><script>
+window.addEventListener('message', event => {
+  let parentDocument = 'readable';
+  try { parent.document; } catch (error) { parentDocument = error.name; }
+  event.source.postMessage({got: event.data, origin: event.origin, fromParent: event.source === parent,
+    topIsParent: top === parent, parentDocument, frameElement: frameElement, url: location.href}, '*');
+});
+parent.postMessage('ready', '*');
+</script>"#;
+
 fn fixture(url: &str) -> Option<Vec<u8>> {
+    if let Some(name) = url.strip_prefix(OTHER) {
+        return match name {
+            "frame.html" => Some(OTHER_FRAME.as_bytes().to_vec()),
+            "second.html" => Some(b"<!doctype html><title>second</title>".to_vec()),
+            _ => None,
+        };
+    }
     // Query and fragment are not part of the file name.
     let name = url.strip_prefix(BASE)?;
     let name = &name[..name.find(['?', '#']).unwrap_or(name.len())];
@@ -60,6 +79,56 @@ fn iframes_and_browsing_contexts() {
     inherited_base_urls_and_blank_navigations(&engine);
     names_reused_indices_and_self_removal(&engine);
     dynamic_stylesheets_and_link_events(&engine);
+    cross_origin_frames(&engine);
+}
+
+fn cross_origin_frames(engine: &ScriptEngine) {
+    // A cross-origin document loads in its own realm. Each side sees the
+    // other's window as a cross-origin window object: postMessage, self,
+    // top, length and location navigation work, the document does not (a
+    // SecurityError, contentDocument null, frameElement null). Messages
+    // carry the sender's origin and window; a target origin that does not
+    // match drops the message.
+    let result = run(
+        engine,
+        br#"<!doctype html><body><script>
+        const trace = [];
+        const frame = document.createElement('iframe');
+        frame.src = 'https://other.test/frame.html';
+        addEventListener('message', event => {
+          const child = frame.contentWindow;
+          if (event.data === 'ready') {
+            trace.push('ready:' + event.origin + ':' + (event.source === child));
+            trace.push('contentDocument:' + frame.contentDocument);
+            try { child.document; } catch (error) { trace.push('document:' + error.name); }
+            try { child.foo = 1; } catch (error) { trace.push('set:' + error.name); }
+            trace.push('self:' + (child.self === child) + ',top:' + (child.top === window) + ',parent:' + (child.parent === window)
+              + ',length:' + child.length + ',proto:' + Object.getPrototypeOf(child) + ',same:' + (frames[0] === child));
+            child.postMessage('dropped', 'https://elsewhere.test');
+            child.postMessage('hi', 'https://other.test');
+          } else {
+            trace.push('reply:' + JSON.stringify(event.data) + ':' + event.origin);
+            frame.onload = () => {
+              trace.push('navigated');
+              document.body.setAttribute('data-trace', trace.join('|'));
+            };
+            child.location.href = 'https://other.test/second.html';
+          }
+        });
+        document.body.append(frame);
+        </script>"#,
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        body_attribute(&result, "data-trace").as_deref(),
+        Some(concat!(
+            "ready:https://other.test:true|contentDocument:null|document:SecurityError|set:SecurityError|",
+            "self:true,top:true,parent:true,length:0,proto:null,same:true|",
+            r#"reply:{"got":"hi","origin":"null","fromParent":true,"topIsParent":true,"#,
+            r#""parentDocument":"SecurityError","frameElement":null,"url":"https://other.test/frame.html"}:https://other.test|"#,
+            "navigated"
+        ))
+    );
 }
 
 fn fixture_page(engine: &ScriptEngine) {
@@ -88,11 +157,6 @@ fn navigation_order_and_failures(engine: &ScriptEngine) {
           setTimeout(() => document.body.setAttribute('data-trace', trace.join()), 30);
         });
         window.addEventListener('load', () => trace.push('window-load:' + frame.contentDocument.readyState));
-        // A cross-origin navigation fails; the about:blank document stays.
-        const other = document.createElement('iframe');
-        other.src = 'https://other.example/page.html';
-        document.body.append(other);
-        other.onload = () => trace.push('cross-origin-load');
         </script>"#,
     );
     assert_eq!(
@@ -101,12 +165,7 @@ fn navigation_order_and_failures(engine: &ScriptEngine) {
         "{:?}",
         result.errors
     );
-    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
-    assert!(
-        result.errors[0].contains("cross-origin iframe navigation"),
-        "{:?}",
-        result.errors
-    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
     // A failed fetch reports an error and fires no load event.
     let result = run(
         engine,

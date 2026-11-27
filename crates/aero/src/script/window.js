@@ -18,13 +18,113 @@
       Object.defineProperty(globalThis, name, {value, writable: true, enumerable: true, configurable: true});
     }, enumerable: true, configurable: true});
   };
+  // Windows of other origins. Every realm of the agent shares one
+  // compartment, so script reaches another realm's window only through
+  // realm.viewWindow: the window itself when it is same origin, else a
+  // cross-origin window object of this realm, one per window, that exposes
+  // only the cross-origin properties (window, self, frames, location,
+  // closed, length, top, parent, opener, postMessage, close, focus, blur and
+  // the child windows by index) and throws a SecurityError for the rest.
+  // Its location only navigates (href setter, replace).
+  // Reference: https://html.spec.whatwg.org/#cross-origin-objects.
+  realm.origin = () => N.origin();
+  const crossOriginWindows = new WeakMap();
+  const securityError = key => new DOMException(
+    `Blocked a frame with origin "${realm.origin()}" from accessing a cross-origin frame (${typeof key === 'symbol' ? key.toString() : key}).`,
+    'SecurityError');
+  const crossOriginKeys = ['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
+  const crossOriginObject = (properties, setters, indexed = () => undefined, count = () => 0) => {
+    const own = key => {
+      if (Object.hasOwn(properties, key)) return {value: properties[key]()};
+      const index = typeof key === 'string' && /^(?:0|[1-9][0-9]*)$/.test(key) ? Number(key) : -1;
+      if (index >= 0 && index < count()) return {value: indexed(index)};
+      return undefined;
+    };
+    return new Proxy(Object.create(null), {
+      get(_, key) {
+        const found = own(key);
+        if (found !== undefined) return found.value;
+        if (crossOriginKeys.includes(key)) return undefined;
+        throw securityError(key);
+      },
+      set(_, key, value) {
+        if (Object.hasOwn(setters, key)) { setters[key](value); return true; }
+        throw securityError(key);
+      },
+      has(_, key) {
+        if (own(key) !== undefined || crossOriginKeys.includes(key)) return true;
+        throw securityError(key);
+      },
+      getOwnPropertyDescriptor(_, key) {
+        const found = own(key);
+        if (found !== undefined) return {value: found.value, writable: false, enumerable: false, configurable: true};
+        if (crossOriginKeys.includes(key)) return {value: undefined, writable: false, enumerable: false, configurable: true};
+        throw securityError(key);
+      },
+      ownKeys() {
+        const keys = [];
+        for (let index = 0; index < count(); index++) keys.push(String(index));
+        return [...keys, ...Object.keys(properties), ...crossOriginKeys];
+      },
+      defineProperty(_, key) { throw securityError(key); },
+      deleteProperty(_, key) { throw securityError(key); },
+      getPrototypeOf() { return null; },
+      setPrototypeOf(_, proto) { return proto === null; },
+      isExtensible() { return true; },
+      preventExtensions() { return false; },
+    });
+  };
+  const crossOriginLocation = record => {
+    const go = (value, replace) => {
+      const url = realm.resolveForNavigation(value);
+      if (!record.discarded) record.navigateTo(url, replace);
+    };
+    const replace = function replace(url) { go(url, true); };
+    return crossOriginObject({replace: () => replace}, {href: value => go(value, false)});
+  };
+  const crossOriginWindow = record => {
+    let view = crossOriginWindows.get(record);
+    if (view !== undefined) return view;
+    const methods = {
+      postMessage: function postMessage(...args) {
+        if (record.discarded) return;
+        return Reflect.apply(record.postMessage, record.global, args);
+      },
+      close: function close() {}, focus: function focus() {}, blur: function blur() {},
+    };
+    let location = null;
+    const live = () => !record.discarded;
+    view = crossOriginObject({
+      window: () => view, self: () => view, frames: () => view,
+      location: () => location ??= crossOriginLocation(record),
+      closed: () => !live(),
+      length: () => live() ? record.frameCount() : 0,
+      top: () => live() ? realm.viewWindow(record.top) : null,
+      parent: () => live() ? realm.viewWindow(record.parent ?? record) : null,
+      opener: () => null,
+      postMessage: () => methods.postMessage, close: () => methods.close,
+      focus: () => methods.focus, blur: () => methods.blur,
+    }, {location: value => { (location ??= crossOriginLocation(record)).href = value; }},
+    index => live() ? realm.viewWindow(record.childRecord(index)) : undefined,
+    () => live() ? record.frameCount() : 0);
+    crossOriginWindows.set(record, view);
+    return view;
+  };
+  // Whether this realm's script may use realm `record`'s objects directly.
+  realm.sameOrigin = record => record === realm || (!record.discarded && record.origin() === realm.origin());
+  realm.viewWindow = record => {
+    if (record === null || record === undefined) return null;
+    return realm.sameOrigin(record) ? record.global : crossOriginWindow(record);
+  };
   replaceable('self', () => globalThis);
   replaceable('frames', () => globalThis);
-  replaceable('parent', () => realm.parent === null ? globalThis : realm.parent.global);
+  replaceable('parent', () => realm.parent === null ? globalThis : realm.viewWindow(realm.parent));
+  realm.top = topRealm;
   // [LegacyUnforgeable] on windows; worker scopes have no top.
-  Object.defineProperty(globalThis, 'top', {get() { return topRealm.global; }, enumerable: true, configurable: N.isWorker()});
-  // The iframe element whose browsing context shows this realm's document.
-  replaceable('frameElement', () => wrap(N.frameElement()));
+  Object.defineProperty(globalThis, 'top', {get() { return realm.viewWindow(topRealm); }, enumerable: true, configurable: N.isWorker()});
+  // The iframe element whose browsing context shows this realm's document
+  // (null when that document is cross-origin).
+  replaceable('frameElement', () => realm.parent !== null && !realm.sameOrigin(realm.parent) ? null : wrap(N.frameElement()));
   replaceable('opener', () => null);
   replaceable('devicePixelRatio', () => 1);
   for (const name of ['screenX', 'screenY', 'screenLeft', 'screenTop']) replaceable(name, () => 0);

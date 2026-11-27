@@ -107,33 +107,43 @@
     Object.defineProperty(constructor.prototype, Symbol.toStringTag, {value: constructor.name, configurable: true});
   }
   Object.assign(globalThis, {MessageEvent, MessagePort, MessageChannel});
+  // window.postMessage(message, targetOrigin, transfer) or (message,
+  // {targetOrigin, transfer}), at this realm's window. The incumbent realm
+  // (the caller's) gives the event its origin and source, as seen from
+  // this realm; targetOrigin '/' is the caller's origin.
+  const postMessage = N.withIncumbent(function (incumbent, ...args) {
+    let [message, targetOrigin, transfer = []] = args;
+    if (!args.length) throw new TypeError('postMessage requires a message');
+    const caller = (incumbent >= 0 ? K.realms[incumbent] : undefined) ?? realm;
+    const origin = caller.origin?.() ?? N.origin();
+    if (targetOrigin !== null && typeof targetOrigin === 'object') {
+      transfer = targetOrigin.transfer ?? [];
+      targetOrigin = targetOrigin.targetOrigin === undefined ? '/' : String(targetOrigin.targetOrigin);
+    } else {
+      if (args.length < 2) throw new TypeError('postMessage requires a target origin');
+      targetOrigin = String(targetOrigin);
+    }
+    if (targetOrigin === '/') targetOrigin = origin;
+    else if (targetOrigin !== '*') {
+      targetOrigin = N.origin(targetOrigin);
+      if (targetOrigin === null) throw new DOMException('Invalid target origin', 'SyntaxError');
+    }
+    const ports = transferPorts(transfer, undefined);
+    const data = cloneMessage(message);
+    if (targetOrigin !== '*' && targetOrigin !== N.origin()) return;
+    postTask(POSTED_MESSAGE_SOURCE, () => {
+      if (realm.discarded) return;
+      const source = caller.discarded ? null : realm.viewWindow?.(caller) ?? caller.global;
+      dispatchEventInternal(globalThis, new MessageEvent('message', {data, origin, source, ports}), true);
+    });
+  }, 'postMessage', 1);
   Object.defineProperties(globalThis, {
     structuredClone: {value: function structuredClone(value, options = {}) {
       if (!arguments.length) throw new TypeError('structuredClone requires a value');
       transferPorts(options?.transfer, undefined);
       return cloneMessage(value);
     }, writable: true, configurable: true},
-    // window.postMessage(message, targetOrigin, transfer) or (message, {targetOrigin, transfer}).
-    postMessage: {value: function postMessage(message, targetOrigin = undefined, transfer = []) {
-      if (!arguments.length) throw new TypeError('postMessage requires a message');
-      if (targetOrigin !== null && typeof targetOrigin === 'object') {
-        transfer = targetOrigin.transfer ?? [];
-        targetOrigin = targetOrigin.targetOrigin === undefined ? '/' : String(targetOrigin.targetOrigin);
-      } else {
-        if (arguments.length < 2) throw new TypeError('postMessage requires a target origin');
-        targetOrigin = String(targetOrigin);
-      }
-      const origin = N.origin();
-      if (targetOrigin === '/') targetOrigin = origin;
-      else if (targetOrigin !== '*') {
-        targetOrigin = N.origin(targetOrigin);
-        if (targetOrigin === null) throw new DOMException('Invalid target origin', 'SyntaxError');
-      }
-      const ports = transferPorts(transfer, undefined);
-      const data = cloneMessage(message);
-      if (targetOrigin !== '*' && targetOrigin !== origin) return;
-      postTask(POSTED_MESSAGE_SOURCE, () => {
-        dispatchEventInternal(globalThis, new MessageEvent('message', {data, origin, source: globalThis, ports}), true);
-      });
-    }, writable: true, configurable: true, enumerable: true},
+    postMessage: {value: postMessage, writable: true, configurable: true, enumerable: true},
   });
+  // Cross-origin window objects post through the original (window.js).
+  realm.postMessage = postMessage;

@@ -1889,8 +1889,8 @@ impl Agent {
                 return Ok(json!(self.scroll_viewport(realm, y as f32)?));
             }
             "requestNavigation" => {
-                // Only the top-level document navigates the window; child
-                // browsing contexts navigate through their iframe (iframe.js).
+                // The top-level document navigates the window; a child
+                // document navigates its browsing context (GET only).
                 // With a method, headers (JSON) and a body (code units
                 // 0..=255): a form submission that sends a body.
                 if realm == 0 {
@@ -1922,6 +1922,10 @@ impl Agent {
                         }
                         None => url,
                     });
+                } else if request.args.len() == 1 {
+                    // A child document's location navigates its frame.
+                    let url = request.text(0)?.to_owned();
+                    super::browsing_context::navigate_realm(self, realm, url)?;
                 }
                 return Ok(Json::Null);
             }

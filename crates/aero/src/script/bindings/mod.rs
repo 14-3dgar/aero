@@ -973,6 +973,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"now", Some(super::event_loop::now_native), 0),
     (c"clone", Some(super::event_loop::structured_clone), 1),
     (c"origin", Some(super::event_loop::origin), 1),
+    (c"withIncumbent", Some(super::event_loop::with_incumbent), 3),
     // Rendering-step layout observers (script/layout_observers.js).
     (c"renderAdd", Some(super::event_loop::render_add), 0),
     (c"renderRemove", Some(super::event_loop::render_remove), 1),

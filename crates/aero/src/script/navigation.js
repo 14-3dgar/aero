@@ -117,10 +117,13 @@
       return;
     }
     if (url.slice(0, 11).toLowerCase() === 'javascript:') { runJavascriptURL(url); return; }
-    if (realm.parent === null) { call('requestNavigation', 0, url); return; }
-    consoleEmit('warn', `Aero: navigating a frame to ${url} is not supported yet`);
+    call('requestNavigation', 0, url);
   };
   realm.navigate = navigate;
+  // A cross-origin window's location setters navigate with a URL their
+  // caller resolved (window.js).
+  realm.navigateTo = url => navigate(String(url), false);
+  realm.resolveForNavigation = value => resolveForNavigation(value);
 
   const locations = K.table('locations');
   const locationThis = object => { if (!locations.has(object)) throw new TypeError('Illegal invocation'); };
@@ -179,12 +182,11 @@
     }
     assign(url) { locationThis(this); if (!arguments.length) throw new TypeError('assign requires a url'); navigate(resolveForNavigation(url), false); }
     replace(url) { locationThis(this); if (!arguments.length) throw new TypeError('replace requires a url'); navigate(resolveForNavigation(url), true); }
-    // The top-level document is reloaded by the host (a navigation to its
-    // own URL); frames cannot reload yet.
+    // Reloading is a navigation to the document's own URL (the host's for
+    // the top-level document, the frame's for a child).
     reload() {
       locationThis(this);
-      if (realm.parent === null) call('requestNavigation', 0, documentURL());
-      else consoleEmit('warn', 'Aero: reloading a frame is not supported yet');
+      call('requestNavigation', 0, documentURL());
     }
     get ancestorOrigins() { locationThis(this); return emptyOrigins; }
     toString() { locationThis(this); return documentURL(); }

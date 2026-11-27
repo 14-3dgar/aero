@@ -4,7 +4,9 @@
   // document, a src/srcdoc change navigates it (the realm and document are
   // replaced when the new document arrives) and removal discards it. The
   // hooks below run in the embedding realm. Every realm of the agent shares
-  // one compartment, so a child's objects are reached directly.
+  // one compartment: a same-origin child's objects are reached directly, a
+  // cross-origin child's window through a cross-origin window object
+  // (realm.viewWindow, window.js) and its document not at all.
   // References: https://html.spec.whatwg.org/#the-iframe-element,
   // #iframe-load-event-steps, #accessing-other-browsing-contexts.
   const IFRAME_TAGS = ['iframe'];
@@ -14,9 +16,11 @@
     return index === null ? null : K.realms[index] ?? null;
   };
   defineInterface('HTMLIFrameElement', IFRAME_TAGS, {members: {
-    get contentWindow() { return contentRealm(htmlHandle(this, IFRAME_TAGS))?.global ?? null; },
-    // Every child document is same origin (cross-origin navigations fail).
-    get contentDocument() { return contentRealm(htmlHandle(this, IFRAME_TAGS))?.document ?? null; },
+    get contentWindow() { return realm.viewWindow(contentRealm(htmlHandle(this, IFRAME_TAGS))); },
+    get contentDocument() {
+      const child = contentRealm(htmlHandle(this, IFRAME_TAGS));
+      return child !== null && realm.sameOrigin(child) ? child.document : null;
+    },
     getSVGDocument() { htmlHandle(this, IFRAME_TAGS); return null; },
   }, reflect: {src: ['url'], srcdoc: ['string'], name: ['string'], allow: ['string'], width: ['string'], height: ['string'],
     referrerPolicy: ['string', 'referrerpolicy'], loading: ['string'], allowFullscreen: ['boolean', 'allowfullscreen']}});
@@ -30,12 +34,15 @@
     for (let i = indexedFrames; i < count; i++) {
       Object.defineProperty(globalThis, i, {get() {
         const frames = N.frameList();
-        return i < frames.length ? contentRealm(frames[i])?.global : undefined;
+        return i < frames.length ? realm.viewWindow(contentRealm(frames[i])) ?? undefined : undefined;
       }, enumerable: true, configurable: true});
     }
     indexedFrames = count;
   };
   replaceable('length', () => N.frameList().length);
+  // For cross-origin window objects of this window (window.js).
+  realm.frameCount = () => N.frameList().length;
+  realm.childRecord = index => { const frames = N.frameList(); return index < frames.length ? contentRealm(frames[index]) : null; };
   // A discarded realm runs no more callbacks: its timers, animation frames
   // and idle callbacks are cancelled, its posted tasks dropped and new ones
   // never registered (lifecycle.js). The kernel forgets the wrappers of the
@@ -85,7 +92,7 @@
   const childNamed = name => {
     for (const handle of N.frameList()) {
       const child = contentRealm(handle);
-      if (child !== null && child.global.name === name) return child.global;
+      if (child !== null && child.global.name === name) return realm.viewWindow(child);
     }
     return undefined;
   };

@@ -19,7 +19,8 @@
 //! The child's window `load` queues a task in the embedding realm that fires
 //! `load` at the iframe (iframe.js). Removing the iframe discards the
 //! context: its loads, timers, animation frames and idle callbacks.
-//! Only same-origin navigations are supported; others fail with an error.
+//! Cross-origin documents get realms of their own origin, which script sees
+//! through cross-origin window objects (window.js).
 //! References: https://html.spec.whatwg.org/#the-iframe-element,
 //! #navigate, #garbage-collection-and-browsing-contexts.
 use super::{
@@ -383,18 +384,6 @@ fn frame_size(agent: &mut host::Agent, parent: usize, frame: NodeId) -> (u32, u3
     )
 }
 
-/// Whether two URLs have the same (tuple) origin. File URLs share one.
-fn same_origin(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => {
-            a.scheme() == b.scheme()
-                && a.host_str() == b.host_str()
-                && a.port_or_known_default() == b.port_or_known_default()
-        }
-        _ => false,
-    }
-}
-
 /// What processing an iframe's `srcdoc`/`src` attributes asks for.
 enum Next {
     /// Nothing: the URL is one of the embedding documents' (an iframe may
@@ -455,16 +444,10 @@ fn navigation_target(parent: usize, src: Option<String>, srcdoc: Option<String>)
 }
 
 /// Starts a navigation of `frame`'s browsing context: later ones supersede
-/// it. A cross-origin URL fails (one compartment holds every realm).
-fn navigate(frame: NodeId, parent: usize, target: Target) {
-    if let Target::Url(url) = &target
-        && !same_origin(url, &host::origin_url(parent))
-    {
-        host::report_error(&format!(
-            "cross-origin iframe navigation is not supported: {url}"
-        ));
-        return;
-    }
+/// it. Cross-origin documents get realms of their own origin in the agent's
+/// compartment; iframe.js and window.js hand script cross-origin window
+/// objects for them (#cross-origin-objects).
+fn navigate(frame: NodeId, target: Target) {
     let navigation = with_agent(|agent| {
         let frame = agent
             .frames
@@ -476,6 +459,27 @@ fn navigate(frame: NodeId, parent: usize, target: Target) {
     let Ok(navigation) = navigation else {
         return;
     };
+    queue_navigation(frame, navigation, target);
+}
+
+/// Navigates the browsing context that shows realm `realm`'s document (its
+/// `location` was set, by its own script or a cross-origin one) to `url`.
+/// The host calls it with the agent borrowed.
+pub(super) fn navigate_realm(agent: &mut host::Agent, realm: usize, url: String) -> Result<()> {
+    let (frame, navigation) = agent
+        .frames
+        .iter_mut()
+        .find(|(_, frame)| frame.realm == realm)
+        .map(|(id, frame)| {
+            frame.navigation += 1;
+            (*id, frame.navigation)
+        })
+        .ok_or_else(|| anyhow::anyhow!("no browsing context"))?;
+    queue_navigation(frame, navigation, Target::Url(url));
+    Ok(())
+}
+
+fn queue_navigation(frame: NodeId, navigation: u64, target: Target) {
     with_state(|state| {
         state.requests.retain(|request| request.frame != frame);
         state.requests.push_back(Request {
@@ -581,7 +585,7 @@ fn create(cx: &mut JSContext, frame: NodeId, parent: usize) -> bool {
         return false;
     }
     if let Next::Navigate(target) = next {
-        navigate(frame, parent, target);
+        navigate(frame, target);
     }
     true
 }
@@ -689,8 +693,8 @@ pub(super) fn update(cx: &mut JSContext) -> bool {
                 if let Some((src, srcdoc)) = frame_attributes(parent, frame) {
                     match navigation_target(parent, src, srcdoc) {
                         Next::Stay => {}
-                        Next::Blank(url) => navigate(frame, parent, Target::Blank(url)),
-                        Next::Navigate(target) => navigate(frame, parent, target),
+                        Next::Blank(url) => navigate(frame, Target::Blank(url)),
+                        Next::Navigate(target) => navigate(frame, target),
                     }
                 }
                 true

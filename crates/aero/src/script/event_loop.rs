@@ -922,6 +922,97 @@ pub(super) unsafe extern "C" fn structured_clone(
     .unwrap_or_else(crate::script::host::native_panicked)
 }
 
+/// `withIncumbent(fn, name, length)`: a function that calls `fn` (with the
+/// same `this`) with the index of the incumbent realm, the realm of the
+/// script that called it (-1 when no script did), before its own first four
+/// arguments. Natives have no frame of their own, so the scripted caller is
+/// the page script and not the engine's wrapper (window.postMessage needs
+/// the caller's origin and window).
+/// Reference: https://html.spec.whatwg.org/#incumbent.
+pub(super) unsafe extern "C" fn with_incumbent(
+    raw: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let Some(raw) = NonNull::new(raw) else {
+            return false;
+        };
+        let mut cx = JSContext::from_ptr(raw);
+        let args = CallArgs::from_vp(vp, argc);
+        let target = args.get(0).get();
+        if !target.is_object() || !jsapi::IsCallable(target.to_object()) {
+            mozjs::error::throw_type_error(&mut cx, c"withIncumbent needs a function");
+            return false;
+        }
+        let name = if args.get(1).get().is_string() {
+            super::bindings::read_string(&cx, args.get(1).get().to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let length = args.get(2).get();
+        let length = if length.is_int32() {
+            length.to_int32().max(0) as u32
+        } else {
+            0
+        };
+        let name = std::ffi::CString::new(name.replace('\0', "")).unwrap_or_default();
+        let function = mozjs::rust::wrappers2::NewFunctionWithReserved(
+            &mut cx,
+            Some(incumbent_call),
+            length,
+            0,
+            name.as_ptr(),
+        );
+        if function.is_null() {
+            return false;
+        }
+        let object = jsapi::JS_GetFunctionObject(function);
+        jsapi::js::SetFunctionNativeReserved(object, 0, &target);
+        args.rval().set(mozjs::jsval::ObjectValue(object));
+        true
+    }))
+    .unwrap_or_else(crate::script::host::native_panicked)
+}
+
+unsafe extern "C" fn incumbent_call(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let Some(raw) = NonNull::new(raw) else {
+            return false;
+        };
+        let mut cx = JSContext::from_ptr(raw);
+        let args = CallArgs::from_vp(vp, argc);
+        let caller = mozjs::rust::wrappers2::GetScriptedCallerGlobal(&cx);
+        let incumbent = if caller.is_null() {
+            -1
+        } else {
+            let mut slot = UndefinedValue();
+            mozjs::glue::JS_GetReservedSlot(caller, super::realm::REALM_SLOT, &mut slot);
+            if slot.is_int32() { slot.to_int32() } else { -1 }
+        };
+        let callee = args.callee();
+        rooted!(&in(cx) let function = *jsapi::js::GetFunctionNativeReserved(callee, 0));
+        rooted!(&in(cx) let this = args.thisv().get());
+        let mut values = vec![Int32Value(incumbent)];
+        values.extend((0..argc.min(4)).map(|index| args.get(index).get()));
+        rooted!(&in(cx) let arguments = values);
+        let handles = jsapi::HandleValueArray::from(&arguments);
+        rooted!(&in(cx) let mut result = UndefinedValue());
+        if !mozjs::rust::wrappers2::Call(
+            &mut cx,
+            this.handle(),
+            function.handle(),
+            &handles,
+            result.handle_mut(),
+        ) {
+            return false;
+        }
+        args.rval().set(result.get());
+        true
+    }))
+    .unwrap_or_else(crate::script::host::native_panicked)
+}
+
 /// `origin(url?)`: the serialized origin of the document, or of an absolute
 /// URL (null when it does not parse).
 pub(super) unsafe extern "C" fn origin(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
