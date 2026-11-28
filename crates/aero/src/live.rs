@@ -717,6 +717,10 @@ impl Driver {
             height,
             scroll_y: 0.,
         };
+        // Every subresource request of the document goes through its
+        // speculative fetches (started once its markup is here).
+        let preloads = crate::preload::Preloads::new(fetch);
+        let fetch = preloads.fetch();
         // Reuse the renderer when its previous document closes cleanly,
         // unless it served many documents or grew large.
         if self.session.take().is_some()
@@ -752,6 +756,9 @@ impl Driver {
                 return Err(error);
             }
         };
+        if let Some(url) = &url {
+            preloads.start(crate::preload::scan(&html, url));
+        }
         let client = match self.client.take() {
             Some(client) => client,
             None => {

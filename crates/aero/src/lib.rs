@@ -9,6 +9,7 @@ pub mod navigation;
 pub mod net;
 pub mod page;
 pub mod parser;
+pub mod preload;
 pub mod profile;
 pub mod protocol;
 pub mod render;
