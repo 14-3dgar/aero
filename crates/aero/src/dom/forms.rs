@@ -402,7 +402,12 @@ impl Document {
         match kind.value_mode() {
             ValueMode::Default => attribute.unwrap_or_default().to_owned(),
             ValueMode::DefaultOn => attribute.unwrap_or("on").to_owned(),
-            ValueMode::Filename => String::new(),
+            // What the control shows: script (forms.js) keeps the chosen
+            // file's name here; the `value` attribute is ignored.
+            ValueMode::Filename => self
+                .control_state(id)
+                .and_then(|state| state.value.clone())
+                .unwrap_or_default(),
             ValueMode::Value => {
                 let raw = self
                     .control_state(id)

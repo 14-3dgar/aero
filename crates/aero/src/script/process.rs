@@ -173,6 +173,30 @@ pub enum InputEvent {
     /// The user picked option `index` of the opened `<select>` (-1:
     /// closed the list without choosing).
     ChooseOption { index: i32 },
+    /// The files the user chose for the file input that asked
+    /// (`PageState::file_picker`); `None`: they canceled the picker.
+    ChooseFiles { files: Option<Vec<ChosenFile>> },
+}
+
+/// A file the user chose for a file input.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChosenFile {
+    pub name: String,
+    /// Its MIME type, guessed from the name ("" when unknown).
+    pub mime: String,
+    /// Last modification, in milliseconds since the Unix epoch.
+    pub last_modified_ms: f64,
+    /// The content, base64-encoded.
+    pub data: String,
+}
+
+/// A file input asking the browser for files.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilePicker {
+    /// Several files may be chosen.
+    pub multiple: bool,
+    /// The input's `accept` attribute (file types it prefers).
+    pub accept: String,
 }
 
 /// Page state a host follows, reported with each turn's reply.
@@ -194,6 +218,10 @@ pub struct PageState {
     /// A right click the page let through: the browser shows its menu.
     #[serde(default)]
     pub context_menu: Option<ContextMenu>,
+    /// A file input the user activated: the browser shows a file picker
+    /// and answers with `InputEvent::ChooseFiles`.
+    #[serde(default)]
+    pub file_picker: Option<FilePicker>,
 }
 
 /// What a right click was on, for the browser's context menu.
@@ -747,6 +775,7 @@ fn page_state() -> PageState {
         open_windows: super::host::take_open_windows(),
         select_popup: super::host::take_select_popup(),
         context_menu: super::host::take_context_menu(),
+        file_picker: super::host::take_file_picker(),
     }
 }
 
@@ -1519,6 +1548,14 @@ fn input_source(
             super::SessionAction::EvaluateIn(vec![(0, format!("{INPUT}.choose({index})"))]),
             None,
         ),
+        // The files wait host-side; the page takes them (`takeChosenFiles`).
+        InputEvent::ChooseFiles { files } => {
+            super::host::set_chosen_files(files.clone());
+            (
+                super::SessionAction::EvaluateIn(vec![(0, format!("{INPUT}.chooseFiles()"))]),
+                None,
+            )
+        }
     })
 }
 

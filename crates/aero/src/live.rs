@@ -120,6 +120,11 @@ pub enum LiveEvent {
     Navigate { epoch: u64, url: String },
     /// The page opened a new tab (a `target=_blank` link, `window.open`).
     OpenTab { url: String, background: bool },
+    /// A file input asks for files.
+    FilePicker {
+        epoch: u64,
+        picker: crate::script::process::FilePicker,
+    },
     /// The page opened a `<select>`'s list of options.
     SelectPopup {
         epoch: u64,
@@ -412,6 +417,10 @@ impl Outbox {
         if let Some(url) = client.take_navigation() {
             let epoch = session.epoch;
             self.publish(|shared| shared.events.push(LiveEvent::Navigate { epoch, url }));
+        }
+        if let Some(picker) = client.take_file_picker() {
+            let epoch = session.epoch;
+            self.publish(|shared| shared.events.push(LiveEvent::FilePicker { epoch, picker }));
         }
         if let Some(popup) = client.take_select_popup() {
             let epoch = session.epoch;

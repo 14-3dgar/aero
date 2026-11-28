@@ -297,6 +297,10 @@
   // has one, else (when the event bubbles) the nearest ancestor that has one.
   // Form controls add theirs through `controlActivation` (forms.js).
   let controlActivation = () => null;
+  // Set by forms.js: answers a file picker (input.js), and wraps files in
+  // a FileList (platform.js).
+  let chooseFiles = () => {};
+  let makeFileList;
   const elementActivation = (node, kind, target) => {
     if (kind.type !== 1) return null;
     const handle = handleOf(node);

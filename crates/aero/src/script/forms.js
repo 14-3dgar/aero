@@ -208,7 +208,11 @@
     labelsMember(INPUT_TAGS), selectionMembers(INPUT_TAGS), {
       get type() { return N.inputType(htmlHandle(this, INPUT_TAGS)); },
       set type(value) { setAttribute(htmlHandle(this, INPUT_TAGS), 'type', String(value)); },
-      get value() { return N.controlValue(htmlHandle(this, INPUT_TAGS)); },
+      get value() {
+        const handle = htmlHandle(this, INPUT_TAGS);
+        if (N.inputType(handle) === 'file') { const first = chosenFiles.get(this)?.[0]; return first ? `C:\\fakepath\\${first.name}` : ''; }
+        return N.controlValue(handle);
+      },
       set value(value) {
         const handle = htmlHandle(this, INPUT_TAGS), type = N.inputType(handle);
         value = value === null ? '' : String(value);
@@ -251,7 +255,15 @@
       },
       stepUp(count = 1) { stepBy(this, Number(count) | 0); },
       stepDown(count = 1) { stepBy(this, -(Number(count) | 0)); },
-      get files() { htmlHandle(this, INPUT_TAGS); return null; },
+      get files() {
+        if (N.inputType(htmlHandle(this, INPUT_TAGS)) !== 'file') return null;
+        return fileListOf(this);
+      },
+      set files(list) {
+        if (N.inputType(htmlHandle(this, INPUT_TAGS)) !== 'file' || list === null || list === undefined) return;
+        if (!(list instanceof FileList)) throw new TypeError("Failed to set 'files': not a FileList");
+        setChosenFiles(this, [...list]);
+      },
       get list() { const handle = htmlHandle(this, INPUT_TAGS), target = N.getAttribute(handle, 'list'); const found = target ? elementByIdInTree(handle, target) : null; return found !== null && isHTML(wrap(found), 'datalist') ? wrap(found) : null; },
     }), reflect: {defaultValue: ['string', 'value'], defaultChecked: ['boolean', 'checked'], name: ['string'],
     placeholder: ['string'], disabled: ['boolean'], readOnly: ['boolean', 'readonly'], required: ['boolean'],
@@ -496,7 +508,41 @@
     }
     get submitter() { return this.#submitter; }
   }
-  // The entry list of a form (strings only: file inputs submit nothing).
+  // The files chosen in file inputs (input -> File[]), and their FileList
+  // objects, which stay the same until the choice changes.
+  const chosenFiles = new WeakMap(), fileListCache = new WeakMap();
+  const fileListOf = node => {
+    let list = fileListCache.get(node);
+    if (list === undefined) fileListCache.set(node, list = makeFileList(chosenFiles.get(node) ?? []));
+    return list;
+  };
+  // Sets a file input's files; its native value holds what the control
+  // shows (the file name, or a count).
+  const setChosenFiles = (node, files) => {
+    chosenFiles.set(node, files);
+    fileListCache.delete(node);
+    N.setControlValue(handleOf(node), files.length === 1 ? files[0].name : files.length ? `${files.length} files` : '');
+  };
+  // The file input waiting for the browser's file picker.
+  let pickingFiles = null;
+  // The browser's answer: the files the user chose (input and change), or
+  // a canceled picker (cancel).
+  chooseFiles = () => {
+    const node = pickingFiles;
+    pickingFiles = null;
+    const chosen = call('takeChosenFiles', 0);
+    if (node === null || !N.isConnected(handleOf(node))) return;
+    if (chosen === null) { dispatchEventInternal(node, new Event('cancel', {bubbles: true}), true); return; }
+    const files = chosen.map(file => {
+      const binary = atob(file.data), bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+      return new File([bytes], file.name, {type: file.mime, lastModified: file.last_modified_ms});
+    });
+    setChosenFiles(node, files);
+    fireInputAndChange(node);
+  };
+  // The entry list of a form; a file input adds its files (an empty
+  // nameless one when none is chosen).
   const entryList = (form, submitter) => {
     const entries = [];
     for (const handle of N.formListedElements(handleOf(form))) {
@@ -513,7 +559,13 @@
         continue;
       }
       const name = N.getAttribute(handle, 'name');
-      if (name === null || name === '' || type === 'file') continue;
+      if (name === null || name === '') continue;
+      if (type === 'file') {
+        const files = chosenFiles.get(node) ?? [];
+        if (!files.length) entries.push([name, new File([], '', {type: 'application/octet-stream'})]);
+        for (const chosen of files) entries.push([name, chosen]);
+        continue;
+      }
       if (kind.local === 'select') {
         for (const option of N.options(handle)) if (N.selected(option) && !actuallyDisabled(option, kindOf(wrap(option)))) entries.push([name, N.controlValue(option)]);
       } else if (kind.local === 'button' || isButton) {
@@ -619,41 +671,39 @@
         return;
       }
       // HTML §4.10.21.3 "submit as entity body": the entry list encoded by
-      // the form's enctype (files are sent by name only: no file inputs yet).
+      // the form's enctype; files go whole into multipart bodies and by
+      // name into the others.
       const entries = entryList(form, submitter === form ? null : submitter);
       const enctype = (attribute('enctype') ?? '').toLowerCase();
-      let type, body;
+      let type, bytes;
       if (enctype === 'multipart/form-data') {
-        const boundary = '----AeroFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-        const escape = text => text.replace(/\r\n|\r|\n/g, '\r\n').replace(/"/g, '%22');
-        body = '';
-        for (const [name, value] of entries) {
-          body += `--${boundary}\r\nContent-Disposition: form-data; name="${escape(name)}"\r\n\r\n${value.replace(/\r\n|\r|\n/g, '\r\n')}\r\n`;
-        }
-        body += `--${boundary}--\r\n`;
-        type = `multipart/form-data; boundary=${boundary}`;
-      } else if (enctype === 'text/plain') {
-        body = entries.map(([name, value]) => `${name}=${value}\r\n`).join('');
-        type = 'text/plain';
+        const encoded = multipart(entries);
+        bytes = encoded.body.bytes;
+        type = encoded.type;
       } else {
-        body = new URLSearchParams(entries).toString();
-        type = 'application/x-www-form-urlencoded';
+        const named = entries.map(([name, value]) => [name, typeof value === 'string' ? value : value.name]);
+        const body = enctype === 'text/plain' ? named.map(([name, value]) => `${name}=${value}\r\n`).join('') : new URLSearchParams(named).toString();
+        type = enctype === 'text/plain' ? 'text/plain' : 'application/x-www-form-urlencoded';
+        bytes = new TextEncoder().encode(body);
       }
-      // UTF-8 bytes as code units 0..=255 for the host.
-      const bytes = new TextEncoder().encode(body);
+      // The bytes as code units 0..=255 for the host.
       let latin1 = '';
       for (let index = 0; index < bytes.length; index += 8192) latin1 += String.fromCharCode(...bytes.subarray(index, index + 8192));
       call('requestNavigation', 0, parsed[HREF], 'POST', JSON.stringify([['content-type', type]]), latin1);
       return;
     }
     if (method !== 'get') return;
-    const query = new URLSearchParams(entryList(form, submitter === form ? null : submitter)).toString();
+    const query = new URLSearchParams(entryList(form, submitter === form ? null : submitter)
+      .map(([name, value]) => [name, typeof value === 'string' ? value : value.name])).toString();
     const url = N.urlSet(parsed[HREF], 'search', query);
     record.navigate(url === null ? parsed[HREF] : url[HREF], false);
   };
   const resetForm = form => {
     if (!fireEvent(form, 'reset', {bubbles: true, cancelable: true})) return;
     N.resetForm(handleOf(form));
+    for (const handle of N.formElements(handleOf(form))) {
+      if (chosenFiles.has(wrap(handle))) setChosenFiles(wrap(handle), []);
+    }
     // An output's reset: its default value override is dropped and its
     // text becomes the default value.
     for (const handle of N.formElements(handleOf(form))) {
@@ -736,6 +786,15 @@
     }
     if (type === 'reset') {
       return {run() { const form = N.formOwner(handle); if (form !== null) resetForm(wrap(form)); }};
+    }
+    // A file input asks the browser for files (only from the top-level
+    // document; one picker at a time).
+    if (type === 'file') {
+      return {run() {
+        if (pickingFiles !== null || documentRealm(handle)?.parent !== null) return;
+        pickingFiles = node;
+        call('openFilePicker', 0, JSON.stringify({multiple: N.hasAttribute(handle, 'multiple'), accept: N.getAttribute(handle, 'accept') ?? ''}));
+      }};
     }
     return null;
   };

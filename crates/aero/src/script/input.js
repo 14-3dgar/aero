@@ -577,6 +577,7 @@
     key(...args) { report(key(...args)); },
     paste(text) { report(paste(text)); },
     choose(index) { choose(index); report(true); },
+    chooseFiles() { chooseFiles(); report(true); },
     // Find in page: the active match scrolls into view.
     find(text, backward) {
       const found = call('findText', 0, text, backward);

@@ -90,8 +90,8 @@
     get w() { return pointState(this).w; } set w(value) { pointState(this).w = Number(value); }
   }
 
-  // File, FileList and FileReader (File API). Files only come from script:
-  // there is no file picker yet.
+  // File, FileList and FileReader (File API). Files come from script and
+  // from file inputs (forms.js).
   const fileStates = new WeakMap();
   const fileState = object => { const state = fileStates.get(object); if (!state) throw new TypeError('Illegal invocation'); return state; };
   class File extends Blob {
@@ -112,6 +112,13 @@
     item(index) { return fileLists.get(this)[index >>> 0] ?? null; }
     *[Symbol.iterator]() { yield* fileLists.get(this); }
   }
+  // Indexed like an array (`input.files[0]`).
+  makeFileList = files => {
+    const list = Object.create(FileList.prototype);
+    fileLists.set(list, Object.freeze([...files]));
+    files.forEach((file, index) => Object.defineProperty(list, index, {value: file, enumerable: true}));
+    return list;
+  };
   const readerStates = new WeakMap();
   const readerState = object => { const state = readerStates.get(object); if (!state) throw new TypeError('Illegal invocation'); return state; };
   class FileReader extends EventTarget {

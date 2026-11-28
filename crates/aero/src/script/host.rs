@@ -170,6 +170,12 @@ pub(super) struct Agent {
     /// A `<select>` list the page opened (`openSelect`), until the host
     /// takes it with a reply.
     select_popup: Option<super::process::SelectPopup>,
+    /// A file input the page activated (`openFilePicker`), until the host
+    /// takes it.
+    file_picker: Option<super::process::FilePicker>,
+    /// The files the user chose for it, until the page takes them
+    /// (`takeChosenFiles`); the inner `None` is a canceled picker.
+    chosen_files: Option<Option<Vec<super::process::ChosenFile>>>,
     /// A right click the page let through (`contextMenu`), until the host
     /// takes it with a reply.
     context_menu: Option<super::process::ContextMenu>,
@@ -760,6 +766,22 @@ pub(super) fn take_context_menu() -> Option<super::process::ContextMenu> {
             .and_then(|mut slot| slot.as_mut().and_then(|agent| agent.context_menu.take()))
     })
 }
+pub(super) fn take_file_picker() -> Option<super::process::FilePicker> {
+    AGENT.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().and_then(|agent| agent.file_picker.take()))
+    })
+}
+pub(super) fn set_chosen_files(files: Option<Vec<super::process::ChosenFile>>) {
+    AGENT.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(agent) = slot.as_mut()
+        {
+            agent.chosen_files = Some(files);
+        }
+    });
+}
 pub(super) fn take_select_popup() -> Option<super::process::SelectPopup> {
     AGENT.with(|slot| {
         slot.try_borrow_mut()
@@ -1004,6 +1026,8 @@ impl Agent {
             clipboard: None,
             open_windows: Vec::new(),
             select_popup: None,
+            file_picker: None,
+            chosen_files: None,
             context_menu: None,
             selection: None,
             find: None,
@@ -2293,6 +2317,20 @@ impl Agent {
                 menu.image = menu.image.filter(|url| url.len() <= 8192);
                 self.context_menu = Some(menu);
                 return Ok(Json::Null);
+            }
+            "openFilePicker" => {
+                let picker: super::process::FilePicker = serde_json::from_str(request.text(0)?)
+                    .map_err(|error| anyhow::anyhow!("invalid file picker: {error}"))?;
+                anyhow::ensure!(picker.accept.len() <= 4096, "accept list too long");
+                self.file_picker = Some(picker);
+                return Ok(Json::Null);
+            }
+            // The chosen files (null: canceled, or none waiting).
+            "takeChosenFiles" => {
+                return Ok(match self.chosen_files.take().flatten() {
+                    Some(files) => json!(files),
+                    None => Json::Null,
+                });
             }
             "openSelect" => {
                 let popup: super::process::SelectPopup = serde_json::from_str(request.text(0)?)

@@ -855,6 +855,57 @@ fn selects_open_a_list_whose_choice_changes_them() {
 }
 
 #[test]
+fn file_inputs_ask_for_files_and_hold_the_chosen_ones() {
+    use aero::script::process::ChosenFile;
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0 } input { position: absolute; left: 10px; top: 10px; width: 200px; height: 30px }</style>
+        <script>var log = [], text = null;</script>
+        <form id=form method=post enctype=multipart/form-data>
+        <input type=file id=f name=upload multiple accept=".txt,image/*"
+          oninput="log.push('input')" onchange="log.push('change ' + this.files.length); this.files[0].text().then(t => text = t)"
+          oncancel="log.push('cancel')"></form>"#,
+    );
+    check(&mut client, "f.files.length === 0 && f.value === ''");
+    click(&mut client, 50., 20.);
+    let picker = client.take_file_picker().expect("the click asks for files");
+    assert!(picker.multiple);
+    assert_eq!(picker.accept, ".txt,image/*");
+    let file = |name: &str, data: &str| ChosenFile {
+        name: name.into(),
+        mime: "text/plain".into(),
+        last_modified_ms: 1000.,
+        data: data.into(),
+    };
+    send(
+        &mut client,
+        InputEvent::ChooseFiles {
+            files: Some(vec![file("a.txt", "aGk="), file("b.txt", "")]),
+        },
+    );
+    check(
+        &mut client,
+        "log.join() === 'input,change 2' && f.files[0].name === 'a.txt' && f.files.item(1).size === 0 \
+         && f.files[0].type === 'text/plain' && f.files[0].lastModified === 1000 \
+         && f.value === 'C:\\\\fakepath\\\\a.txt' && f.files === f.files && text === 'hi' \
+         && new FormData(form).getAll('upload').map(x => x.name).join() === 'a.txt,b.txt'",
+    );
+    // A canceled picker keeps the files and fires cancel.
+    click(&mut client, 50., 20.);
+    assert!(client.take_file_picker().is_some());
+    send(&mut client, InputEvent::ChooseFiles { files: None });
+    check(
+        &mut client,
+        "log.join() === 'input,change 2,cancel' && f.files.length === 2",
+    );
+    // Resetting the form clears them.
+    check(
+        &mut client,
+        "form.reset(), f.files.length === 0 && f.value === ''",
+    );
+    client.close().unwrap();
+}
+
+#[test]
 fn right_clicks_report_what_they_were_on_unless_the_page_cancels() {
     let mut client = open_page(
         r#"<!doctype html><style>body { margin: 0; font: 20px sans-serif } a, p { display: block; height: 30px; margin: 0 }</style>

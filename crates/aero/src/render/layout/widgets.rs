@@ -159,7 +159,15 @@ impl<'a> Layout<'a> {
                         Widget::Button(attr("value").unwrap_or_else(|| "Reset".into()))
                     }
                     InputType::Button => Widget::Button(attr("value").unwrap_or_default()),
-                    InputType::File => Widget::Button("Choose File".into()),
+                    // The chosen file's name (forms.js keeps it as the value).
+                    InputType::File => {
+                        let shown = self.doc.input_value(e.id);
+                        Widget::Button(if shown.is_empty() {
+                            "Choose File".into()
+                        } else {
+                            shown
+                        })
+                    }
                     InputType::Range => {
                         let (min, max, _) = self.doc.range_bounds(e.id);
                         let value = self.doc.input_value(e.id).parse::<f64>().unwrap_or(min);

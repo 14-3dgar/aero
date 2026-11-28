@@ -24,6 +24,7 @@ mod downloads;
 mod history;
 mod instance;
 mod session;
+mod uploads;
 
 const TAB_STRIP: f32 = 34.;
 const TOOLBAR: f32 = 44.;
@@ -181,6 +182,11 @@ enum TabRequest {
         size: Option<u64>,
         body: Option<Box<dyn std::io::Read + Send>>,
         blank: bool,
+    },
+    /// A file input of the page shown at `epoch` asks for files.
+    PickFiles {
+        epoch: u64,
+        picker: aero::script::process::FilePicker,
     },
 }
 
@@ -804,6 +810,9 @@ impl Tab {
                     self.context_menu = Some(menu);
                     self.popups += 1;
                 }
+                aero::live::LiveEvent::FilePicker { epoch, picker } if epoch == self.epoch => {
+                    requests.push(TabRequest::PickFiles { epoch, picker })
+                }
                 aero::live::LiveEvent::SelectPopup { epoch, popup } if epoch == self.epoch => {
                     self.select_popup = Some(popup);
                     self.popups += 1;
@@ -1356,6 +1365,42 @@ impl Browser {
                         let _ = this.update(cx, |this: &mut Browser, cx| {
                             this.downloads.retain(|d| d.shown());
                             cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                TabRequest::PickFiles { epoch, picker } => {
+                    let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: picker.multiple,
+                        prompt: None,
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let chosen = match paths.await {
+                            Ok(Ok(Some(paths))) => Some(paths),
+                            Ok(Err(error)) => {
+                                eprintln!("aero: file picker: {error:#}");
+                                None
+                            }
+                            _ => None,
+                        };
+                        let files = match chosen {
+                            Some(paths) => {
+                                cx.background_executor()
+                                    .spawn(async move { uploads::read(&paths) })
+                                    .await
+                            }
+                            None => None,
+                        };
+                        let _ = this.update(cx, |this: &mut Browser, _| {
+                            if let Some(tab) = this.tabs.iter().find(|tab| tab.id == id)
+                                && tab.epoch == epoch
+                            {
+                                tab.live_input(aero::script::process::InputEvent::ChooseFiles {
+                                    files,
+                                });
+                            }
                         });
                     })
                     .detach();
