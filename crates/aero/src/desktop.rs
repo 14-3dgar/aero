@@ -3318,6 +3318,9 @@ fn local_document(text: &str) -> Result<(PathBuf, String)> {
 /// over by another invocation), and the directory its local files load
 /// from.
 fn start_location(text: &str, directory: &std::path::Path) -> Result<(Location, PathBuf)> {
+    if matches!(text, "about:blank" | "about:newtab") {
+        return Ok((Location::Blank, directory.to_path_buf()));
+    }
     if aero::net::is_network_url(text) {
         return Ok((Location::Web(text.to_owned()), directory.to_path_buf()));
     }
@@ -3409,6 +3412,8 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // Matches the desktop entry (scripts/install-desktop.sh).
+                    app_id: Some("aero".into()),
                     ..Default::default()
                 },
                 |window, cx| {
