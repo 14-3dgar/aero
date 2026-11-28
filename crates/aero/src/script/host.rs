@@ -169,6 +169,12 @@ pub(super) struct Agent {
     open_windows: Vec<super::process::OpenWindow>,
     /// The painted text selection: its realm and range (`paintSelection`).
     selection: Option<(usize, crate::render::selection::TextRange)>,
+    /// Find in page in the top-level document: the query and the active
+    /// match (`findText`).
+    find: Option<(String, usize)>,
+    /// The last search's (match count, active match), until the host takes
+    /// it with a reply.
+    found: Option<(u32, u32)>,
     /// Render revision of the whole agent: any document's change dirties
     /// every observation cache (conservative, never stale).
     revision: u64,
@@ -748,6 +754,14 @@ fn consume_user_activation() -> bool {
         active
     })
 }
+pub(super) fn take_found() -> Option<(u32, u32)> {
+    AGENT.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()?
+            .as_mut()
+            .and_then(|agent| agent.found.take())
+    })
+}
 pub(super) fn take_clipboard() -> Option<String> {
     AGENT.with(|slot| {
         slot.try_borrow_mut()
@@ -944,6 +958,8 @@ impl Agent {
             clipboard: None,
             open_windows: Vec::new(),
             selection: None,
+            find: None,
+            found: None,
             revision: 0,
             pending_scripts: Vec::new(),
             rerun_insertion: false,
@@ -1175,11 +1191,15 @@ impl Agent {
             .selection
             .filter(|(owner, _)| *owner == realm)
             .map(|(_, range)| range);
+        let find = self.find.clone().filter(|_| realm == 0);
         let mut list = self
             .observe(realm, |document, snapshot| {
                 let mut list = snapshot.display_list(document).paint_copy();
                 if let Some(range) = selection {
                     crate::render::selection::highlight(&mut list, document, range);
+                }
+                if let Some((query, active)) = find.as_ref() {
+                    crate::render::selection::highlight_found(&mut list, document, query, *active);
                 }
                 list
             })
@@ -2104,6 +2124,59 @@ impl Agent {
                     self.revision = self.revision.saturating_add(1);
                 }
                 return Ok(Json::Null);
+            }
+            "findText" => {
+                // Find in page: a new query starts at its first match, the
+                // same one moves to the next (or previous) match; an empty
+                // query ends finding. Returns the count, the active match
+                // and its top (document coordinates).
+                let query = request.text(0)?.to_owned();
+                let backward = request.args.get(1).and_then(Json::as_bool) == Some(true);
+                if query.is_empty() {
+                    if self.find.take().is_some() {
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                    self.found = Some((0, 0));
+                    return Ok(json!({"count": 0, "active": 0, "top": null}));
+                }
+                let count = |agent: &mut Self, active: usize| {
+                    agent.observe(0, |document, snapshot| {
+                        crate::render::selection::find(
+                            snapshot.display_list(document),
+                            document,
+                            &query,
+                            active,
+                        )
+                    })
+                };
+                let mut active = match &self.find {
+                    Some((current, active)) if *current == query => *active,
+                    _ => 0,
+                };
+                let repeat = self
+                    .find
+                    .as_ref()
+                    .is_some_and(|(current, _)| *current == query);
+                let found = count(self, active)?;
+                if repeat && found.count > 0 {
+                    active = if backward {
+                        (active + found.count - 1) % found.count
+                    } else {
+                        (active + 1) % found.count
+                    };
+                } else if found.count > 0 {
+                    active = active.min(found.count - 1);
+                }
+                let found = count(self, active)?;
+                self.find = Some((query, active));
+                self.found = Some((
+                    u32::try_from(found.count).unwrap_or(u32::MAX),
+                    u32::try_from(active).unwrap_or(u32::MAX),
+                ));
+                self.revision = self.revision.saturating_add(1);
+                return Ok(
+                    json!({"count": found.count, "active": active, "top": found.active_top}),
+                );
             }
             "selectedText" => {
                 let Some((owner, range)) = self.selection.filter(|(owner, _)| *owner == realm)

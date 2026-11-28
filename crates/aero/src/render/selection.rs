@@ -340,6 +340,112 @@ pub fn highlight(list: &mut DisplayList, document: &Document, range: TextRange) 
     }
 }
 
+/// Find-in-page highlights: every match, and the active one.
+const FOUND: [u8; 4] = [0xff, 0xef, 0x00, 0xb0];
+const FOUND_ACTIVE: [u8; 4] = [0xff, 0x96, 0x32, 0xd0];
+
+/// The matches of `query` (case-insensitive) in the shown text, as
+/// (run, character range) parts per match.
+fn find_parts(runs: &[Run], query: &str) -> Vec<Vec<(usize, std::ops::Range<usize>)>> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let needle: Vec<char> = query.chars().map(fold).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    // The shown text, a space between fragments that do not touch, and
+    // where each of its characters comes from.
+    let mut text = Vec::new();
+    let mut source: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut previous: Option<(f32, f32)> = None;
+    for (index, run) in runs.iter().enumerate() {
+        if let Some((right, baseline)) = previous
+            && ((baseline - run.baseline).abs() > 0.5 || run.x - right > run.size * 0.2)
+            && text.last() != Some(&' ')
+        {
+            text.push(' ');
+            source.push(None);
+        }
+        for (k, c) in run.chars.iter().enumerate() {
+            text.push(if c.is_whitespace() { ' ' } else { fold(*c) });
+            source.push(Some((index, k)));
+        }
+        previous = Some((run.right(), run.baseline));
+    }
+    let mut matches = Vec::new();
+    let mut at = 0;
+    while at + needle.len() <= text.len() {
+        if text[at..at + needle.len()] != needle[..] {
+            at += 1;
+            continue;
+        }
+        let mut parts: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        for (run, k) in source[at..at + needle.len()].iter().flatten() {
+            match parts.last_mut() {
+                Some((last, range)) if last == run && range.end == *k => range.end = k + 1,
+                _ => parts.push((*run, *k..k + 1)),
+            }
+        }
+        matches.push(parts);
+        at += needle.len();
+    }
+    matches
+}
+
+/// The result of a search: how many matches, and where the active one is
+/// (its top in document coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Found {
+    pub count: usize,
+    pub active_top: Option<f32>,
+}
+
+/// Counts the matches of `query` and locates match `active`.
+pub fn find(list: &DisplayList, document: &Document, query: &str, active: usize) -> Found {
+    let runs = runs(list, document, 0., &ScrollOffsets::default());
+    let matches = find_parts(&runs, query);
+    let active_top = matches
+        .get(active)
+        .and_then(|parts| parts.first())
+        .map(|(run, _)| runs[*run].band().0);
+    Found {
+        count: matches.len(),
+        active_top,
+    }
+}
+
+/// Paints the find highlights of `query` under its matches.
+pub fn highlight_found(list: &mut DisplayList, document: &Document, query: &str, active: usize) {
+    let runs = runs(list, document, 0., &ScrollOffsets::default());
+    let mut rects: HashMap<usize, Vec<DisplayItem>> = HashMap::new();
+    for (index, parts) in find_parts(&runs, query).into_iter().enumerate() {
+        let color = if index == active { FOUND_ACTIVE } else { FOUND };
+        for (run, range) in parts {
+            let run = &runs[run];
+            let (top, bottom) = run.band();
+            let left = run.edge(range.start);
+            rects.entry(run.item).or_default().push(DisplayItem::Rect {
+                rect: Rect {
+                    x: left,
+                    y: top,
+                    width: run.edge(range.end) - left,
+                    height: bottom - top,
+                },
+                color,
+            });
+        }
+    }
+    if rects.is_empty() {
+        return;
+    }
+    let items = std::mem::take(&mut list.items);
+    for (index, item) in items.into_iter().enumerate() {
+        if let Some(found) = rects.remove(&index) {
+            list.items.extend(found);
+        }
+        list.items.push(item);
+    }
+}
+
 /// The nearest ancestor of `node` that is a block of text (by its HTML
 /// element), and whether it keeps line breaks (`pre`).
 fn paragraph(document: &Document, node: NodeId) -> (Option<NodeId>, bool) {

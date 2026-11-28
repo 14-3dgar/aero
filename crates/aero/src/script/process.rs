@@ -156,6 +156,9 @@ pub enum InputEvent {
     },
     /// The user pasted `text` (after the key that asked for it).
     Paste { text: String },
+    /// Find in page: `text` again moves to the next match (`backward`:
+    /// the previous one); empty text ends finding.
+    Find { text: String, backward: bool },
 }
 
 /// Page state a host follows, reported with each turn's reply.
@@ -271,6 +274,9 @@ pub enum Reply {
         /// The `href` of the link under the pointer (top-level document).
         #[serde(default)]
         link: Option<String>,
+        /// After a search: the number of matches and the active one.
+        #[serde(default)]
+        found: Option<(u32, u32)>,
         page: PageState,
     },
     Painted {
@@ -961,6 +967,7 @@ fn serve_with(
                         link: target
                             .filter(|(realm, _)| *realm == 0)
                             .and_then(|(_, node)| link_target(document, node)),
+                        found: super::host::take_found(),
                         page: page_state(),
                     }
                 } else {
@@ -1359,6 +1366,16 @@ fn input_source(
             modifiers.bits()
         )),
         InputEvent::Paste { text: pasted } => keys(format!("{INPUT}.paste({})", text(pasted))),
+        InputEvent::Find {
+            text: query,
+            backward,
+        } => (
+            super::SessionAction::EvaluateIn(vec![(
+                0,
+                format!("{INPUT}.find({}, {backward})", text(query)),
+            )]),
+            None,
+        ),
     })
 }
 

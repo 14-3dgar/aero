@@ -520,6 +520,15 @@
     wheel(...args) { report(wheel(...args)); },
     key(...args) { report(key(...args)); },
     paste(text) { report(paste(text)); },
+    // Find in page: the active match scrolls into view.
+    find(text, backward) {
+      const found = call('findText', 0, text, backward);
+      if (found.top !== null) {
+        const top = found.top - globalThis.scrollY;
+        if (top < 0 || top > globalThis.innerHeight - 40) scrollViewportTo(Math.max(0, found.top - globalThis.innerHeight / 3));
+      }
+      report(true);
+    },
     click(handle, x, y) {
       const event = new MouseEvent('click', {bubbles: true, cancelable: true, composed: true,
         view: globalThis, detail: 1, clientX: x, clientY: y, screenX: x, screenY: y});

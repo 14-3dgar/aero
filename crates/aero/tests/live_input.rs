@@ -780,3 +780,34 @@ fn dragging_selects_text_that_copies_as_shown() {
     check(&mut client, "getSelection().isCollapsed");
     client.close().unwrap();
 }
+
+#[test]
+fn find_in_page_counts_matches_and_scrolls_to_the_active_one() {
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0; font: 20px sans-serif }</style>
+        <p>Needle at the top, and a NEEDLE.</p><div style="height: 2000px"></div>
+        <p id=far>the last needle</p>"#,
+    );
+    let find = |client: &mut ScriptClient, text: &str, backward: bool| {
+        send(
+            client,
+            InputEvent::Find {
+                text: text.into(),
+                backward,
+            },
+        )
+        .found
+    };
+    // A new query starts at its first match (case-insensitive).
+    assert_eq!(find(&mut client, "needle", false), Some((3, 0)));
+    check(&mut client, "scrollY === 0");
+    // The same query again moves on, scrolling the match into view.
+    assert_eq!(find(&mut client, "needle", false), Some((3, 1)));
+    assert_eq!(find(&mut client, "needle", false), Some((3, 2)));
+    check(&mut client, "scrollY > 1500");
+    // Backward wraps around.
+    assert_eq!(find(&mut client, "needle", true), Some((3, 1)));
+    assert_eq!(find(&mut client, "missing", false), Some((0, 0)));
+    assert_eq!(find(&mut client, "", false), Some((0, 0)));
+    client.close().unwrap();
+}

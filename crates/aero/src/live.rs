@@ -150,6 +150,8 @@ struct Shared {
     title: String,
     /// The `href` of the link under the pointer (empty: none).
     link: String,
+    /// The last search's (match count, active match).
+    found: (u32, u32),
     /// The open document's URL as it now is (pushState, fragments).
     url: String,
     /// Since when the driver has been in a renderer call, and how to end that
@@ -259,6 +261,13 @@ impl LivePage {
         self.shared
             .lock()
             .map(|shared| shared.link.clone())
+            .unwrap_or_default()
+    }
+    /// The last search's (match count, active match).
+    pub fn found(&self) -> (u32, u32) {
+        self.shared
+            .lock()
+            .map(|shared| shared.found)
             .unwrap_or_default()
     }
     /// The open document's title.
@@ -681,7 +690,14 @@ impl Driver {
         if session.epoch != epoch {
             return Ok(());
         }
-        let pointer = !matches!(event, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. });
+        let pointer = matches!(
+            event,
+            InputEvent::PointerMove { .. }
+                | InputEvent::PointerDown { .. }
+                | InputEvent::PointerUp { .. }
+                | InputEvent::PointerLeave
+                | InputEvent::Wheel { .. }
+        );
         let outcome = client.input(event)?;
         report(&outcome.errors, "page input");
         if pointer {
@@ -691,6 +707,9 @@ impl Driver {
                 .update(outcome.link.as_deref().unwrap_or_default(), |shared| {
                     &mut shared.link
                 });
+        }
+        if let Some(found) = outcome.found {
+            self.outbox.publish(|shared| shared.found = found);
         }
         if let Some(text) = outcome.clipboard {
             self.outbox

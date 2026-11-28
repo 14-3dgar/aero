@@ -203,6 +203,9 @@ struct Browser {
     address_focus: FocusHandle,
     /// The address being typed, while the address bar has focus.
     address: Option<address::LineEdit>,
+    /// The find bar's text, while it is open (Ctrl+F).
+    find: Option<address::LineEdit>,
+    find_focus: FocusHandle,
 }
 
 enum Page {
@@ -904,6 +907,7 @@ impl Browser {
 
     fn select_tab(&mut self, index: usize, window: &mut Window) {
         if index < self.tabs.len() && index != self.active {
+            self.close_find(window);
             self.active = index;
             self.address = None;
             if self.tab().location == Location::Blank {
@@ -984,6 +988,164 @@ impl Browser {
     #[cfg(feature = "script")]
     fn live_input(&self, event: aero::script::process::InputEvent) {
         self.tab().live_input(event);
+    }
+
+    fn open_find(&mut self, window: &mut Window) {
+        let text = self.find.take().map(|edit| edit.text).unwrap_or_default();
+        self.find = Some(address::LineEdit::selected(text));
+        window.focus(&self.find_focus);
+    }
+
+    /// Closes the find bar and clears the page's find highlights.
+    fn close_find(&mut self, window: &mut Window) {
+        if self.find.take().is_some() {
+            self.search(String::new(), false);
+            window.focus(&self.focus);
+        }
+    }
+
+    /// Searches the shown page for `text`: the same text again moves to the
+    /// next (`backward`: previous) match.
+    fn search(&mut self, text: String, backward: bool) {
+        #[cfg(feature = "script")]
+        self.live_input(aero::script::process::InputEvent::Find { text, backward });
+        #[cfg(not(feature = "script"))]
+        let _ = (text, backward);
+    }
+
+    /// Keys typed into the find bar.
+    fn find_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &mut self.find else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        let before = edit.text.clone();
+        match keystroke.key.as_str() {
+            "escape" => self.close_find(window),
+            "enter" => {
+                let text = edit.text.clone();
+                self.search(text, keystroke.modifiers.shift);
+            }
+            _ if edit_line(edit, keystroke, cx) => {
+                if edit.text != before {
+                    let text = edit.text.clone();
+                    self.search(text, false);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The find bar over the top right of the page.
+    fn find_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let edit = self.find.as_ref()?;
+        #[cfg(feature = "script")]
+        let (count, active) = match &self.tab().page {
+            Page::Live(live) => live.page.found(),
+            Page::Static(_) => (0, 0),
+        };
+        #[cfg(not(feature = "script"))]
+        let (count, active) = (0u32, 0u32);
+        let field = div()
+            .id("find-field")
+            .track_focus(&self.find_focus)
+            .w(px(220.))
+            .h(px(28.))
+            .px_2()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(rgb(if self.find_focus.is_focused(window) {
+                0x3b82f6
+            } else {
+                0xd5dbe3
+            }))
+            .bg(rgb(0xffffff))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.find_focus);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(Self::find_key));
+        let label = if edit.text.is_empty() {
+            String::new()
+        } else if count == 0 {
+            "No results".into()
+        } else {
+            format!("{} of {count}", active + 1)
+        };
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .w(px(26.))
+                .h(px(26.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|button| button.bg(rgb(0xe2e7ed)))
+                .child(label)
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(6.))
+                .right(px(16.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .p(px(5.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(0xd5dbe3))
+                .bg(rgb(0xffffff))
+                .text_sm()
+                .child(line_edit_view(field, edit))
+                .child(
+                    div()
+                        .min_w(px(72.))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgb(0x4a5563))
+                        .child(label),
+                )
+                .child(
+                    button("find-previous", "↑").on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(text) = this.find.as_ref().map(|edit| edit.text.clone()) {
+                            this.search(text, true);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    button("find-next", "↓").on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(text) = this.find.as_ref().map(|edit| edit.text.clone()) {
+                            this.search(text, false);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    button("find-close", "×").on_click(cx.listener(|this, _, window, cx| {
+                        this.close_find(window);
+                        cx.notify();
+                    })),
+                ),
+        )
     }
 
     /// The label of a tab in the strip.
@@ -1134,6 +1296,14 @@ impl Browser {
                 self.edit_address(window);
             }
             ("t", true, false, true) => self.reopen_tab(window),
+            ("f", true, false, false) => self.open_find(window),
+            ("g", true, false, shift) | ("f3", false, false, shift) => {
+                if let Some(text) = self.find.as_ref().map(|edit| edit.text.clone()) {
+                    self.search(text, shift);
+                } else {
+                    self.open_find(window);
+                }
+            }
             ("w", true, false, false) | ("f4", true, false, false) => {
                 self.close_tab(self.active, window, cx)
             }
@@ -1176,8 +1346,6 @@ impl Browser {
             return;
         };
         let keystroke = &event.keystroke;
-        let extend = keystroke.modifiers.shift;
-        let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         match keystroke.key.as_str() {
             "escape" => {
                 self.address = None;
@@ -1189,30 +1357,7 @@ impl Browser {
                 window.focus(&self.focus);
                 self.tab_mut().open_address(&text);
             }
-            "backspace" => edit.delete(false),
-            "delete" => edit.delete(true),
-            "left" => edit.move_to(address::Motion::Left, extend),
-            "right" => edit.move_to(address::Motion::Right, extend),
-            "home" => edit.move_to(address::Motion::Start, extend),
-            "end" => edit.move_to(address::Motion::End, extend),
-            "a" if command => edit.select_all(),
-            "c" | "x" if command => {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                    edit.selected_text().to_owned(),
-                ));
-                if keystroke.key == "x" {
-                    edit.insert("");
-                }
-            }
-            "v" if command => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    edit.insert(&text);
-                }
-            }
-            "space" if !command => edit.insert(" "),
-            _ if !command && keystroke.key_char.is_some() => {
-                edit.insert(keystroke.key_char.as_deref().unwrap_or_default())
-            }
+            _ if edit_line(edit, keystroke, cx) => {}
             _ => return,
         }
         cx.stop_propagation();
@@ -1249,18 +1394,7 @@ impl Browser {
         let Some(edit) = self.address.as_ref().filter(|_| focused) else {
             return field.child(div().truncate().child(self.tab().shown_url()));
         };
-        let range = edit.selection();
-        let caret = || div().w(px(1.)).h(px(18.)).flex_none().bg(rgb(0x202934));
-        let selected = div()
-            .bg(rgb(0xbfdbfe))
-            .child(edit.text[range.clone()].to_owned());
-        let caret_first = edit.caret == range.start;
-        field
-            .child(edit.text[..range.start].to_owned())
-            .when(caret_first, |field| field.child(caret()))
-            .child(selected)
-            .when(!caret_first, |field| field.child(caret()))
-            .child(edit.text[range.end..].to_owned())
+        line_edit_view(field, edit)
     }
 
     /// The surface point of a window position (CSS px of the viewport).
@@ -1420,6 +1554,64 @@ impl Browser {
             Page::Live(never) => match *never {},
         }
     }
+}
+
+/// Editing keys of a one-line field (caret motion, deletion, clipboard,
+/// typing); whether `keystroke` was one.
+fn edit_line(
+    edit: &mut address::LineEdit,
+    keystroke: &gpui::Keystroke,
+    cx: &mut Context<Browser>,
+) -> bool {
+    let extend = keystroke.modifiers.shift;
+    let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+    match keystroke.key.as_str() {
+        "backspace" => edit.delete(false),
+        "delete" => edit.delete(true),
+        "left" => edit.move_to(address::Motion::Left, extend),
+        "right" => edit.move_to(address::Motion::Right, extend),
+        "home" => edit.move_to(address::Motion::Start, extend),
+        "end" => edit.move_to(address::Motion::End, extend),
+        "a" if command => edit.select_all(),
+        "c" | "x" if command => {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                edit.selected_text().to_owned(),
+            ));
+            if keystroke.key == "x" {
+                edit.insert("");
+            }
+        }
+        "v" if command => {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                edit.insert(&text);
+            }
+        }
+        "space" if !command => edit.insert(" "),
+        _ if !command && keystroke.key_char.is_some() => {
+            edit.insert(keystroke.key_char.as_deref().unwrap_or_default())
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A one-line field's text with its selection and caret.
+fn line_edit_view(
+    field: gpui::Stateful<gpui::Div>,
+    edit: &address::LineEdit,
+) -> gpui::Stateful<gpui::Div> {
+    let range = edit.selection();
+    let caret = || div().w(px(1.)).h(px(18.)).flex_none().bg(rgb(0x202934));
+    let selected = div()
+        .bg(rgb(0xbfdbfe))
+        .child(edit.text[range.clone()].to_owned());
+    let caret_first = edit.caret == range.start;
+    field
+        .child(edit.text[..range.start].to_owned())
+        .when(caret_first, |field| field.child(caret()))
+        .child(selected)
+        .when(!caret_first, |field| field.child(caret()))
+        .child(edit.text[range.end..].to_owned())
 }
 
 /// The platform cursor for a CSS `cursor` keyword (the keywords it has no
@@ -1700,7 +1892,8 @@ impl Render for Browser {
             self.address = None;
         }
         let strip = self.tab_strip(cx);
-        let surface = self.web_surface(cx);
+        let find = self.find_bar(window, cx);
+        let surface = self.web_surface(cx).children(find);
         let address = self.address_bar(window, cx);
         let button = |id: &'static str, label: &'static str, enabled: bool| {
             div()
@@ -1885,6 +2078,8 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         focus: cx.focus_handle(),
                         address_focus: cx.focus_handle(),
                         address: None,
+                        find: None,
+                        find_focus: cx.focus_handle(),
                     };
                     browser.add_tab(location, Some(root), true);
                     browser

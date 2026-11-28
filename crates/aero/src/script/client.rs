@@ -37,6 +37,8 @@ pub struct InputOutcome {
     pub clipboard: Option<String>,
     /// The `href` of the link under the pointer, as written.
     pub link: Option<String>,
+    /// After a search: the number of matches and the active one.
+    pub found: Option<(u32, u32)>,
 }
 
 /// One rasterized frame of a retained document (`ScriptClient::paint`, or
@@ -643,6 +645,7 @@ impl ScriptClient {
                 cursor,
                 clipboard,
                 link,
+                found,
                 ..
             } => Ok(InputOutcome {
                 errors,
@@ -650,6 +653,7 @@ impl ScriptClient {
                 cursor,
                 clipboard,
                 link,
+                found,
             }),
             _ => anyhow::bail!("unexpected input response"),
         }
