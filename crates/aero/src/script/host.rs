@@ -1240,9 +1240,29 @@ impl Agent {
                     .observe(realm, |_, snapshot| snapshot.content_box(frame))
                     .ok()
                     .flatten();
-                if let Some(content) = content
-                    && let Some(painted) = self.frame_paint(child, depth + 1)
+                let Some(content) = content else {
+                    continue;
+                };
+                // The frame's document lays out in the iframe's content box
+                // as it now is (CSS or script may have resized it since the
+                // document was created).
+                if content.width > 0.
+                    && content.height > 0.
+                    && let Ok(entry) = self.entry(child)
                 {
+                    let mut view = entry.view.borrow_mut();
+                    let current = view.inputs.viewport();
+                    let width = (content.width.round() as u32).clamp(64, 4096);
+                    let height = (content.height.round() as u32).clamp(1, 4096);
+                    if (width, height) != (current.width, current.height) {
+                        let _ = view.viewport(super::ScriptViewport {
+                            width,
+                            height,
+                            scroll_y: current.scroll_y,
+                        });
+                    }
+                }
+                if let Some(painted) = self.frame_paint(child, depth + 1) {
                     list.embed(frame, &painted, content);
                 }
             }
