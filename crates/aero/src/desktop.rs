@@ -102,8 +102,26 @@ struct Tab {
     presented: (f32, f32),
     /// The URL and title last recorded in the history.
     recorded: Option<(String, String)>,
+    /// The document shown before the navigation in progress, to return to
+    /// when the navigation turns out to be a download.
+    shown: Option<Shown>,
+    /// A message shown for a while over the page (a finished download).
+    notice: Option<(String, std::time::Instant)>,
     page: Page,
 }
+
+/// What a tab showed before a navigation.
+struct Shown {
+    location: Location,
+    epoch: u64,
+    document: Option<aero::navigation::DocumentLoad>,
+    page_url: Option<String>,
+    /// Whether the navigation added a history entry.
+    remembered: bool,
+}
+
+/// How long a notice stays over the page.
+const NOTICE: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// What a tab asks of the window.
 enum TabRequest {
@@ -111,6 +129,8 @@ enum TabRequest {
     Copy(String),
     /// Open a new tab for a URL the page opened.
     Open { url: String, background: bool },
+    /// A navigation saved a file; `blank`: the tab has nothing to show.
+    Downloaded { message: String, blank: bool },
 }
 
 /// What every new tab shares: the network, storage and renderer settings.
@@ -185,6 +205,8 @@ impl TabFactory {
             page_url: None,
             presented: (0., 0.),
             recorded: None,
+            shown: None,
+            notice: None,
             page: self.page(),
         }
     }
@@ -207,6 +229,9 @@ struct Browser {
     address_focus: FocusHandle,
     /// The address being typed, while the address bar has focus.
     address: Option<address::LineEdit>,
+    /// Whether a timer will drive the tabs again (a navigation waits for
+    /// its response).
+    polling: bool,
     /// Pages visited in this profile (address bar suggestions).
     history: history::History,
     /// History entries (URL, title) matching the typed address, and the one
@@ -281,7 +306,15 @@ impl Tab {
                 Location::File(..) | Location::Blank => None,
             },
         )?;
-        if remember && self.location != Location::Blank {
+        let remembered = remember && self.location != Location::Blank;
+        self.shown = (self.epoch > 0 && self.location != Location::Blank).then(|| Shown {
+            location: self.location.clone(),
+            epoch: self.epoch,
+            document: self.document.clone(),
+            page_url: self.page_url.clone(),
+            remembered,
+        });
+        if remembered {
             // A submitted form is remembered as a plain visit of the page it
             // led to: going back does not send the form again.
             let entry = match &self.location {
@@ -310,10 +343,58 @@ impl Tab {
             page.scroll = 0.;
             page.list = None;
         }
-        self.retire_image();
+        // The shown page stays until the new one paints.
         self.presented = (0., 0.);
         self.status = "Loading…".into();
         Ok(())
+    }
+
+    /// Whether a web navigation is still waiting for its response (the
+    /// shown page stays until then: the response may be a download).
+    fn awaiting_response(&self) -> bool {
+        matches!(self.location, Location::Web(_))
+            && self
+                .document
+                .as_ref()
+                .is_some_and(|load| load.epoch() == self.epoch && matches!(load.poll(), Ok(None)))
+    }
+
+    /// The navigation's response when it is a file to save: saves it and
+    /// goes back to the page shown before.
+    fn take_download(&mut self) -> Option<TabRequest> {
+        let load = self.document.as_ref()?;
+        let document = load.poll().ok().flatten()?;
+        let download = document.download.as_ref()?;
+        let message = match save_download(&download.file_name, &download.bytes) {
+            Ok(path) => format!("Downloaded {}", path.display()),
+            Err(error) => format!("Download of {} failed: {error:#}", download.file_name),
+        };
+        self.status.clear();
+        let Some(shown) = self.shown.take() else {
+            self.location = Location::Blank;
+            self.document = None;
+            return Some(TabRequest::Downloaded {
+                message,
+                blank: true,
+            });
+        };
+        if shown.remembered {
+            self.history.pop();
+        }
+        if matches!(self.page, Page::Static(_)) {
+            // Static pages render per navigation: load the page again.
+            let _ = self.navigate(shown.location, false);
+        } else {
+            self.location = shown.location;
+            self.epoch = shown.epoch;
+            self.document = shown.document;
+            self.page_url = shown.page_url;
+        }
+        self.status.clear();
+        Some(TabRequest::Downloaded {
+            message,
+            blank: false,
+        })
     }
 
     /// The URL the address bar shows: the document's after redirects once
@@ -536,6 +617,19 @@ impl Tab {
     #[cfg(feature = "script")]
     fn drive_live(&mut self, present: bool) -> Vec<TabRequest> {
         let mut requests = Vec::new();
+        let opened = match &self.page {
+            Page::Live(live) => live.opened,
+            Page::Static(_) => return requests,
+        };
+        if opened != Some(self.epoch) && self.failed_epoch != Some(self.epoch) {
+            if self.awaiting_response() {
+                return requests;
+            }
+            if let Some(download) = self.take_download() {
+                requests.push(download);
+                return requests;
+            }
+        }
         let Page::Live(live) = &mut self.page else {
             return requests;
         };
@@ -626,8 +720,17 @@ impl Tab {
 
     /// Asks for a frame of a static page, or drives a live one.
     fn request_frame(&mut self, present: bool, cx: &mut Context<Browser>) -> Vec<TabRequest> {
-        let Page::Static(page) = &mut self.page else {
+        if !matches!(self.page, Page::Static(_)) {
             return self.drive_live(present);
+        }
+        if self.awaiting_response() {
+            return Vec::new();
+        }
+        if let Some(download) = self.take_download() {
+            return vec![download];
+        }
+        let Page::Static(page) = &mut self.page else {
+            return Vec::new();
         };
         if self.failed_epoch == Some(self.epoch) || !present {
             return Vec::new();
@@ -801,8 +904,14 @@ impl Tab {
     /// The bubble at the bottom left of the page: the link under the
     /// pointer, else a message about the page.
     fn status_bubble(&self) -> Option<gpui::Div> {
+        let notice = self
+            .notice
+            .as_ref()
+            .filter(|(_, since)| since.elapsed() < NOTICE)
+            .map(|(text, _)| text.clone());
         let text = self
             .hovered_link()
+            .or(notice)
             .or_else(|| (!self.status.is_empty()).then(|| self.status.clone()))
             .or_else(|| {
                 std::env::var_os("AERO_SHOW_TIMINGS")
@@ -981,6 +1090,21 @@ impl Browser {
             requests.extend(asked.into_iter().map(|request| (tab.id, request)));
         }
         self.record_history();
+        // Nothing wakes the window when a response arrives: look again soon.
+        if !self.polling && self.tabs.iter().any(Tab::awaiting_response) {
+            self.polling = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(30))
+                    .await;
+                let _ = this.update(cx, |this: &mut Browser, cx| {
+                    this.polling = false;
+                    this.drive_tabs(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         for (id, request) in requests {
             match request {
                 TabRequest::Copy(text) => {
@@ -990,6 +1114,27 @@ impl Browser {
                     if let Some(from) = self.tabs.iter().position(|tab| tab.id == id) {
                         self.open_link_in_tab(from, url, background);
                     }
+                }
+                TabRequest::Downloaded { message, blank } => {
+                    let index = self.tabs.iter().position(|tab| tab.id == id);
+                    // A tab opened only for the download goes away again.
+                    if blank
+                        && self.tabs.len() > 1
+                        && let Some(index) = index
+                    {
+                        let mut tab = self.tabs.remove(index);
+                        self.retired.append(&mut tab.retired);
+                        self.retired.extend(tab.image.take());
+                        if index < self.active || self.active == self.tabs.len() {
+                            self.active -= 1;
+                        }
+                    }
+                    self.tab_mut().notice = Some((message, std::time::Instant::now()));
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(NOTICE).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
                 }
             }
         }
@@ -1698,6 +1843,68 @@ impl Browser {
     }
 }
 
+/// The directory downloads go to: the XDG download directory, else
+/// ~/Downloads.
+fn downloads_directory() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    std::fs::read_to_string(config.join("user-dirs.dirs"))
+        .ok()
+        .and_then(|dirs| {
+            dirs.lines().find_map(|line| {
+                let value = line
+                    .trim()
+                    .strip_prefix("XDG_DOWNLOAD_DIR=")?
+                    .trim_matches('"');
+                Some(match value.strip_prefix("$HOME") {
+                    Some(rest) => home.join(rest.trim_start_matches('/')),
+                    None => PathBuf::from(value),
+                })
+            })
+        })
+        .unwrap_or_else(|| home.join("Downloads"))
+}
+
+/// Saves a downloaded file under a name not taken yet ("name (1).ext").
+fn save_download(name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let directory = downloads_directory();
+    std::fs::create_dir_all(&directory)?;
+    let path = std::path::Path::new(name);
+    let stem = path
+        .file_stem()
+        .map_or_else(|| name.to_owned(), |s| s.to_string_lossy().into());
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()));
+    for n in 0..1000 {
+        let candidate = if n == 0 {
+            directory.join(name)
+        } else {
+            directory.join(format!(
+                "{stem} ({n}){}",
+                extension.as_deref().unwrap_or("")
+            ))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, bytes)?;
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("too many files named {name}")
+}
+
 /// Editing keys of a one-line field (caret motion, deletion, clipboard,
 /// typing); whether `keystroke` was one.
 fn edit_line(
@@ -2227,6 +2434,7 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         address: None,
                         find: None,
                         find_focus: cx.focus_handle(),
+                        polling: false,
                         history: history::History::profile(),
                         suggestions: Vec::new(),
                         suggestion: None,

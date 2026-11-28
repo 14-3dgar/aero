@@ -142,6 +142,9 @@ impl History {
             return;
         }
         if let (Some(path), Some(line)) = (&self.path, line) {
+            if let Some(directory) = path.parent() {
+                let _ = std::fs::create_dir_all(directory);
+            }
             let appended = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -179,6 +182,9 @@ impl History {
                 text.push_str(&line);
                 text.push('\n');
             }
+        }
+        if let Some(directory) = path.parent() {
+            let _ = std::fs::create_dir_all(directory);
         }
         let temporary = path.with_extension("jsonl.tmp");
         let written =

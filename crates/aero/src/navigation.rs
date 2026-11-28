@@ -14,28 +14,75 @@ type Fetch = dyn Fn(&str) -> Result<LoadedDocument> + Send + Sync;
 pub struct LoadedDocument {
     pub html: Vec<u8>,
     pub url: String,
+    /// The response is a file to save, not a document to show
+    /// (`Content-Disposition: attachment`, or a type browsers cannot show).
+    pub download: Option<Download>,
+}
+
+/// A navigation response to save as a file.
+#[derive(Debug)]
+pub struct Download {
+    /// The file name the server suggested, else the URL's last segment.
+    pub file_name: String,
+    pub bytes: Vec<u8>,
 }
 
 impl LoadedDocument {
     pub fn from_response(response: crate::net::Response) -> Result<Self> {
+        let header = |name: &str| {
+            response
+                .headers
+                .iter()
+                .find(|(header, _)| header.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        let disposition = header("content-disposition");
+        let attachment = disposition.is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+        });
+        let viewer = response.mime_type.as_deref().map(viewer);
+        if attachment || matches!(viewer, Some(Viewer::None)) {
+            ensure!(
+                response.status < 400,
+                "the server answered {} {}",
+                response.status,
+                response.status_text
+            );
+            ensure!(
+                crate::net::is_network_url(&response.url),
+                "invalid document response URL"
+            );
+            let file_name = disposition
+                .and_then(disposition_file_name)
+                .unwrap_or_else(|| file_name(&response.url));
+            return Ok(Self {
+                html: Vec::new(),
+                url: response.url,
+                download: Some(Download {
+                    file_name: safe_file_name(&file_name),
+                    bytes: response.body,
+                }),
+            });
+        }
         ensure!(
             response.body.len() <= crate::parser::MAX_HTML_BYTES,
             "HTML exceeds input size limit"
         );
-        let html = match response.mime_type.as_deref().map(viewer) {
+        let html = match viewer {
             None | Some(Viewer::Html) => {
                 crate::net::decode_html(&response.body, response.charset.as_deref())
             }
             Some(Viewer::Text) => text_document(&response),
             Some(Viewer::Image) => image_document(&response.url),
-            Some(Viewer::None) => bail!(
-                "cannot display {} documents",
-                response.mime_type.as_deref().unwrap_or_default()
-            ),
+            Some(Viewer::None) => unreachable!("downloads returned above"),
         };
         let document = Self {
             html,
             url: response.url,
+            download: None,
         };
         document.validate()?;
         Ok(document)
@@ -98,6 +145,69 @@ fn escape_html(text: &str) -> String {
         }
     }
     escaped
+}
+
+/// The `filename*` (RFC 5987, UTF-8) or `filename` parameter of a
+/// `Content-Disposition` header (RFC 6266).
+fn disposition_file_name(value: &str) -> Option<String> {
+    let mut plain = None;
+    for parameter in value.split(';').skip(1) {
+        let Some((name, raw)) = parameter.split_once('=') else {
+            continue;
+        };
+        let (name, raw) = (name.trim().to_ascii_lowercase(), raw.trim());
+        if name == "filename*" {
+            let (charset, rest) = raw.split_once('\'')?;
+            let encoded = rest.split_once('\'').map_or(rest, |(_, encoded)| encoded);
+            if charset.eq_ignore_ascii_case("utf-8") {
+                return String::from_utf8(percent_decode(encoded)).ok();
+            }
+        } else if name == "filename" {
+            plain = Some(raw.trim_matches('"').replace("\\\"", "\""));
+        }
+    }
+    plain.filter(|name| !name.is_empty())
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(&high), Some(&low)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(high), Some(low)) = (hex(high), hex(low))
+        {
+            decoded.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    decoded
+}
+
+/// A file name safe to create in the downloads directory: no directories,
+/// no hidden or empty names.
+fn safe_file_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = name.trim().trim_start_matches('.').trim();
+    if name.is_empty() {
+        "download".into()
+    } else {
+        name.chars().take(200).collect()
+    }
 }
 
 /// The last path segment of a URL, as a viewer document's title.
@@ -393,6 +503,7 @@ mod tests {
             Ok(LoadedDocument {
                 html: url.as_bytes().to_vec(),
                 url: url.into(),
+                download: None,
             })
         });
         let first = loader
@@ -502,14 +613,17 @@ mod tests {
                 "http://fixture/large" => Ok(LoadedDocument {
                     html: vec![0; crate::parser::MAX_HTML_BYTES + 1],
                     url: url.into(),
+                    download: None,
                 }),
                 "http://fixture/invalid" => Ok(LoadedDocument {
                     html: Vec::new(),
                     url: "file:///privileged".into(),
+                    download: None,
                 }),
                 _ => Ok(LoadedDocument {
                     html: b"<body>recovered".to_vec(),
                     url: url.into(),
+                    download: None,
                 }),
             }
         });
@@ -552,12 +666,33 @@ mod tests {
                 .html,
             "<body>café".as_bytes()
         );
+        // Types no viewer shows are downloads (not from error responses).
         assert!(
             LoadedDocument::from_response(response("application/octet-stream"))
                 .unwrap_err()
                 .to_string()
-                .contains("cannot display")
+                .contains("404")
         );
+        let mut file = response("application/zip");
+        file.status = 200;
+        let download = LoadedDocument::from_response(file)
+            .unwrap()
+            .download
+            .unwrap();
+        assert_eq!(download.file_name, "final");
+        // An attachment, named by the server.
+        let mut attachment = response("text/html");
+        attachment.status = 200;
+        attachment.headers = vec![(
+            "Content-Disposition".into(),
+            "attachment; filename=\"a b.txt\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf".into(),
+        )];
+        let download = LoadedDocument::from_response(attachment)
+            .unwrap()
+            .download
+            .unwrap();
+        assert_eq!(download.file_name, "résumé.pdf");
+        assert_eq!(safe_file_name("../.hidden/x"), "_.hidden_x");
         // Text is shown escaped in a <pre>, images in an image document.
         let text = |mime: &str, body: &[u8]| {
             let mut response = response(mime);
@@ -567,7 +702,10 @@ mod tests {
         };
         let json = text("application/json", br#"{"a": "<b>"}"#);
         assert!(json.contains("<title>final</title>"), "{json}");
-        assert!(json.contains("{&quot;a&quot;: &quot;&lt;b&gt;&quot;}</pre>"), "{json}");
+        assert!(
+            json.contains("{&quot;a&quot;: &quot;&lt;b&gt;&quot;}</pre>"),
+            "{json}"
+        );
         assert!(text("text/plain", b"x < y").contains(">x &lt; y</pre>"));
         assert!(text("image/png", b"").contains("<img src=\"http://fixture/final\""));
     }
