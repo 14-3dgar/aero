@@ -499,11 +499,14 @@ impl std::fmt::Display for SpecifiedCalc {
         }
     }
 }
-/// Intermediate calc operand: a plain number or a length-percentage combination.
+/// Intermediate calc operand: a plain number, a length-percentage
+/// combination, or a nested `min()`/`max()`/`clamp()` (which sums and
+/// products keep bounded by distributing over its bounds).
 #[derive(Clone, Copy)]
 enum Operand {
     Number(f32),
     Linear(SpecifiedLinear),
+    Bounded(SpecifiedCalc),
 }
 
 impl SpecifiedCalc {
@@ -524,14 +527,23 @@ impl SpecifiedCalc {
 
     pub fn parse<'i>(input: &mut Parser<'i>) -> ParseResult<Self> {
         let name = input.expect_function()?.clone();
-        input.parse_nested_block(|i| {
+        input.parse_nested_block(|i| Self::parse_function(&name, i))
+    }
+
+    /// The math function `name` whose arguments `i` holds.
+    fn parse_function<'i>(name: &str, i: &mut Parser<'i>) -> ParseResult<Self> {
+        {
             let linear = |i: &mut Parser<'i>| match parse_sum(i)? {
                 Operand::Linear(l) => Ok(l),
                 // A bare zero is not a length inside calc; reject numbers.
-                Operand::Number(_) => Err(err()),
+                Operand::Number(_) | Operand::Bounded(_) => Err(err()),
             };
-            match_ignore_ascii_case! { &name,
-                "calc" | "-webkit-calc" => Ok(Self { min: None, value: linear(i)?, max: None }),
+            match_ignore_ascii_case! { name,
+                "calc" | "-webkit-calc" => match parse_sum(i)? {
+                    Operand::Linear(value) => Ok(Self { min: None, value, max: None }),
+                    Operand::Bounded(calc) => Ok(calc),
+                    Operand::Number(_) => Err(err()),
+                },
                 "min" => {
                     let a = linear(i)?;
                     i.expect_comma()?;
@@ -554,7 +566,30 @@ impl SpecifiedCalc {
                 },
                 _ => Err(err()),
             }
-        })
+        }
+    }
+
+    /// `self + sign × linear`: the shift applies to the value and both bounds.
+    fn shift(self, linear: SpecifiedLinear, sign: f32) -> Self {
+        Self {
+            min: self.min.map(|l| l.add(linear, sign)),
+            value: self.value.add(linear, sign),
+            max: self.max.map(|l| l.add(linear, sign)),
+        }
+    }
+
+    /// `self × k`; a negative factor swaps the bounds.
+    fn scale(self, k: f32) -> Self {
+        let (min, max) = if k < 0. {
+            (self.max, self.min)
+        } else {
+            (self.min, self.max)
+        };
+        Self {
+            min: min.map(|l| l.scale(k)),
+            value: self.value.scale(k),
+            max: max.map(|l| l.scale(k)),
+        }
     }
 
     pub fn compute(&self, cx: &LengthContext) -> ComputedLengthPercentage {
@@ -590,6 +625,10 @@ fn parse_sum<'i>(input: &mut Parser<'i>) -> ParseResult<Operand> {
         acc = match (acc, rhs) {
             (Operand::Number(a), Operand::Number(b)) => Operand::Number(a + sign * b),
             (Operand::Linear(a), Operand::Linear(b)) => Operand::Linear(a.add(b, sign)),
+            (Operand::Bounded(a), Operand::Linear(b)) => Operand::Bounded(a.shift(b, sign)),
+            (Operand::Linear(a), Operand::Bounded(b)) => {
+                Operand::Bounded(b.scale(sign).shift(a, 1.))
+            }
             _ => return Err(err()),
         };
     }
@@ -611,6 +650,11 @@ fn parse_product<'i>(input: &mut Parser<'i>) -> ParseResult<Operand> {
             | (Operand::Number(k), Operand::Linear(l), false) => Operand::Linear(l.scale(k)),
             (Operand::Linear(l), Operand::Number(k), true) if k != 0.0 => {
                 Operand::Linear(l.scale(1.0 / k))
+            }
+            (Operand::Bounded(c), Operand::Number(k), false)
+            | (Operand::Number(k), Operand::Bounded(c), false) => Operand::Bounded(c.scale(k)),
+            (Operand::Bounded(c), Operand::Number(k), true) if k != 0.0 => {
+                Operand::Bounded(c.scale(1.0 / k))
             }
             _ => return Err(err()),
         };
@@ -636,6 +680,17 @@ fn parse_operand<'i>(input: &mut Parser<'i>) -> ParseResult<Operand> {
         Token::ParenthesisBlock => input.parse_nested_block(parse_sum),
         Token::Function(name) if name.eq_ignore_ascii_case("calc") => {
             input.parse_nested_block(parse_sum)
+        }
+        Token::Function(name)
+            if ["min", "max", "clamp"]
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f)) =>
+        {
+            let calc = input.parse_nested_block(|i| SpecifiedCalc::parse_function(&name, i))?;
+            Ok(match (calc.min, calc.max) {
+                (None, None) => Operand::Linear(calc.value),
+                _ => Operand::Bounded(calc),
+            })
         }
         _ => Err(err()),
     }
@@ -977,5 +1032,23 @@ mod tests {
         assert!(lp("calc(10px * 2px)").is_none());
         assert!(lp("calc(1px / 0)").is_none());
         assert!(lp("calc(5)").is_none());
+        // Nested min/max/clamp shift and scale with their bounds.
+        assert_eq!(
+            lp("calc(clamp(1rem, 2.5vw, 2rem) + 2px)"),
+            Some(ComputedLengthPercentage::Px(22.0))
+        );
+        assert_eq!(
+            lp("calc(10px - min(5px, 1em) * 2)"),
+            Some(ComputedLengthPercentage::Px(0.0))
+        );
+        assert_eq!(
+            lp("calc(100px - clamp(10px, 50vw, 30px))"),
+            Some(ComputedLengthPercentage::Px(70.0))
+        );
+        assert_eq!(
+            lp("calc(min(100%, 200px) / 2)").unwrap().resolve(300.0),
+            100.0
+        );
+        assert!(lp("calc(min(1px, 2px) + max(1px, 2px))").is_none());
     }
 }
