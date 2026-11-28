@@ -1596,24 +1596,27 @@ pub fn rasterize_scrolled(
         page_scroll.is_finite() && page_scroll >= 0.,
         "invalid scroll offset"
     );
-    let bands = band_count(list, height);
+    let (bands, pad) = band_plan(list, height, super::cores());
     Ok(rasterize_in_bands(
         list,
         height,
         page_scroll,
         offsets,
         bands,
+        pad,
     ))
 }
 
 /// Rasterizes in `bands` horizontal bands on all cores, each through the
-/// whole list with its own canvas, then stacks them.
+/// whole list with its own canvas (also painting `pad` rows on either side
+/// of its own, for filters that spread pixels), then stacks them.
 fn rasterize_in_bands(
     list: &DisplayList,
     height: u32,
     page_scroll: f32,
     offsets: &ScrollOffsets,
     bands: usize,
+    pad: u32,
 ) -> RgbaImage {
     if bands <= 1 {
         return rasterize_band(list, height, page_scroll, offsets, 0, height);
@@ -1621,36 +1624,116 @@ fn rasterize_in_bands(
     let band = height.div_ceil(bands as u32);
     let tops: Vec<u32> = (0..height).step_by(band as usize).collect();
     let parts = super::parallel_map(&tops, |&top| {
-        rasterize_band(
-            list,
-            height,
-            page_scroll,
-            offsets,
-            top,
-            band.min(height - top),
+        let (low, high) = padded_band(top, band, pad, height);
+        (
+            top - low,
+            rasterize_band(list, height, page_scroll, offsets, low, high - low),
         )
     });
     let mut image = RgbaImage::new(list.width, height);
-    let band_bytes = list.width as usize * 4 * band as usize;
-    for (rows, part) in image.chunks_mut(band_bytes).zip(&parts) {
-        rows.copy_from_slice(part.as_raw());
+    let row = list.width as usize * 4;
+    for (rows, (skip, part)) in image.chunks_mut(row * band as usize).zip(&parts) {
+        let start = *skip as usize * row;
+        rows.copy_from_slice(&part.as_raw()[start..start + rows.len()]);
     }
     image
 }
 
-/// How many horizontal bands rasterizing `list` may use: one when an item
-/// reads pixels painted outside its own band (a transformed layer samples
-/// its untransformed content, a blur or drop shadow filter spreads it).
-fn band_count(list: &DisplayList, height: u32) -> usize {
-    const MIN_BAND_HEIGHT: u32 = 64;
-    if !rows_local(list) {
-        return 1;
-    }
-    super::cores().min((height / MIN_BAND_HEIGHT).max(1) as usize)
+/// The rows `[low, high)` the band of `band` rows at `top` paints: its
+/// own and `pad` more on either side, within the viewport.
+fn padded_band(top: u32, band: u32, pad: u32, height: u32) -> (u32, u32) {
+    (
+        top.saturating_sub(pad),
+        (top + band).saturating_add(pad).min(height),
+    )
 }
 
-/// Whether any range of viewport rows rasterizes on its own (no item reads
-/// pixels painted outside the rows).
+/// How rasterizing `list` splits into horizontal bands: at most
+/// `max_bands` of them, and the rows each paints beyond its own on either
+/// side. Bands give the same pixels as one pass (transformed layers to
+/// rounding) when every transformed layer's content fits a band's canvas
+/// (the layer is canvas sized and samples its untransformed content) and
+/// the padding covers the reach of every blur and drop shadow; otherwise
+/// one band.
+fn band_plan(list: &DisplayList, height: u32, max_bands: usize) -> (usize, u32) {
+    const MIN_BAND_HEIGHT: u32 = 64;
+    let Some((pad, (wide, tall))) = band_reach(list) else {
+        return (1, 0);
+    };
+    if wide > list.width as f32 {
+        return (1, 0);
+    }
+    let mut bands = max_bands.min((height / MIN_BAND_HEIGHT).max(1) as usize);
+    while bands > 1 {
+        let band = height.div_ceil(bands as u32);
+        // The smallest canvas any band gets.
+        let smallest = (0..height)
+            .step_by(band as usize)
+            .map(|top| {
+                let (low, high) = padded_band(top, band.min(height - top), pad, height);
+                high - low
+            })
+            .min()
+            .unwrap_or(0);
+        if tall <= smallest as f32 {
+            break;
+        }
+        bands -= 1;
+    }
+    (bands, if bands > 1 { pad } else { 0 })
+}
+
+/// How far filters in `list` spread pixels (nested ones add up) and the
+/// largest size of a transformed group's content in its own coordinates,
+/// or None when a band cannot know what a layer reads (a spreading filter
+/// inside a transform, a transform around moving content).
+fn band_reach(list: &DisplayList) -> Option<(u32, (f32, f32))> {
+    // Open filters (their spread) and transforms (None).
+    let mut open: Vec<Option<u32>> = Vec::new();
+    let (mut spread, mut pad, mut size) = (0u32, 0u32, (0f32, 0f32));
+    for (index, item) in list.items.iter().enumerate() {
+        match item {
+            DisplayItem::PushFilter { filters } => {
+                let margin = filter_margin(filters) as u32;
+                if margin > 0 && open.contains(&None) {
+                    return None;
+                }
+                spread += margin;
+                pad = pad.max(spread);
+                open.push(Some(margin));
+            }
+            DisplayItem::PushTransform { .. } => {
+                let end = group_end(&list.items, index + 1);
+                let moving = list.items[index + 1..end].iter().any(|item| {
+                    matches!(
+                        item,
+                        DisplayItem::PushScroll { .. }
+                            | DisplayItem::PushSticky { .. }
+                            | DisplayItem::PushFixed
+                    )
+                });
+                if moving {
+                    return None;
+                }
+                if let Some(content) = group_bounds(&list.items, index + 1) {
+                    size = (size.0.max(content.width), size.1.max(content.height));
+                }
+                open.push(None);
+            }
+            DisplayItem::PopFilter | DisplayItem::PopTransform => {
+                if let Some(Some(margin)) = open.pop() {
+                    spread -= margin;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Rounding when the layer is placed: a pixel either way.
+    Some((pad, (size.0.ceil() + 2., size.1.ceil() + 2.)))
+}
+
+/// Whether any range of viewport rows rasterizes on its own without
+/// padding (no item reads pixels painted outside the rows).
 fn rows_local(list: &DisplayList) -> bool {
     list.items.iter().all(|item| match item {
         DisplayItem::PushTransform { .. } => false,
@@ -2218,12 +2301,85 @@ mod tests {
         display.content_height = 300.;
         let offsets = ScrollOffsets::default();
         for scroll in [0., 13.5] {
-            let one = rasterize_in_bands(&display, 97, scroll, &offsets, 1);
+            let one = rasterize_in_bands(&display, 97, scroll, &offsets, 1, 0);
             for bands in [2, 5, 13] {
-                let banded = rasterize_in_bands(&display, 97, scroll, &offsets, bands);
+                let banded = rasterize_in_bands(&display, 97, scroll, &offsets, bands, 0);
                 assert!(one == banded, "{bands} bands at scroll {scroll}");
             }
         }
+    }
+
+    /// Padded bands give a single pass's pixels (to rounding) around
+    /// transformed layers and blurring filters.
+    #[test]
+    fn padded_bands_match_a_single_pass() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let filter = |filters| DisplayItem::PushFilter { filters };
+        let mut display = list(vec![
+            DisplayItem::Rect {
+                rect: rect(0., 0., 120., 200.),
+                color: [240, 240, 250, 255],
+            },
+            filter(vec![super::super::FilterOp::DropShadow {
+                dx: 0.,
+                dy: 5.,
+                blur: 15.,
+                color: [0, 0, 0, 61],
+            }]),
+            DisplayItem::RoundedRect {
+                rect: rect(10., 30., 50., 20.),
+                radii: [(4., 4.); 4],
+                color: [20, 120, 220, 255],
+            },
+            filter(vec![super::super::FilterOp::Blur(3.)]),
+            DisplayItem::Rect {
+                rect: rect(70., 60., 30., 25.),
+                color: [200, 30, 30, 200],
+            },
+            DisplayItem::PopFilter,
+            DisplayItem::PopFilter,
+            DisplayItem::PushTransform {
+                matrix: [0.82, -0.16, 0.16, 0.82, -10., 40.],
+            },
+            DisplayItem::RoundedRect {
+                rect: rect(20., 50., 60., 30.),
+                radii: [(6., 6.); 4],
+                color: [30, 160, 60, 230],
+            },
+            DisplayItem::PopTransform,
+        ]);
+        display.content_height = 300.;
+        let offsets = ScrollOffsets::default();
+        for scroll in [0., 21.5] {
+            let one = rasterize_in_bands(&display, 140, scroll, &offsets, 1, 0);
+            for max in [2, 3, 8] {
+                let (bands, pad) = band_plan(&display, 140, max);
+                assert!(bands > 1, "{max} bands allowed");
+                let banded = rasterize_in_bands(&display, 140, scroll, &offsets, bands, pad);
+                // A band's clip can move a transformed layer's origin, which
+                // rounds its samples differently: one step at most.
+                let close = one
+                    .as_raw()
+                    .iter()
+                    .zip(banded.as_raw())
+                    .all(|(a, b)| a.abs_diff(*b) <= 1);
+                assert!(close, "{bands} bands at scroll {scroll}");
+            }
+        }
+        // Content taller than any band keeps one pass.
+        display.items.splice(
+            8..8,
+            [DisplayItem::Rect {
+                rect: rect(0., 0., 10., 130.),
+                color: [0, 0, 0, 255],
+            }],
+        );
+        assert_eq!(band_plan(&display, 140, 8).0, 1);
     }
 
     /// The spans painted without computing coverage are exactly fully covered.
