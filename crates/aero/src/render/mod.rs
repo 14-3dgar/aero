@@ -1476,6 +1476,19 @@ mod tests {
     }
 
     #[test]
+    fn noscript_stays_hidden_whatever_author_styles_say() {
+        let d = parse(b"<style>noscript{display:block;background:#0f0;height:50px}</style><noscript>enable JS</noscript>").unwrap();
+        let list = layout(&d, 400).unwrap();
+        assert!(
+            !list.items.iter().any(
+                |i| matches!(i, DisplayItem::Rect { color, .. } if *color == [0, 255, 0, 255])
+            ),
+            "{:?}",
+            list.items
+        );
+    }
+
+    #[test]
     fn intrinsic_sizes_of_positioned_boxes_center_between_insets() {
         // A closed dialog has no box; an open one is centered at its
         // content's size (the UA dialog rules: fit-content, auto margins).

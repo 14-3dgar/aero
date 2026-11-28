@@ -2,7 +2,10 @@
    (https://html.spec.whatwg.org/multipage/rendering.html). */
 
 [hidden], area, base, basefont, datalist, head, link, meta, noembed,
-noframes, noscript, param, rp, script, style, template, title { display: none; }
+noframes, param, rp, script, style, template, title { display: none; }
+/* Documents parse with scripting enabled, so <noscript> holds raw text that
+   browsers never render, whatever author styles say (Gecko's noscript.css). */
+noscript { display: none !important; }
 
 html, address, blockquote, body, center, dialog, div, figure, figcaption,
 footer, form, header, hr, legend, listing, main, p, plaintext, pre, search,
