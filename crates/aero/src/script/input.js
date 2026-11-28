@@ -527,6 +527,12 @@
     // Default actions, at the element focused now (listeners may move focus).
     const focused = N.focused(topDocument());
     if (keyValue === 'Tab') { moveFocus((bits & SHIFT) !== 0); return true; }
+    // Escape asks the modal dialog on top to close (its close watcher:
+    // `cancel`, which the page may cancel, then `close`).
+    if (keyValue === 'Escape') {
+      const modal = N.modal(topDocument());
+      if (modal !== null) { wrap(modal).requestClose(); return true; }
+    }
     if (focused !== null && editable(focused)) {
       if (keyValue === 'Enter' && !isHTML(wrap(focused), 'textarea')) {
         commitUserEdit(wrap(focused));

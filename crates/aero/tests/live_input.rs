@@ -895,6 +895,26 @@ fn right_clicks_report_what_they_were_on_unless_the_page_cancels() {
 }
 
 #[test]
+fn escape_closes_the_modal_dialog_unless_its_cancel_is_canceled() {
+    let mut client = open_page(
+        "<!doctype html><dialog id=d><input id=i></dialog><script>window.log = [];\
+         d.addEventListener('cancel', e => { log.push('cancel'); if (window.keep) e.preventDefault(); });\
+         d.addEventListener('close', () => log.push('close'));\
+         window.keep = true; d.showModal();</script>",
+    );
+    key(&mut client, "Escape", None, NONE);
+    advance(&mut client);
+    check(&mut client, "d.open && log.join() === 'cancel'");
+    client.evaluate("window.keep = false".into()).unwrap();
+    key(&mut client, "Escape", None, NONE);
+    advance(&mut client);
+    check(
+        &mut client,
+        "!d.open && !d.matches(':modal') && log.join() === 'cancel,cancel,close'",
+    );
+}
+
+#[test]
 fn viewport_resizes_fire_resize_and_media_query_changes() {
     let mut client = open_page(
         "<!doctype html><script>window.log = [];\
