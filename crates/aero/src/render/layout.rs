@@ -87,6 +87,10 @@ struct Deferred<'a> {
     anchor: u32,
     static_x: f32,
     static_y: f32,
+    /// The paint order counter where the box is in the tree: it is laid
+    /// out later (with its containing block), but paints among its
+    /// stacking context's other layers in tree order.
+    order: u32,
 }
 
 const MAX_DEPTH: usize = 512;
@@ -132,6 +136,9 @@ struct Layout<'a> {
     counter_texts: super::counters::CounterTexts,
     /// Tree order of the containing block of the absolutely positioned box about to be laid out.
     abs_cb_order: Option<u32>,
+    /// The tree order of the absolutely positioned box laid out next
+    /// (`Deferred::order`).
+    abs_tree_order: Option<u32>,
     /// Content-box sizes of query containers (`container-type`), for `@container`.
     container_sizes: std::collections::HashMap<NodeId, (f32, f32)>,
     /// Laid-out flex items by box and constraints (see `flex_layout_item`).
@@ -1632,6 +1639,7 @@ impl<'a> Layout<'a> {
                     anchor: d.anchor.wrapping_add(anchor_shift),
                     static_x: d.static_x + dx,
                     static_y: d.static_y + dy,
+                    order: d.order.wrapping_add(order_shift),
                     ..d
                 });
             }
@@ -2137,6 +2145,12 @@ impl<'a> Layout<'a> {
             Position::Absolute => self.abs_cb_order.take().unwrap_or(0),
             _ => my_order,
         };
+        // Where an out-of-flow box sits in the tree decides its paint order
+        // among equal z-indexes, not when it was laid out (CSS 2 App. E).
+        let tree_order = match s.position {
+            Position::Absolute | Position::Fixed => self.abs_tree_order.take().unwrap_or(my_order),
+            _ => my_order,
+        };
         // CSS 2 Appendix E / Compositing: z-index on positioned boxes, opacity < 1 and the root.
         let stacking_context = e.is_document_element()
             || (positioned && s.z_index.is_some())
@@ -2482,8 +2496,17 @@ impl<'a> Layout<'a> {
             let positive = chunks.split_off(split);
             let negative: Vec<DisplayItem> = chunks.into_iter().flat_map(|c| c.items).collect();
             self.items.splice(start..start, negative);
-            for chunk in positive {
-                self.items.extend(chunk.items);
+            if e.is_document_element()
+                && let Some(root) = self.stacking.last_mut()
+            {
+                // The root stacking context also holds the boxes the
+                // initial containing block contains, laid out after this
+                // one: its layers are ordered together with theirs.
+                root.extend(positive);
+            } else {
+                for chunk in positive {
+                    self.items.extend(chunk.items);
+                }
             }
         }
 
@@ -2657,7 +2680,7 @@ impl<'a> Layout<'a> {
             let items = self.items.split_off(start);
             chunks.push(Chunk {
                 z: s.z_index.unwrap_or(0),
-                order: my_order,
+                order: tree_order,
                 cb_order,
                 items,
             });
@@ -3030,11 +3053,15 @@ impl<'a> Layout<'a> {
         if let Some(frame) = frame {
             let anchor = self.next_anchor;
             self.next_anchor += 1;
+            // Its place in paint order: after its ancestors and what
+            // precedes it in the tree.
+            self.order += 1;
             frame.push(Deferred {
                 element: e,
                 anchor,
                 static_x,
                 static_y,
+                order: self.order,
             });
             self.items.push(DisplayItem::Anchor {
                 id: anchor,
@@ -3174,6 +3201,7 @@ impl<'a> Layout<'a> {
             (None, Some(b)) => {
                 let start = self.items.len();
                 self.abs_cb_order = Some(cb_order);
+                self.abs_tree_order = Some(d.order);
                 let measured = self.scoped(|l| l.block(e, cb.width, x, 0., sizing, depth));
                 self.items.truncate(start);
                 cb.y + cb.height - b - mb - measured?.height
@@ -3181,6 +3209,7 @@ impl<'a> Layout<'a> {
             (None, None) => d.static_y + mt,
         };
         self.abs_cb_order = Some(cb_order);
+        self.abs_tree_order = Some(d.order);
         self.block(e, cb.width, x, y, sizing, depth)?;
         Ok(())
     }
@@ -6416,6 +6445,7 @@ pub(crate) fn layout_document_memo<'a>(
         link: None,
         counter_texts: super::counters::compute(document, styled),
         abs_cb_order: None,
+        abs_tree_order: None,
         container_sizes: Default::default(),
         flex_item_cache: Default::default(),
         caching,

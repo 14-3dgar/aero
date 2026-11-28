@@ -1476,6 +1476,28 @@ mod tests {
     }
 
     #[test]
+    fn out_of_flow_layers_paint_in_tree_order_among_equal_z_indexes() {
+        // The overlay comes first in the tree, so the dialog (same z-index,
+        // inside a relative box without one) paints above it, even though
+        // the overlay's containing block (the initial one) is laid out last.
+        let d = parse(b"<style>body{margin:0}</style>\
+            <div style='position:absolute;width:400px;height:300px;background:#000;z-index:10'></div>\
+            <div><div style=position:relative><div style='position:absolute;left:50px;top:50px;width:200px;height:100px;background:#fff;z-index:10'></div></div></div>").unwrap();
+        let list = layout(&d, 400).unwrap();
+        let index = |color: [u8; 4]| {
+            list.items
+                .iter()
+                .position(|i| matches!(i, DisplayItem::Rect { color: c, .. } if *c == color))
+                .unwrap()
+        };
+        assert!(
+            index([0, 0, 0, 255]) < index([255, 255, 255, 255]),
+            "{:?}",
+            list.items
+        );
+    }
+
+    #[test]
     fn pre_wrap_text_wraps_at_spaces_in_shrink_to_fit_boxes() {
         // A centered column flex item shrinks to its container: its
         // pre-wrap text breaks at preserved spaces instead of setting a
