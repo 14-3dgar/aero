@@ -134,6 +134,8 @@ enum Command {
         size: (u32, u32),
     },
     Resize(u32, u32),
+    /// Device pixels per CSS pixel of the frames (zoom times screen scale).
+    Scale(f32),
     Input {
         epoch: u64,
         event: InputEvent,
@@ -196,6 +198,7 @@ impl LivePage {
             client_documents: 0,
             session: None,
             next_frame: 1,
+            scale: 1.,
             stats: Stats::default(),
             probe: std::env::var("AERO_LIVE_PROBE")
                 .ok()
@@ -237,6 +240,12 @@ impl LivePage {
             size,
         });
     }
+    /// Rasterizes frames `scale` device pixels per CSS pixel (page zoom
+    /// times the screen's scale factor); kept across documents.
+    pub fn set_scale(&self, scale: f32) {
+        self.send(Command::Scale(scale));
+    }
+
     pub fn resize(&self, width: u32, height: u32) {
         self.send(Command::Resize(width, height));
     }
@@ -349,8 +358,8 @@ struct Session {
     url: Option<String>,
     viewport: ScriptViewport,
     resources: RenderResources,
-    /// (revision, viewport) of the last paint.
-    painted: Option<(u64, u32, u32, u32)>,
+    /// (revision, viewport, scale) of the last paint.
+    painted: Option<(u64, u32, u32, u32, u32)>,
     last_paint: Option<Instant>,
     /// Render inputs arrived since the last paint.
     inputs_changed: bool,
@@ -411,6 +420,8 @@ struct Driver {
     session: Option<Session>,
     /// Id of the next asynchronous paint.
     next_frame: u64,
+    /// Device pixels per CSS pixel of painted frames.
+    scale: f32,
     /// Frames with lower ids belong to an earlier document.
     accept_from: Arc<AtomicU64>,
     /// The epoch of the document whose frames are accepted.
@@ -579,6 +590,12 @@ impl Driver {
                 Ok(())
             }
             Command::Input { epoch, event } => self.input(epoch, event),
+            Command::Scale(scale) => {
+                if scale.is_finite() && scale > 0. {
+                    self.scale = scale;
+                }
+                Ok(())
+            }
         };
         if let Err(error) = result {
             self.fail(error);
@@ -777,11 +794,13 @@ impl Driver {
             }
         }
         let viewport = session.viewport;
+        let scale = self.scale;
         let key = (
             client.revision(),
             viewport.width,
             viewport.height,
             viewport.scroll_y.to_bits(),
+            scale.to_bits(),
         );
         // A page may ask for a timer centuries away (or NaN): clamp it.
         let mut wait = client.next_delay_ms().map(|ms| {
@@ -801,7 +820,7 @@ impl Driver {
                 let frame_id = self.next_frame;
                 self.next_frame += 1;
                 let started = Instant::now();
-                let frame = client.paint_async(viewport, frame_id)?;
+                let frame = client.paint_async(viewport, frame_id, scale)?;
                 if trace() {
                     eprintln!(
                         "live paint id={frame_id} layout_us={} round_trip_us={}",
@@ -814,6 +833,7 @@ impl Driver {
                     viewport.width,
                     viewport.height,
                     viewport.scroll_y.to_bits(),
+                    scale.to_bits(),
                 ));
                 session.inputs_changed = false;
                 self.outbox.update(&frame.title, |shared| &mut shared.title);

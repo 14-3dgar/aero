@@ -83,8 +83,14 @@ struct Tab {
     navigation: aero::navigation::NavigationLoader,
     document: Option<aero::navigation::DocumentLoad>,
     epoch: u64,
-    /// The web surface's size (CSS px).
+    /// The web surface's size (CSS px: its window size divided by `zoom`).
     viewport: (u32, u32),
+    /// The web surface's size in window pixels.
+    surface: (u32, u32),
+    /// Page zoom (CSS px are `zoom` window pixels), and window pixels per
+    /// screen pixel.
+    zoom: f32,
+    screen_scale: f32,
     failed_epoch: Option<u64>,
     /// Why the current document failed (shown in place of the page).
     failure: Option<String>,
@@ -179,6 +185,7 @@ impl TabFactory {
                     ),
                     opened: None,
                     size: None,
+                    scale: 1.,
                 });
             }
         }
@@ -212,6 +219,9 @@ impl TabFactory {
             document: None,
             epoch: 0,
             viewport,
+            surface: viewport,
+            zoom: 1.,
+            screen_scale: 1.,
             failed_epoch: None,
             failure: None,
             hung: false,
@@ -257,6 +267,8 @@ struct Browser {
     /// Whether a timer will drive the tabs again (a navigation waits for
     /// its response).
     polling: bool,
+    /// Page zoom of each site (host) zoomed away from 100%.
+    zooms: std::collections::HashMap<String, f32>,
     /// The session as last saved.
     saved_session: session::Session,
     /// Pages visited in this profile (address bar suggestions).
@@ -299,6 +311,8 @@ struct LiveShell {
     /// The navigation epoch whose document was sent to the driver.
     opened: Option<u64>,
     size: Option<(u32, u32)>,
+    /// The raster scale sent to the driver.
+    scale: f32,
 }
 #[cfg(not(feature = "script"))]
 enum LiveShell {}
@@ -696,6 +710,14 @@ impl Tab {
         let Page::Live(live) = &mut self.page else {
             unreachable!()
         };
+        let scale = self.zoom * self.screen_scale;
+        if live.scale != scale {
+            live.scale = scale;
+            live.page.set_scale(scale);
+        }
+        let Page::Live(live) = &mut self.page else {
+            unreachable!()
+        };
         let mut navigate = None;
         for event in live.page.take_events() {
             match event {
@@ -914,8 +936,9 @@ impl Tab {
         if content <= height + 1. {
             return None;
         }
-        let thumb = (height * height / content).max(24.).min(height);
-        let top = (scroll / (content - height)).clamp(0., 1.) * (height - thumb);
+        let shown = self.surface.1 as f32;
+        let thumb = (shown * height / content).max(24.).min(shown);
+        let top = (scroll / (content - height)).clamp(0., 1.) * (shown - thumb);
         Some(
             div()
                 .absolute()
@@ -968,7 +991,7 @@ impl Tab {
                 .absolute()
                 .bottom_0()
                 .left_0()
-                .max_w(px(self.viewport.0 as f32 * 0.6))
+                .max_w(px(self.surface.0 as f32 * 0.6))
                 .px_2()
                 .py(px(3.))
                 .bg(rgb(0xf3f5f7))
@@ -1764,6 +1787,9 @@ impl Browser {
             }
             ("t", true, false, true) => self.reopen_tab(window),
             ("f", true, false, false) => self.open_find(window),
+            ("=" | "+", true, false, _) => self.zoom(1),
+            ("-", true, false, _) => self.zoom(-1),
+            ("0", true, false, false) => self.zoom(0),
             ("g", true, false, shift) | ("f3", false, false, shift) => {
                 if let Some(text) = self.find.as_ref().map(|edit| edit.text.clone()) {
                     self.search(text, shift);
@@ -1972,9 +1998,52 @@ impl Browser {
         line_edit_view(field, edit)
     }
 
-    /// The surface point of a window position (CSS px of the viewport).
-    fn surface_point(position: gpui::Point<gpui::Pixels>) -> (f32, f32) {
-        (f32::from(position.x), f32::from(position.y) - PAGE_TOP)
+    /// The page point of a window position (CSS px of the viewport).
+    fn surface_point(&self, position: gpui::Point<gpui::Pixels>) -> (f32, f32) {
+        let zoom = self.tab().zoom;
+        (
+            f32::from(position.x) / zoom,
+            (f32::from(position.y) - PAGE_TOP) / zoom,
+        )
+    }
+
+    /// The zoom of pages at `url`'s host (1 when not zoomed).
+    fn zoom_of(&self, url: &str) -> f32 {
+        zoom_key(url)
+            .and_then(|key| self.zooms.get(&key).copied())
+            .unwrap_or(1.)
+    }
+
+    /// Zooms the shown page's site one step in (1), out (-1) or back to
+    /// 100% (0).
+    fn zoom(&mut self, step: i32) {
+        let tab = self.tab();
+        if matches!(tab.page, Page::Static(_)) {
+            return;
+        }
+        let Some(key) = zoom_key(&tab.shown_url()) else {
+            return;
+        };
+        let current = self.zoom_of(&tab.shown_url());
+        let next = match step {
+            0 => 1.,
+            1 => ZOOM_LEVELS
+                .iter()
+                .copied()
+                .find(|level| *level > current + 0.001)
+                .unwrap_or(current),
+            _ => ZOOM_LEVELS
+                .iter()
+                .rev()
+                .copied()
+                .find(|level| *level < current - 0.001)
+                .unwrap_or(current),
+        };
+        if next == 1. {
+            self.zooms.remove(&key);
+        } else {
+            self.zooms.insert(key, next);
+        }
     }
 
     /// Shown in place of a page that failed to load or whose renderer ended.
@@ -2084,8 +2153,8 @@ impl Browser {
             .cursor(tab.cursor())
             .children(tab.image.as_ref().map(|image| {
                 img(image.clone())
-                    .w(px(tab.viewport.0 as f32))
-                    .h(px(tab.viewport.1 as f32))
+                    .w(px(tab.surface.0 as f32))
+                    .h(px(tab.surface.1 as f32))
             }))
             .children(tab.scroll_thumb())
             .children(tab.status_bubble())
@@ -2107,7 +2176,7 @@ impl Browser {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                        let (x, y) = Self::surface_point(event.position);
+                        let (x, y) = this.surface_point(event.position);
                         let this = this.tab_mut();
                         let Page::Static(page) = &this.page else {
                             return;
@@ -2304,8 +2373,8 @@ mod live_input {
             _ => None,
         }
     }
-    fn point(position: gpui::Point<gpui::Pixels>) -> (f32, f32) {
-        Browser::surface_point(position)
+    fn point(this: &Browser, position: gpui::Point<gpui::Pixels>) -> (f32, f32) {
+        this.surface_point(position)
     }
 
     /// The DOM `key`, `code` and typed text of a GPUI keystroke.
@@ -2391,7 +2460,7 @@ mod live_input {
         let Some(button) = button(event.button) else {
             return;
         };
-        let (x, y) = point(event.position);
+        let (x, y) = point(this, event.position);
         this.live_input(InputEvent::PointerUp {
             x,
             y,
@@ -2407,7 +2476,7 @@ mod live_input {
     ) -> gpui::Stateful<gpui::Div> {
         surface
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
-                let (x, y) = point(event.position);
+                let (x, y) = point(this, event.position);
                 this.live_input(InputEvent::PointerMove {
                     x,
                     y,
@@ -2425,7 +2494,7 @@ mod live_input {
                     let Some(button) = button(event.button) else {
                         return;
                     };
-                    let (x, y) = point(event.position);
+                    let (x, y) = point(this, event.position);
                     this.live_input(InputEvent::PointerDown {
                         x,
                         y,
@@ -2442,14 +2511,23 @@ mod live_input {
             .on_mouse_up_out(MouseButton::Left, cx.listener(pointer_up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(pointer_up))
             .on_mouse_up_out(MouseButton::Right, cx.listener(pointer_up))
-            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, _| {
-                let (x, y) = point(event.position);
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                if event.modifiers.control {
+                    let dy = f32::from(event.delta.pixel_delta(px(40.)).y);
+                    if dy != 0. {
+                        this.zoom(if dy > 0. { 1 } else { -1 });
+                        cx.notify();
+                    }
+                    return;
+                }
+                let (x, y) = point(this, event.position);
                 let delta = event.delta.pixel_delta(px(40.));
+                let zoom = this.tab().zoom;
                 this.live_input(InputEvent::Wheel {
                     x,
                     y,
-                    dx: -f32::from(delta.x),
-                    dy: -f32::from(delta.y),
+                    dx: -f32::from(delta.x) / zoom,
+                    dy: -f32::from(delta.y) / zoom,
                     modifiers: modifiers(event.modifiers),
                 });
             }))
@@ -2497,12 +2575,28 @@ mod live_input {
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = window.viewport_size();
-        let viewport = (
+        let surface = (
             f32::from(bounds.width).clamp(64., 4096.) as u32,
             (f32::from(bounds.height) - PAGE_TOP).clamp(1., 4096.) as u32,
         );
-        for tab in &mut self.tabs {
-            tab.viewport = viewport;
+        let screen_scale = window.scale_factor();
+        let zooms: Vec<f32> = self
+            .tabs
+            .iter()
+            .map(|tab| match tab.page {
+                Page::Static(_) => 1.,
+                #[cfg(feature = "script")]
+                Page::Live(_) => self.zoom_of(&tab.shown_url()),
+            })
+            .collect();
+        for (tab, zoom) in self.tabs.iter_mut().zip(zooms) {
+            tab.surface = surface;
+            tab.zoom = zoom;
+            tab.screen_scale = screen_scale;
+            tab.viewport = (
+                ((surface.0 as f32 / zoom).round() as u32).clamp(64, 4096),
+                ((surface.1 as f32 / zoom).round() as u32).clamp(1, 4096),
+            );
         }
         self.drive_tabs(cx);
         // Dialogs of pages that are gone answer Cancel.
@@ -2551,6 +2645,23 @@ impl Render for Browser {
         let find = self.find_bar(window, cx);
         let dialog = self.dialog_view(window, cx);
         let start = self.new_tab_page(cx);
+        let zoom = self.tab().zoom;
+        let zoom_badge = (zoom != 1.).then(|| {
+            div()
+                .id("zoom")
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .text_sm()
+                .text_color(rgb(0x4a5563))
+                .cursor_pointer()
+                .hover(|badge| badge.bg(rgb(0xeef2f7)))
+                .child(format!("{}%", (zoom * 100.).round()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.zoom(0);
+                    cx.notify();
+                }))
+        });
         let surface = self
             .web_surface(cx)
             .children(start)
@@ -2622,11 +2733,26 @@ impl Render for Browser {
                         })),
                     )
                     .child(div().w(px(6.)))
-                    .child(address),
+                    .child(address)
+                    .children(zoom_badge),
             )
             .child(surface)
             .children(suggestions)
     }
+}
+
+/// Page zoom steps (Ctrl +/-).
+const ZOOM_LEVELS: [f32; 13] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5, 3.,
+];
+
+/// What zoom levels are kept by: the URL's host (sites keep their zoom).
+fn zoom_key(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    Some(
+        url.host_str()
+            .map_or_else(|| url.scheme().to_owned(), str::to_owned),
+    )
 }
 
 /// A local document argument: a path, a path followed by `?query` or
@@ -2794,6 +2920,7 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                         find_focus: cx.focus_handle(),
                         polling: false,
                         saved_session: session::Session::default(),
+                        zooms: std::collections::HashMap::new(),
                         dialogs: Vec::new(),
                         shown_dialog: None,
                         dialog_edit: address::LineEdit::default(),

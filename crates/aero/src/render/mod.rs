@@ -513,6 +513,214 @@ impl DisplayList {
             .map(|fragment| fragment.metrics.content_box())
     }
 
+    /// A paint-only copy drawn `scale` times larger (page zoom and device
+    /// pixels): every length, font size and offset is multiplied, so the
+    /// rasterizer draws text and edges sharply at the larger size.
+    pub fn scaled(&self, scale: f32) -> DisplayList {
+        let s = scale;
+        let rect = |r: Rect| Rect {
+            x: r.x * s,
+            y: r.y * s,
+            width: r.width * s,
+            height: r.height * s,
+        };
+        let radii = |r: [(f32, f32); 4]| r.map(|(x, y)| (x * s, y * s));
+        let pair = |(x, y): (f32, f32)| (x * s, y * s);
+        let items = self
+            .items
+            .iter()
+            .map(|item| match item.clone() {
+                DisplayItem::Rect { rect: r, color } => DisplayItem::Rect {
+                    rect: rect(r),
+                    color,
+                },
+                DisplayItem::Text {
+                    node,
+                    x,
+                    baseline,
+                    text,
+                    size,
+                    face,
+                    color,
+                    href,
+                    letter_spacing,
+                } => DisplayItem::Text {
+                    node,
+                    x: x * s,
+                    baseline: baseline * s,
+                    text,
+                    size: size * s,
+                    face,
+                    color,
+                    href,
+                    letter_spacing: letter_spacing * s,
+                },
+                DisplayItem::PushClip { rect: r } => DisplayItem::PushClip { rect: rect(r) },
+                DisplayItem::PushTransform {
+                    matrix: [a, b, c, d, e, f],
+                } => {
+                    // S · M · S⁻¹: the linear part is unchanged.
+                    DisplayItem::PushTransform {
+                        matrix: [a, b, c, d, e * s, f * s],
+                    }
+                }
+                DisplayItem::PushFilter { filters } => DisplayItem::PushFilter {
+                    filters: filters
+                        .into_iter()
+                        .map(|filter| match filter {
+                            FilterOp::Blur(radius) => FilterOp::Blur(radius * s),
+                            FilterOp::DropShadow {
+                                dx,
+                                dy,
+                                blur,
+                                color,
+                            } => FilterOp::DropShadow {
+                                dx: dx * s,
+                                dy: dy * s,
+                                blur: blur * s,
+                                color,
+                            },
+                            other => other,
+                        })
+                        .collect(),
+                },
+                DisplayItem::Quad {
+                    rect: r,
+                    points,
+                    color,
+                } => DisplayItem::Quad {
+                    rect: rect(r),
+                    points: points.map(pair),
+                    color,
+                },
+                DisplayItem::RoundedRect {
+                    rect: r,
+                    radii: corners,
+                    color,
+                } => DisplayItem::RoundedRect {
+                    rect: rect(r),
+                    radii: radii(corners),
+                    color,
+                },
+                DisplayItem::RoundedBorder {
+                    outer,
+                    outer_radii,
+                    inner,
+                    inner_radii,
+                    color,
+                } => DisplayItem::RoundedBorder {
+                    outer: rect(outer),
+                    outer_radii: radii(outer_radii),
+                    inner: rect(inner),
+                    inner_radii: radii(inner_radii),
+                    color,
+                },
+                DisplayItem::BoxShadow {
+                    rect: r,
+                    radii: corners,
+                    offset,
+                    blur,
+                    spread,
+                    color,
+                    inset,
+                } => DisplayItem::BoxShadow {
+                    rect: rect(r),
+                    radii: radii(corners),
+                    offset: pair(offset),
+                    blur: blur * s,
+                    spread: spread * s,
+                    color,
+                    inset,
+                },
+                DisplayItem::PushSticky { sticky, container } => DisplayItem::PushSticky {
+                    sticky: StickyBox {
+                        rect: rect(sticky.rect),
+                        margin: sticky.margin.map(|m| m * s),
+                        top: sticky.top.map(|v| v * s),
+                        bottom: sticky.bottom.map(|v| v * s),
+                        min_x: sticky.min_x.map(|v| v * s),
+                        max_x: sticky.max_x.map(|v| v * s),
+                    },
+                    container: container.map(rect),
+                },
+                DisplayItem::Anchor { id, x, y } => DisplayItem::Anchor {
+                    id,
+                    x: x * s,
+                    y: y * s,
+                },
+                DisplayItem::HitRegion { rect: r, node } => DisplayItem::HitRegion {
+                    rect: rect(r),
+                    node,
+                },
+                DisplayItem::Image { rect: r, image } => DisplayItem::Image {
+                    rect: rect(r),
+                    image,
+                },
+                DisplayItem::MaskedColor {
+                    rect: r,
+                    image,
+                    origin,
+                    tile,
+                    repeat,
+                    color,
+                } => DisplayItem::MaskedColor {
+                    rect: rect(r),
+                    image,
+                    origin: pair(origin),
+                    tile: pair(tile),
+                    repeat,
+                    color,
+                },
+                DisplayItem::BackgroundImage {
+                    rect: r,
+                    radii: corners,
+                    image,
+                    origin,
+                    tile,
+                    repeat,
+                } => DisplayItem::BackgroundImage {
+                    rect: rect(r),
+                    radii: radii(corners),
+                    image,
+                    origin: pair(origin),
+                    tile: pair(tile),
+                    repeat,
+                },
+                DisplayItem::LinearGradient {
+                    rect: r,
+                    radii: corners,
+                    direction,
+                    stops,
+                    repeating,
+                } => DisplayItem::LinearGradient {
+                    rect: rect(r),
+                    radii: corners.map(|(x, y)| (x * s, y * s)),
+                    direction,
+                    stops,
+                    repeating,
+                },
+                other @ (DisplayItem::BoxFragment { .. }
+                | DisplayItem::PopClip
+                | DisplayItem::PushOpacity { .. }
+                | DisplayItem::PopOpacity
+                | DisplayItem::PopTransform
+                | DisplayItem::PopFilter
+                | DisplayItem::PopSticky
+                | DisplayItem::PushFixed
+                | DisplayItem::PushScroll { .. }
+                | DisplayItem::PopScroll
+                | DisplayItem::Group { .. }) => other,
+            })
+            .collect();
+        DisplayList {
+            items,
+            boxes: Vec::new(),
+            content_height: self.content_height * s,
+            width: (self.width as f32 * s).round() as u32,
+            images: self.images.clone(),
+        }
+    }
+
     /// A paint-only copy (no box metrics), sharing the decoded images.
     pub fn paint_copy(&self) -> DisplayList {
         DisplayList {
@@ -836,6 +1044,52 @@ pub use raster::{image_rows, rasterize, rasterize_scrolled, rerasterize_rows};
 mod tests {
     use super::*;
     use crate::parser::parse;
+
+    #[test]
+    fn scaled_lists_paint_the_same_page_larger() {
+        let html = br#"<body style="margin:0"><div style="margin:10px;width:40px;height:20px;background:#f00;border-radius:4px"></div><p style="font-size:16px;margin:0 10px">Hi</p>"#;
+        let list = layout(&parse(html).unwrap(), 200).unwrap();
+        let scaled = list.scaled(2.);
+        assert_eq!(scaled.width, 400);
+        assert_eq!(scaled.content_height, list.content_height * 2.);
+        let rounded = |list: &DisplayList| {
+            list.items.iter().find_map(|item| match item {
+                DisplayItem::RoundedRect { rect, radii, .. } => Some((*rect, radii[0])),
+                _ => None,
+            })
+        };
+        let ((rect, radius), (big, big_radius)) =
+            (rounded(&list).unwrap(), rounded(&scaled).unwrap());
+        assert_eq!(
+            (big.x, big.y, big.width, big.height, big_radius),
+            (
+                rect.x * 2.,
+                rect.y * 2.,
+                rect.width * 2.,
+                rect.height * 2.,
+                (radius.0 * 2., radius.1 * 2.)
+            )
+        );
+        let (one, two) = (texts(&list), texts(&scaled));
+        assert_eq!(two[0].0, "Hi");
+        assert_eq!(
+            (two[0].1, two[0].2, two[0].3),
+            (one[0].1 * 2., one[0].2 * 2., one[0].3 * 2.)
+        );
+        // The red box covers four times the pixels.
+        let red = |image: &image::RgbaImage| {
+            image
+                .pixels()
+                .filter(|p| p.0[0] > 200 && p.0[1] < 50)
+                .count()
+        };
+        let small = red(&rasterize(&list, 60, 0.).unwrap());
+        let large = red(&rasterize(&scaled, 120, 0.).unwrap());
+        assert!(
+            (large as f32 / small as f32 - 4.).abs() < 0.2,
+            "{small} {large}"
+        );
+    }
     fn strings(list: &DisplayList) -> Vec<&str> {
         list.items
             .iter()

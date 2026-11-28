@@ -74,7 +74,7 @@ fn async_paints_arrive_on_the_sink_and_pointer_input_hits_the_painted_layout() {
     let delay = client.next_delay_ms().expect("a scheduled timer");
     assert!((0. ..=40.).contains(&delay), "{delay}");
 
-    let queued = client.paint_async(viewport(), 7).unwrap();
+    let queued = client.paint_async(viewport(), 7, 1.).unwrap();
     assert!(queued.missing.is_empty());
     let frame = frames.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!((frame.frame_id, frame.width, frame.height), (7, 200, 100));
@@ -102,7 +102,7 @@ fn async_paints_arrive_on_the_sink_and_pointer_input_hits_the_painted_layout() {
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     }
     assert!(client.take_navigation().is_none());
-    client.paint_async(viewport(), 8).unwrap();
+    client.paint_async(viewport(), 8, 1.).unwrap();
     let frame = frames.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(frame.frame_id, 8);
     assert_eq!(pixel(&frame, 40, 30), [200, 0, 0]);

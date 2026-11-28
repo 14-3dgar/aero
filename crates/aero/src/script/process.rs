@@ -66,6 +66,11 @@ pub enum Command {
         /// still queued when a newer paint arrives are skipped.
         #[serde(default)]
         frame_id: u64,
+        /// Device pixels per CSS pixel of the frame (page zoom times the
+        /// screen's scale): only the raster is larger; layout, scroll
+        /// offsets and the reply stay in CSS pixels.
+        #[serde(default = "unit_scale")]
+        scale: f32,
     },
     Click {
         target: ClickTarget,
@@ -427,11 +432,51 @@ impl Write for MessageWriter {
 
 struct RasterJob {
     frame_id: u64,
+    /// The list, offsets and viewport as rasterized: already multiplied by
+    /// `scale`.
     list: crate::render::DisplayList,
     offsets: crate::render::ScrollOffsets,
     viewport: super::ScriptViewport,
+    scale: f32,
     revision: u64,
     layout_us: u64,
+}
+
+fn unit_scale() -> f32 {
+    1.
+}
+
+/// The largest raster scale at which `viewport` still fits the rasterizer
+/// (4096 px each way), at most `scale`, at least 1.
+fn fitting_scale(viewport: super::ScriptViewport, width: u32, scale: f32) -> f32 {
+    let largest = 4096. / (width.max(viewport.height).max(1) as f32);
+    scale.min(largest).clamp(1f32.min(largest), 8.)
+}
+
+/// `list`, `offsets` and `viewport` multiplied by `scale` for rasterizing.
+fn scale_frame(
+    list: crate::render::DisplayList,
+    offsets: crate::render::ScrollOffsets,
+    viewport: super::ScriptViewport,
+    scale: f32,
+) -> (
+    crate::render::DisplayList,
+    crate::render::ScrollOffsets,
+    super::ScriptViewport,
+) {
+    if scale == 1. {
+        return (list, offsets, viewport);
+    }
+    let offsets = offsets
+        .into_iter()
+        .map(|(node, (x, y))| (node, (x * scale, y * scale)))
+        .collect();
+    let viewport = super::ScriptViewport {
+        width: (viewport.width as f32 * scale).round() as u32,
+        height: (viewport.height as f32 * scale).round() as u32,
+        scroll_y: viewport.scroll_y * scale,
+    };
+    (list.scaled(scale), offsets, viewport)
 }
 
 /// How often the raster thread looks for new video pictures while one plays.
@@ -609,8 +654,8 @@ fn raster_job(
             revision: job.revision,
             width,
             height,
-            scroll_y: job.viewport.scroll_y,
-            content_height: job.list.content_height,
+            scroll_y: job.viewport.scroll_y / job.scale,
+            content_height: job.list.content_height / job.scale,
             display_items: job.list.items.len(),
             bytes: pixels.len(),
             layout_us: job.layout_us,
@@ -648,7 +693,7 @@ fn page_state() -> PageState {
 struct LastPaint {
     revision: u64,
     pictures: u64,
-    viewport: (u32, u32, u32),
+    viewport: (u32, u32, u32, u32),
     width: u32,
     content_height: f32,
     display_items: usize,
@@ -660,14 +705,22 @@ thread_local! { static LAST_PAINT: Cell<Option<LastPaint>> = const { Cell::new(N
 fn paint(
     viewport: super::ScriptViewport,
     frame_id: u64,
+    scale: f32,
     rasterizer: Option<&Rasterizer>,
 ) -> Result<(Reply, Vec<u8>)> {
+    anyhow::ensure!(scale.is_finite() && scale > 0., "invalid paint scale");
+    let key = (
+        viewport.width,
+        viewport.height,
+        viewport.scroll_y.to_bits(),
+        scale.to_bits(),
+    );
     // Only video pictures changed since the last frame: no layout, the
     // raster thread updates the rows they cover.
     if let Some(rasterizer) = rasterizer.filter(|_| frame_id != 0)
         && let Some(last) = LAST_PAINT.with(Cell::get)
         && last.revision == super::host::revision()
-        && last.viewport == (viewport.width, viewport.height, viewport.scroll_y.to_bits())
+        && last.viewport == key
         && last.pictures != crate::media::generation()
     {
         let pictures = crate::media::generation();
@@ -718,25 +771,31 @@ fn paint(
             last.set(Some(LastPaint {
                 revision: super::host::revision(),
                 pictures: crate::media::generation(),
-                viewport: (viewport.width, viewport.height, viewport.scroll_y.to_bits()),
+                viewport: key,
                 width: list.width,
                 content_height: list.content_height,
                 display_items: list.items.len(),
             }))
         });
+        let scale = fitting_scale(viewport, list.width, scale);
+        let (list, offsets, viewport) = scale_frame(list, offsets, viewport, scale);
         rasterizer.submit(Job::Full(RasterJob {
             frame_id,
             list,
             offsets,
             viewport,
+            scale,
             revision,
             layout_us,
         }));
         return Ok((reply, Vec::new()));
     }
     let start = std::time::Instant::now();
-    let image =
-        crate::render::rasterize_scrolled(&list, viewport.height, viewport.scroll_y, &offsets)?;
+    let content_height = list.content_height;
+    let display_items = list.items.len();
+    let scale = fitting_scale(viewport, list.width, scale);
+    let (list, offsets, scaled) = scale_frame(list, offsets, viewport, scale);
+    let image = crate::render::rasterize_scrolled(&list, scaled.height, scaled.scroll_y, &offsets)?;
     let raster_us = start.elapsed().as_micros() as u64;
     let (width, height) = image.dimensions();
     let pixels = image.into_raw();
@@ -748,8 +807,8 @@ fn paint(
             width,
             height,
             scroll_y: viewport.scroll_y,
-            content_height: list.content_height,
-            display_items: list.items.len(),
+            content_height,
+            display_items,
             missing,
             bytes: pixels.len(),
             layout_us,
@@ -1057,9 +1116,13 @@ fn serve_with(
                                 }),
                         )?;
                     }
-                    Command::Paint { viewport, frame_id } => match viewport
+                    Command::Paint {
+                        viewport,
+                        frame_id,
+                        scale,
+                    } => match viewport
                         .validate()
-                        .and_then(|()| paint(viewport, frame_id, rasterizer))
+                        .and_then(|()| paint(viewport, frame_id, scale, rasterizer))
                     {
                         Ok((reply, pixels)) => respond_with(output, id, Ok(reply), &pixels)?,
                         Err(error) => respond(output, id, Err(error))?,

@@ -552,6 +552,7 @@ impl ScriptClient {
             Command::Paint {
                 viewport,
                 frame_id: 0,
+                scale: 1.,
             },
             None,
         )? {
@@ -604,10 +605,18 @@ impl ScriptClient {
         &mut self,
         viewport: super::ScriptViewport,
         frame_id: u64,
+        scale: f32,
     ) -> Result<QueuedPaint> {
         viewport.validate()?;
         anyhow::ensure!(frame_id != 0, "asynchronous paints need a frame id");
-        match self.exchange(Command::Paint { viewport, frame_id }, None)? {
+        match self.exchange(
+            Command::Paint {
+                viewport,
+                frame_id,
+                scale,
+            },
+            None,
+        )? {
             (
                 Reply::Painted {
                     revision,
