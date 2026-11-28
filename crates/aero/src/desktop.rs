@@ -20,6 +20,7 @@ use std::{
 
 mod address;
 mod history;
+mod session;
 
 const TAB_STRIP: f32 = 34.;
 const TOOLBAR: f32 = 44.;
@@ -109,6 +110,8 @@ struct Tab {
     shown: Option<Shown>,
     /// A message shown for a while over the page (a finished download).
     notice: Option<(String, std::time::Instant)>,
+    /// A restored tab not loaded yet: it loads `location` when first shown.
+    deferred: bool,
     page: Page,
 }
 
@@ -222,6 +225,7 @@ impl TabFactory {
             recorded: None,
             shown: None,
             notice: None,
+            deferred: false,
             page: self.page(),
         }
     }
@@ -253,6 +257,8 @@ struct Browser {
     /// Whether a timer will drive the tabs again (a navigation waits for
     /// its response).
     polling: bool,
+    /// The session as last saved.
+    saved_session: session::Session,
     /// Pages visited in this profile (address bar suggestions).
     history: history::History,
     /// History entries (URL, title) matching the typed address, and the one
@@ -1016,6 +1022,45 @@ impl Browser {
         self.insert_tab(tab, select);
     }
 
+    /// Loads the shown tab if it was restored without loading.
+    fn load_deferred(&mut self) {
+        let tab = self.tab_mut();
+        if std::mem::take(&mut tab.deferred) {
+            let location = std::mem::replace(&mut tab.location, Location::Blank);
+            if let Err(error) = tab.navigate(location, false) {
+                tab.status = format!("Navigation refused: {error:#}");
+            }
+        }
+    }
+
+    /// The open web tabs, as saved for the next start.
+    fn session(&self) -> session::Session {
+        let mut saved = session::Session::default();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if !matches!(tab.location, Location::Web(_)) {
+                continue;
+            }
+            if index <= self.active {
+                saved.active = saved.tabs.len();
+            }
+            saved.tabs.push(if tab.deferred {
+                tab.location.label()
+            } else {
+                tab.shown_url()
+            });
+        }
+        saved
+    }
+
+    /// Adds a tab at the end that loads `location` when first shown.
+    fn add_deferred_tab(&mut self, location: Location, root: PathBuf) {
+        self.next_id += 1;
+        let viewport = self.tabs.first().map_or((1000, 680), |tab| tab.viewport);
+        let mut tab = self.factory.tab(self.next_id, location, root, viewport);
+        tab.deferred = true;
+        self.tabs.push(tab);
+    }
+
     fn insert_tab(&mut self, tab: Tab, select: bool) {
         let at = if self.tabs.is_empty() {
             0
@@ -1067,6 +1112,7 @@ impl Browser {
             self.close_find(window);
             self.active = index;
             self.address = None;
+            self.load_deferred();
             if self.tab().location == Location::Blank {
                 self.edit_address(window);
             } else {
@@ -1506,6 +1552,65 @@ impl Browser {
                                 })
                                 .child(button("dialog-ok", "OK", true).on_click(on_ok)),
                         ),
+                ),
+        )
+    }
+
+    /// A new tab's page: the most visited sites.
+    fn new_tab_page(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.tab().location != Location::Blank {
+            return None;
+        }
+        let sites = self.history.top(8);
+        let rows = sites.into_iter().enumerate().map(|(index, entry)| {
+            let url = entry.url.clone();
+            let host = url::Url::parse(&url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_else(|| url.clone());
+            div()
+                .id(("top-site", index))
+                .px_3()
+                .py_2()
+                .rounded(px(6.))
+                .flex()
+                .flex_col()
+                .cursor_pointer()
+                .hover(|row| row.bg(rgb(0xeef2f7)))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(if entry.title.is_empty() {
+                            host.clone()
+                        } else {
+                            entry.title.clone()
+                        }),
+                )
+                .child(div().text_xs().text_color(rgb(0x6b7684)).child(host))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_address(window);
+                    this.tab_mut().open_address(&url);
+                    cx.notify();
+                }))
+        });
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgb(0xffffff))
+                .flex()
+                .justify_center()
+                .pt(px(80.))
+                .child(
+                    div()
+                        .w(px(520.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().pb_2().text_color(rgb(0x4a5563)).child("Most visited"))
+                        .children(rows),
                 ),
         )
     }
@@ -2445,7 +2550,17 @@ impl Render for Browser {
         let suggestions = self.suggestion_list(cx);
         let find = self.find_bar(window, cx);
         let dialog = self.dialog_view(window, cx);
-        let surface = self.web_surface(cx).children(find).children(dialog);
+        let start = self.new_tab_page(cx);
+        let surface = self
+            .web_surface(cx)
+            .children(start)
+            .children(find)
+            .children(dialog);
+        let session = self.session();
+        if session != self.saved_session {
+            session.save();
+            self.saved_session = session;
+        }
         let address = self.address_bar(window, cx);
         let button = |id: &'static str, label: &'static str, enabled: bool| {
             div()
@@ -2536,25 +2651,48 @@ fn local_document(text: &str) -> Result<(PathBuf, String)> {
 
 /// Opens the browser window. `benchmark` runs scripted pages with the
 /// benchmark resource limits (local workloads such as Speedometer).
-pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
+pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()> {
     anyhow::ensure!(
         !scripts || cfg!(feature = "script"),
         "rebuild with --features 'desktop script' to enable scripting"
     );
     let executable = std::env::current_exe()?.canonicalize()?;
-    let text = input.to_string_lossy().into_owned();
-    let (location, root) = if aero::net::is_network_url(&text) {
-        (Location::Web(text), std::env::current_dir()?)
-    } else {
-        let (path, suffix) = local_document(&text)?;
-        let path = path
-            .canonicalize()
-            .map_err(|error| anyhow::anyhow!("open {}: {error}", path.display()))?;
-        let root = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("document has no parent"))?
-            .to_path_buf();
-        (Location::File(path, suffix), root)
+    // The tabs to open, and the shown one: the page asked for, else the
+    // last session's tabs, else a new tab.
+    let directory = std::env::current_dir()?;
+    let (start_tabs, start_active) = match input {
+        Some(input) => {
+            let text = input.to_string_lossy().into_owned();
+            let start = if aero::net::is_network_url(&text) {
+                (Location::Web(text), directory)
+            } else {
+                let (path, suffix) = local_document(&text)?;
+                let path = path
+                    .canonicalize()
+                    .map_err(|error| anyhow::anyhow!("open {}: {error}", path.display()))?;
+                let root = path
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("document has no parent"))?
+                    .to_path_buf();
+                (Location::File(path, suffix), root)
+            };
+            (vec![start], 0)
+        }
+        None => {
+            let saved = session::Session::load();
+            let tabs: Vec<(Location, PathBuf)> = saved
+                .tabs
+                .into_iter()
+                .filter(|url| aero::net::is_network_url(url))
+                .map(|url| (Location::Web(url), directory.clone()))
+                .collect();
+            if tabs.is_empty() {
+                (vec![(Location::Blank, directory)], 0)
+            } else {
+                let active = saved.active.min(tabs.len() - 1);
+                (tabs, active)
+            }
+        }
     };
     let fetcher = Arc::new(aero::net::Fetcher::with_cookies(Arc::new(
         aero::profile::cookie_jar(),
@@ -2577,7 +2715,7 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
             let _ = wake.try_send(());
         }),
     };
-    let mut start = Some((factory, location, root));
+    let mut start = Some((factory, start_tabs, start_active));
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.), px(800.)), cx);
         cx.open_window(
@@ -2586,7 +2724,7 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                 ..Default::default()
             },
             |window, cx| {
-                let (factory, location, root) = start.take().expect("one window");
+                let (factory, start_tabs, start_active) = start.take().expect("one window");
                 let browser = cx.new(|cx| {
                     cx.spawn(async move |this, cx| {
                         // Events (navigations, failures) are acted on here,
@@ -2655,6 +2793,7 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         find: None,
                         find_focus: cx.focus_handle(),
                         polling: false,
+                        saved_session: session::Session::default(),
                         dialogs: Vec::new(),
                         shown_dialog: None,
                         dialog_edit: address::LineEdit::default(),
@@ -2663,7 +2802,15 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         suggestions: Vec::new(),
                         suggestion: None,
                     };
-                    browser.add_tab(location, Some(root), true);
+                    // Only the shown tab loads now; the others when shown.
+                    for (index, (location, root)) in start_tabs.into_iter().enumerate() {
+                        if index == start_active {
+                            browser.add_tab(location, Some(root), true);
+                        } else {
+                            browser.add_deferred_tab(location, root);
+                        }
+                    }
+                    browser.saved_session = browser.session();
                     browser
                 });
                 let focus = browser.read(cx).focus.clone();

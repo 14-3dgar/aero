@@ -16,7 +16,8 @@ mod desktop;
 #[derive(Parser)]
 #[command(name = "aero", about = "Aero experimental web engine")]
 struct Args {
-    /// Without a command, desktop builds open the bundled start page.
+    /// Without a command, desktop builds open the browser with the last
+    /// session's tabs.
     #[command(subcommand)]
     command: Option<Action>,
 }
@@ -26,7 +27,8 @@ enum Action {
     /// Open a local document or http(s) URL in the GPUI desktop shell.
     #[cfg(feature = "desktop")]
     Open {
-        input: PathBuf,
+        /// The page to open; without one the last session's tabs come back.
+        input: Option<PathBuf>,
         /// Run pages without JavaScript (scripts run by default in builds with
         /// the script feature).
         #[arg(long)]
@@ -129,23 +131,17 @@ fn load_document(input: &Path) -> Result<(Vec<u8>, Option<String>, Source)> {
     ))
 }
 
-/// Start page opened by `aero` with no command (the repo fixture, resolved
-/// at build time; missing when the binary is moved out of the checkout).
-#[cfg(feature = "desktop")]
-const START_PAGE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/html/flex-start-page.html"
-);
-
 fn main() -> Result<()> {
     let Some(command) = Args::parse().command else {
+        // The browser, with the last session's tabs.
         #[cfg(feature = "desktop")]
-        if Path::new(START_PAGE).is_file() {
-            return desktop::open(START_PAGE.into(), cfg!(feature = "script"), false);
+        return desktop::open(None, cfg!(feature = "script"), false);
+        #[cfg(not(feature = "desktop"))]
+        {
+            use clap::CommandFactory;
+            Args::command().print_help()?;
+            return Ok(());
         }
-        use clap::CommandFactory;
-        Args::command().print_help()?;
-        return Ok(());
     };
     match command {
         #[cfg(feature = "desktop")]

@@ -194,6 +194,26 @@ impl History {
         }
     }
 
+    /// The `limit` most visited pages (recent visits count more).
+    pub(super) fn top(&self, limit: usize) -> Vec<&Entry> {
+        let now = now();
+        let mut pages: Vec<(f64, &Entry)> = self
+            .entries
+            .values()
+            .filter(|entry| entry.visits > 0)
+            .map(|entry| {
+                let days = now.saturating_sub(entry.last) as f64 / 86_400.;
+                (f64::from(entry.visits) / (1. + days / 7.), entry)
+            })
+            .collect();
+        pages.sort_by(|a, b| b.0.total_cmp(&a.0));
+        pages
+            .into_iter()
+            .take(limit)
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
     /// Up to `limit` pages matching what was typed (every word in the URL
     /// or title, case-insensitive), most visited and recent first; pages
     /// whose host starts with the text first of all.
