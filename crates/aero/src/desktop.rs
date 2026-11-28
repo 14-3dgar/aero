@@ -20,8 +20,14 @@ use std::{
 
 mod address;
 
-const TOOLBAR: f32 = 52.;
-const STATUS_LINE: f32 = 28.;
+const TAB_STRIP: f32 = 34.;
+const TOOLBAR: f32 = 44.;
+const STATUS_LINE: f32 = 24.;
+/// Where the web surface starts in the window.
+const PAGE_TOP: f32 = TAB_STRIP + TOOLBAR;
+
+/// The document of a new tab.
+const BLANK_PAGE: &str = "<!doctype html><title>New Tab</title>";
 
 /// What a browser tab shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +37,8 @@ enum Location {
     File(PathBuf, String),
     /// An `http(s):` URL, fetched in this process (`aero::net`).
     Web(String),
+    /// A new tab's empty page (about:blank).
+    Blank,
 }
 
 /// The `file:` URL of a local document, with its query and fragment.
@@ -43,6 +51,7 @@ impl Location {
         match self {
             Location::File(path, suffix) => format!("file://{}{suffix}", path.display()),
             Location::Web(url) => web_url(url),
+            Location::Blank => "about:blank".into(),
         }
     }
 }
@@ -54,7 +63,11 @@ fn web_url(location: &str) -> String {
         .map_or_else(|| location.to_owned(), |request| request.url)
 }
 
-struct Browser {
+/// One page of the window: its session history and its renderer.
+struct Tab {
+    /// Identifies the tab across reorders and closes (element ids, frames
+    /// that arrive after the tab moved).
+    id: u64,
     executable: PathBuf,
     root: PathBuf,
     location: Location,
@@ -84,12 +97,109 @@ struct Browser {
     page_url: Option<String>,
     /// Scroll offset and document height of the presented frame.
     presented: (f32, f32),
+    page: Page,
+}
+
+/// What a tab asks of the window.
+enum TabRequest {
+    /// Put text the user copied on the clipboard.
+    Copy(String),
+    /// Open a new tab for a URL the page opened.
+    Open { url: String, background: bool },
+}
+
+/// What every new tab shares: the network, storage and renderer settings.
+struct TabFactory {
+    executable: PathBuf,
+    fetcher: Arc<aero::net::Fetcher>,
+    storage: Arc<aero::storage::WebStorage>,
+    resource_pool: aero::resources::ThreadedResourcePool,
+    scripts: bool,
+    benchmark: bool,
+    /// Wakes the window when a live page has a frame or an event.
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl TabFactory {
+    fn page(&self) -> Page {
+        if self.scripts {
+            #[cfg(feature = "script")]
+            {
+                let wake = Arc::clone(&self.wake);
+                return Page::Live(LiveShell {
+                    page: aero::live::LivePage::spawn(
+                        self.executable.clone(),
+                        aero::live::LiveOptions {
+                            benchmark: self.benchmark,
+                        },
+                        self.resource_pool.clone(),
+                        Arc::new(move || wake()),
+                    ),
+                    opened: None,
+                    size: None,
+                });
+            }
+        }
+        Page::Static(StaticPage {
+            renderer: Arc::new(Mutex::new(None)),
+            resource_pool: self.resource_pool.clone(),
+            clock: std::time::Instant::now(),
+            scroll: 0.,
+            requested: None,
+            pending: false,
+            loading_resources: false,
+            list: None,
+            presented_scroll: 0.,
+            content_height: 0.,
+        })
+    }
+
+    /// A tab showing `location` (not navigated yet: epoch 0).
+    fn tab(&self, id: u64, location: Location, root: PathBuf, viewport: (u32, u32)) -> Tab {
+        Tab {
+            id,
+            executable: self.executable.clone(),
+            root,
+            location,
+            history: Vec::new(),
+            forward: Vec::new(),
+            fetcher: Arc::clone(&self.fetcher),
+            storage: Arc::clone(&self.storage),
+            navigation: aero::navigation::NavigationLoader::http(Arc::clone(&self.fetcher)),
+            document: None,
+            epoch: 0,
+            viewport,
+            failed_epoch: None,
+            failure: None,
+            hung: false,
+            image: None,
+            retired: Vec::new(),
+            status: String::new(),
+            title: String::new(),
+            page_url: None,
+            presented: (0., 0.),
+            page: self.page(),
+        }
+    }
+}
+
+/// The window: a tab strip, the toolbar of the shown tab, its page and a
+/// status line.
+struct Browser {
+    tabs: Vec<Tab>,
+    /// The shown tab.
+    active: usize,
+    /// Addresses of closed tabs, most recent last (Ctrl+Shift+T).
+    closed: Vec<(String, PathBuf)>,
+    next_id: u64,
+    factory: TabFactory,
+    /// Images of closed tabs, released at the next render.
+    retired: Vec<Arc<RenderImage>>,
     /// Keyboard focus of the web surface.
     focus: FocusHandle,
     address_focus: FocusHandle,
     /// The address being typed, while the address bar has focus.
     address: Option<address::LineEdit>,
-    page: Page,
 }
 
 enum Page {
@@ -130,7 +240,7 @@ struct FrameUpdate {
     loading_resources: bool,
 }
 
-impl Browser {
+impl Tab {
     fn navigate(&mut self, location: Location, remember: bool) -> Result<()> {
         let location = match location {
             Location::File(path, suffix) => {
@@ -152,10 +262,10 @@ impl Browser {
             epoch,
             match &location {
                 Location::Web(url) => Some(url.as_str()),
-                Location::File(..) => None,
+                Location::File(..) | Location::Blank => None,
             },
         )?;
-        if remember {
+        if remember && self.location != Location::Blank {
             // A submitted form is remembered as a plain visit of the page it
             // led to: going back does not send the form again.
             let entry = match &self.location {
@@ -198,6 +308,7 @@ impl Browser {
                 .document_url()
                 .map_or_else(|| self.location.label(), String::from),
             Location::File(..) => self.location.label(),
+            Location::Blank => String::new(),
         }
     }
 
@@ -216,6 +327,7 @@ impl Browser {
                     .map(|document| document.url.clone());
                 url::Url::parse(&fetched.unwrap_or_else(|| web_url(url))).ok()
             }
+            Location::Blank => url::Url::parse("about:blank").ok(),
         }
     }
 
@@ -336,8 +448,604 @@ impl Browser {
         }
     }
 
+    fn retire_image(&mut self) {
+        if let Some(image) = self.image.take() {
+            self.retired.push(image);
+        }
+    }
+
+    /// The fetcher of navigation `epoch`'s subresources: local files stay
+    /// inside `root`, web pages only reach the network. It also answers the
+    /// renderer's cookie and storage accesses for the page's origin.
+    fn subresource_fetch(&self) -> PageFetch {
+        let location = self.location.clone();
+        let root = self.root.clone();
+        let fetcher = self.fetcher.clone();
+        let storage = self.storage.clone();
+        let document = self.document.clone();
+        // The page's URL after redirects (its load has finished by the time
+        // the renderer fetches anything).
+        let page = move || match &location {
+            Location::File(path, suffix) => file_document_url(path, suffix),
+            Location::Blank => None,
+            Location::Web(url) => Some(
+                document
+                    .as_ref()
+                    .and_then(|load| load.poll().ok().flatten())
+                    .map_or_else(|| web_url(url), |document| document.url.clone()),
+            ),
+        };
+        Arc::new(move |url| {
+            let page = page();
+            if let Some(access) = aero::storage::StorageAccess::decode(url) {
+                return storage.access(&access, page.as_deref());
+            }
+            match page {
+                Some(page) if aero::net::is_network_url(&page) => aero::net::is_network_url(url)
+                    .then(|| fetcher.fetch_resource_from(url, Some(&page)))
+                    .flatten(),
+                Some(_) => aero::subresource::fetch_local(&root, url),
+                None => None,
+            }
+        })
+    }
+
+    /// The current document's HTML and URL; waits for a web document.
+    fn document_source(
+        &self,
+    ) -> impl FnOnce() -> Result<(Vec<u8>, Option<String>)> + Send + 'static {
+        let epoch = self.epoch;
+        let location = self.location.clone();
+        let document = self.document.clone();
+        move || match &location {
+            Location::File(path, suffix) => {
+                Ok((super::read_html(path)?, file_document_url(path, suffix)))
+            }
+            Location::Blank => Ok((BLANK_PAGE.as_bytes().to_vec(), Some("about:blank".into()))),
+            Location::Web(_) => {
+                let load = document
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing document load"))?;
+                anyhow::ensure!(load.epoch() == epoch, "stale document load");
+                let document = load.wait()?;
+                Ok((document.html.clone(), Some(document.url.clone())))
+            }
+        }
+    }
+
+    /// Opens the current document in the live driver, sends viewport
+    /// changes, and presents its newest frame and events.
+    /// `present`: whether to take the newest frame (the shown tab); a
+    /// background tab's newest frame waits until it is shown.
+    #[cfg(feature = "script")]
+    fn drive_live(&mut self, present: bool) -> Vec<TabRequest> {
+        let mut requests = Vec::new();
+        let Page::Live(live) = &mut self.page else {
+            return requests;
+        };
+        if live.opened != Some(self.epoch) {
+            if self.failed_epoch == Some(self.epoch) {
+                return requests;
+            }
+            live.opened = Some(self.epoch);
+            live.size = Some(self.viewport);
+            let source = Box::new(self.document_source());
+            let fetch = self.subresource_fetch();
+            let Page::Live(live) = &mut self.page else {
+                unreachable!()
+            };
+            live.page.open(self.epoch, source, fetch, self.viewport);
+        } else if live.size != Some(self.viewport) {
+            live.size = Some(self.viewport);
+            live.page.resize(self.viewport.0, self.viewport.1);
+        }
+        let Page::Live(live) = &mut self.page else {
+            unreachable!()
+        };
+        let mut navigate = None;
+        for event in live.page.take_events() {
+            match event {
+                aero::live::LiveEvent::Navigate { epoch, url } if epoch == self.epoch => {
+                    navigate = Some(url);
+                }
+                aero::live::LiveEvent::Copy { text } => requests.push(TabRequest::Copy(text)),
+                aero::live::LiveEvent::OpenTab { url, background } => {
+                    requests.push(TabRequest::Open { url, background })
+                }
+                aero::live::LiveEvent::Failed { epoch, error } if epoch == self.epoch => {
+                    self.failed_epoch = Some(epoch);
+                    self.status = format!("Page failed: {error}");
+                    self.failure = Some(error);
+                }
+                _ => {}
+            }
+        }
+        self.title = live.page.title();
+        let url = live.page.url();
+        if !url.is_empty() && self.page_url.as_deref() != Some(url.as_str()) {
+            self.page_url = Some(url);
+        }
+        if present
+            && let Some(frame) = live.page.take_frame()
+            && frame.epoch == self.epoch
+        {
+            let mut pixels = frame.pixels;
+            // GPUI's RenderImage contract is BGRA; the engine paints RGBA.
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            if let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, pixels) {
+                self.retire_image();
+                self.image = Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(buffer)
+                ])));
+                self.presented = (frame.scroll_y, frame.content_height);
+                self.status = format!(
+                    "{} paint items · layout {:.1} ms · raster {:.1} ms · development build",
+                    frame.display_items,
+                    frame.layout_us as f64 / 1000.,
+                    frame.raster_us as f64 / 1000.
+                );
+            }
+        }
+        if let Some(url) = navigate {
+            self.follow_link(url);
+        }
+        requests
+    }
+
+    #[cfg(not(feature = "script"))]
+    fn drive_live(&mut self, _: bool) -> Vec<TabRequest> {
+        Vec::new()
+    }
+
+    /// Sends user input to a live page.
+    #[cfg(feature = "script")]
+    fn live_input(&self, event: aero::script::process::InputEvent) {
+        if let Page::Live(live) = &self.page {
+            live.page.input(self.epoch, event);
+        }
+    }
+
+    /// Asks for a frame of a static page, or drives a live one.
+    fn request_frame(&mut self, present: bool, cx: &mut Context<Browser>) -> Vec<TabRequest> {
+        let Page::Static(page) = &mut self.page else {
+            return self.drive_live(present);
+        };
+        if self.failed_epoch == Some(self.epoch) || !present {
+            return Vec::new();
+        }
+        let key = (
+            self.epoch,
+            self.viewport.0,
+            self.viewport.1,
+            page.scroll.to_bits(),
+            if page.loading_resources {
+                page.clock.elapsed().as_millis() as u64 / 16
+            } else {
+                0
+            },
+        );
+        if page.pending || page.requested == Some(key) {
+            return Vec::new();
+        }
+        page.pending = true;
+        page.requested = Some(key);
+        let scroll = page.scroll;
+        let renderer = page.renderer.clone();
+        let resource_pool = page.resource_pool.clone();
+        let source = self.document_source();
+        let fetch = self.subresource_fetch();
+        let navigation = self.navigation.clone();
+        let executable = self.executable.clone();
+        let task = cx.background_executor().spawn(async move {
+            let (html, url) = source()?;
+            let mut request = RenderRequest {
+                version: protocol::VERSION,
+                request_id: key.0,
+                html,
+                width: key.1,
+                height: key.2,
+                scroll_y: scroll,
+                url,
+                resources: Vec::new(),
+                discovery_only: false,
+                diagnostics: false,
+            };
+            anyhow::ensure!(navigation.is_current(key.0), "navigation cancelled");
+            let mut owner = renderer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("renderer owner poisoned"))?;
+            anyhow::ensure!(navigation.is_current(key.0), "navigation cancelled");
+            if owner.is_none() {
+                *owner = Some(PageRenderer::new(&executable, false, resource_pool)?);
+            }
+            let renderer = owner.as_mut().expect("renderer just created");
+            let result = renderer.render(key.0, &mut request, &fetch);
+            let loading_resources = renderer.resources_loading();
+            if result.is_err() {
+                *owner = None;
+            }
+            drop(owner);
+            let Some(frame) = result? else {
+                return Ok(FrameUpdate {
+                    pixels: None,
+                    loading_resources,
+                });
+            };
+            let mut pixels = image::load_from_memory(&frame.png)?.into_rgba8();
+            // GPUI's RenderImage contract is BGRA; the engine/PNG stays RGBA.
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                pixels
+            )]));
+            Ok::<_, anyhow::Error>(FrameUpdate {
+                pixels: Some((frame, image)),
+                loading_resources,
+            })
+        });
+        let id = self.id;
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |browser: &mut Browser, cx| {
+                let Some(this) = browser.tabs.iter_mut().find(|tab| tab.id == id) else {
+                    return;
+                };
+                if this.epoch != key.0 {
+                    return;
+                }
+                let Page::Static(page) = &mut this.page else {
+                    return;
+                };
+                page.pending = false;
+                match result {
+                    Ok(update) => {
+                        page.loading_resources = update.loading_resources;
+                        if let Some((frame, image)) = update.pixels {
+                            this.status = format!(
+                                "{} nodes · {} paint items · development build",
+                                frame.timings.nodes, frame.timings.display_items
+                            );
+                            page.content_height = frame.display_list.content_height;
+                            page.list = Some(frame.display_list);
+                            page.presented_scroll = scroll;
+                            this.presented = (scroll, page.content_height);
+                            this.retire_image();
+                            this.image = Some(image);
+                        }
+                    }
+                    Err(error) => {
+                        page.list = None;
+                        this.failed_epoch = Some(key.0);
+                        this.status = format!("Load failed: {error:#}");
+                        this.failure = Some(format!("{error:#}"));
+                        this.retire_image();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Vec::new()
+    }
+
+    fn cursor(&self) -> CursorStyle {
+        match &self.page {
+            Page::Static(_) => CursorStyle::Arrow,
+            #[cfg(feature = "script")]
+            Page::Live(live) => css_cursor(&live.page.cursor()),
+            #[cfg(not(feature = "script"))]
+            Page::Live(never) => match *never {},
+        }
+    }
+
+    /// A thin indicator of the visible part of a document taller than the
+    /// viewport.
+    fn scroll_thumb(&self) -> Option<gpui::Div> {
+        let (scroll, content) = self.presented;
+        let height = self.viewport.1 as f32;
+        if content <= height + 1. {
+            return None;
+        }
+        let thumb = (height * height / content).max(24.).min(height);
+        let top = (scroll / (content - height)).clamp(0., 1.) * (height - thumb);
+        Some(
+            div()
+                .absolute()
+                .top(px(top))
+                .right(px(2.))
+                .w(px(6.))
+                .h(px(thumb))
+                .rounded(px(3.))
+                .bg(gpui::rgba(0x2029_3466)),
+        )
+    }
+
+    /// Whether the live page has kept its renderer busy for so long that the
+    /// user should be offered to stop it.
+    fn page_hung(&self) -> bool {
+        const HUNG_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+        match &self.page {
+            #[cfg(feature = "script")]
+            Page::Live(live) => live.page.busy_for().is_some_and(|busy| busy >= HUNG_AFTER),
+            _ => false,
+        }
+    }
+}
+
+impl Browser {
+    fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+    fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    /// Adds a tab for `location` after the shown one; `root` (for local
+    /// files) defaults to the shown tab's.
+    fn add_tab(&mut self, location: Location, root: Option<PathBuf>, select: bool) {
+        let (root, viewport) = match self.tabs.get(self.active) {
+            Some(tab) => (root.unwrap_or_else(|| tab.root.clone()), tab.viewport),
+            None => (root.unwrap_or_default(), (1000, 680)),
+        };
+        self.next_id += 1;
+        let mut tab = self
+            .factory
+            .tab(self.next_id, Location::Blank, root, viewport);
+        if let Err(error) = tab.navigate(location, false) {
+            tab.status = format!("Navigation refused: {error:#}");
+        }
+        self.insert_tab(tab, select);
+    }
+
+    fn insert_tab(&mut self, tab: Tab, select: bool) {
+        let at = if self.tabs.is_empty() {
+            0
+        } else {
+            self.active + 1
+        };
+        self.tabs.insert(at, tab);
+        if select {
+            self.active = at;
+            self.address = None;
+        }
+    }
+
+    /// Opens a link the page in tab `from` opened, resolved like a link
+    /// of that tab's document.
+    fn open_link_in_tab(&mut self, from: usize, url: String, background: bool) {
+        let Some(opener) = self.tabs.get(from) else {
+            return;
+        };
+        self.next_id += 1;
+        let mut tab = self.factory.tab(
+            self.next_id,
+            opener.location.clone(),
+            opener.root.clone(),
+            opener.viewport,
+        );
+        tab.page_url.clone_from(&opener.page_url);
+        tab.document.clone_from(&opener.document);
+        tab.follow_link(url);
+        if tab.epoch == 0 {
+            // The link could not be followed (its scheme, a local file).
+            let status = std::mem::take(&mut tab.status);
+            self.tabs[from].status = status;
+            return;
+        }
+        tab.history.clear();
+        let at = from + 1;
+        self.tabs.insert(at, tab);
+        if !background {
+            self.active = at;
+            self.address = None;
+        } else if at <= self.active {
+            self.active += 1;
+        }
+    }
+
+    fn select_tab(&mut self, index: usize, window: &mut Window) {
+        if index < self.tabs.len() && index != self.active {
+            self.active = index;
+            self.address = None;
+            if self.tab().location == Location::Blank {
+                self.edit_address(window);
+            } else {
+                window.focus(&self.focus);
+            }
+        }
+    }
+
+    /// Closes tab `index`; closing the last one closes the window.
+    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            window.remove_window();
+            return;
+        }
+        let mut tab = self.tabs.remove(index);
+        if tab.location != Location::Blank {
+            self.closed.push((tab.shown_url(), tab.root.clone()));
+        }
+        self.retired.append(&mut tab.retired);
+        self.retired.extend(tab.image.take());
+        if index < self.active || self.active == self.tabs.len() {
+            self.active -= 1;
+        }
+        if index == self.active || index == self.active + 1 {
+            self.address = None;
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn reopen_tab(&mut self, window: &mut Window) {
+        let Some((url, root)) = self.closed.pop() else {
+            return;
+        };
+        match address::parse(&url) {
+            Ok((location, parsed_root)) => {
+                self.add_tab(location, parsed_root.or(Some(root)), true);
+                window.focus(&self.focus);
+            }
+            Err(error) => self.tab_mut().status = format!("{error:#}"),
+        }
+    }
+
+    /// Drives every tab's page (the shown one presents its frames) and acts
+    /// on what they ask.
+    fn drive_tabs(&mut self, cx: &mut Context<Self>) {
+        let mut requests = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let present = index == self.active;
+            let epoch = tab.epoch;
+            let mut asked = tab.request_frame(present, cx);
+            // A navigation opens its document right away.
+            if tab.epoch != epoch {
+                asked.extend(tab.request_frame(present, cx));
+            }
+            requests.extend(asked.into_iter().map(|request| (tab.id, request)));
+        }
+        for (id, request) in requests {
+            match request {
+                TabRequest::Copy(text) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text))
+                }
+                TabRequest::Open { url, background } => {
+                    if let Some(from) = self.tabs.iter().position(|tab| tab.id == id) {
+                        self.open_link_in_tab(from, url, background);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends user input to the shown tab's live page.
+    #[cfg(feature = "script")]
+    fn live_input(&self, event: aero::script::process::InputEvent) {
+        self.tab().live_input(event);
+    }
+
+    /// The label of a tab in the strip.
+    fn tab_label(tab: &Tab) -> String {
+        if !tab.title.is_empty() {
+            return tab.title.clone();
+        }
+        match &tab.location {
+            Location::Blank => "New Tab".into(),
+            _ => {
+                let url = tab.shown_url();
+                url::Url::parse(&url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or(url)
+            }
+        }
+    }
+
+    fn tab_strip(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
+            let active = index == self.active;
+            let id = tab.id;
+            let loading = tab.status == "Loading…";
+            div()
+                .id(("tab", id))
+                .h(px(TAB_STRIP - 6.))
+                .min_w(px(48.))
+                .max_w(px(220.))
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl_3()
+                .pr_1()
+                .rounded_t(px(6.))
+                .when(active, |tab| tab.bg(rgb(0xffffff)))
+                .when(!active, |tab| tab.hover(|tab| tab.bg(rgb(0xe2e7ed))))
+                .text_sm()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
+                            this.select_tab(index, window);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
+                            this.close_tab(index, window, cx);
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(rgb(if loading { 0x6b7684 } else { 0x202934 }))
+                        .child(Self::tab_label(tab)),
+                )
+                .child(
+                    div()
+                        .id(("close-tab", id))
+                        .flex_none()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(0x4a5563))
+                        .hover(|close| close.bg(rgb(0xd5dbe3)))
+                        .child("×")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
+                                this.close_tab(index, window, cx);
+                            }
+                        })),
+                )
+        });
+        div()
+            .h(px(TAB_STRIP))
+            .flex_none()
+            .flex()
+            .items_end()
+            .gap_1()
+            .px_2()
+            .children(tabs)
+            .child(
+                div()
+                    .id("new-tab")
+                    .flex_none()
+                    .mb(px(4.))
+                    .w(px(26.))
+                    .h(px(26.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|button| button.bg(rgb(0xe2e7ed)))
+                    .child("+")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.add_tab(Location::Blank, None, true);
+                        this.edit_address(window);
+                        cx.notify();
+                    })),
+            )
+    }
     fn edit_address(&mut self, window: &mut Window) {
-        self.address = Some(address::LineEdit::selected(self.shown_url()));
+        self.address = Some(address::LineEdit::selected(self.tab().shown_url()));
         window.focus(&self.address_focus);
     }
 
@@ -357,20 +1065,43 @@ impl Browser {
             ..
         } = keystroke.modifiers;
         let command = control || platform;
+        let count = self.tabs.len();
         match (keystroke.key.as_str(), command, alt, shift) {
             ("l", true, false, false) | ("d", false, true, false) | ("f6", false, false, false) => {
                 self.edit_address(window)
             }
-            ("left", false, true, false) => self.traverse(false),
-            ("right", false, true, false) => self.traverse(true),
-            ("r", true, false, false) | ("f5", false, false, false) => self.reload(),
+            ("left", false, true, false) => self.tab_mut().traverse(false),
+            ("right", false, true, false) => self.tab_mut().traverse(true),
+            ("r", true, false, false) | ("f5", false, false, false) => self.tab_mut().reload(),
+            ("t", true, false, false) => {
+                self.add_tab(Location::Blank, None, true);
+                self.edit_address(window);
+            }
+            ("t", true, false, true) => self.reopen_tab(window),
+            ("w", true, false, false) | ("f4", true, false, false) => {
+                self.close_tab(self.active, window, cx)
+            }
+            ("tab", true, false, false) | ("pagedown", true, false, false) => {
+                self.select_tab((self.active + 1) % count, window)
+            }
+            ("tab", true, false, true) | ("pageup", true, false, false) => {
+                self.select_tab((self.active + count - 1) % count, window)
+            }
+            (digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"), true, false, false) => {
+                let index = digit.parse::<usize>().unwrap_or(1) - 1;
+                if index < count {
+                    self.select_tab(index, window);
+                }
+            }
+            ("9", true, false, false) => self.select_tab(count - 1, window),
             // Escape stops a page stuck in a script.
-            ("escape", false, false, false) if self.hung => {
+            ("escape", false, false, false) if self.tab().hung => {
+                let tab = self.tab_mut();
                 #[cfg(feature = "script")]
-                if let Page::Live(live) = &self.page {
+                if let Page::Live(live) = &tab.page {
                     live.page.stop();
                 }
-                self.hung = false;
+                tab.hung = false;
             }
             _ => return,
         }
@@ -400,7 +1131,7 @@ impl Browser {
                 let text = std::mem::take(&mut edit.text);
                 self.address = None;
                 window.focus(&self.focus);
-                self.open_address(&text);
+                self.tab_mut().open_address(&text);
             }
             "backspace" => edit.delete(false),
             "delete" => edit.delete(true),
@@ -460,7 +1191,7 @@ impl Browser {
             )
             .on_key_down(cx.listener(Self::address_key));
         let Some(edit) = self.address.as_ref().filter(|_| focused) else {
-            return field.child(div().truncate().child(self.shown_url()));
+            return field.child(div().truncate().child(self.tab().shown_url()));
         };
         let range = edit.selection();
         let caret = || div().w(px(1.)).h(px(18.)).flex_none().bg(rgb(0x202934));
@@ -476,325 +1207,16 @@ impl Browser {
             .child(edit.text[range.end..].to_owned())
     }
 
-    fn retire_image(&mut self) {
-        if let Some(image) = self.image.take() {
-            self.retired.push(image);
-        }
-    }
-
-    /// The fetcher of navigation `epoch`'s subresources: local files stay
-    /// inside `root`, web pages only reach the network. It also answers the
-    /// renderer's cookie and storage accesses for the page's origin.
-    fn subresource_fetch(&self) -> PageFetch {
-        let location = self.location.clone();
-        let root = self.root.clone();
-        let fetcher = self.fetcher.clone();
-        let storage = self.storage.clone();
-        let document = self.document.clone();
-        // The page's URL after redirects (its load has finished by the time
-        // the renderer fetches anything).
-        let page = move || match &location {
-            Location::File(path, suffix) => file_document_url(path, suffix),
-            Location::Web(url) => Some(
-                document
-                    .as_ref()
-                    .and_then(|load| load.poll().ok().flatten())
-                    .map_or_else(|| web_url(url), |document| document.url.clone()),
-            ),
-        };
-        Arc::new(move |url| {
-            let page = page();
-            if let Some(access) = aero::storage::StorageAccess::decode(url) {
-                return storage.access(&access, page.as_deref());
-            }
-            match page {
-                Some(page) if aero::net::is_network_url(&page) => aero::net::is_network_url(url)
-                    .then(|| fetcher.fetch_resource_from(url, Some(&page)))
-                    .flatten(),
-                _ => aero::subresource::fetch_local(&root, url),
-            }
-        })
-    }
-
-    /// The current document's HTML and URL; waits for a web document.
-    fn document_source(
-        &self,
-    ) -> impl FnOnce() -> Result<(Vec<u8>, Option<String>)> + Send + 'static {
-        let epoch = self.epoch;
-        let location = self.location.clone();
-        let document = self.document.clone();
-        move || match &location {
-            Location::File(path, suffix) => {
-                Ok((super::read_html(path)?, file_document_url(path, suffix)))
-            }
-            Location::Web(_) => {
-                let load = document
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("missing document load"))?;
-                anyhow::ensure!(load.epoch() == epoch, "stale document load");
-                let document = load.wait()?;
-                Ok((document.html.clone(), Some(document.url.clone())))
-            }
-        }
-    }
-
-    /// Opens the current document in the live driver, sends viewport
-    /// changes, and presents its newest frame and events.
-    #[cfg(feature = "script")]
-    fn drive_live(&mut self, cx: &mut Context<Self>) {
-        let Page::Live(live) = &mut self.page else {
-            return;
-        };
-        if live.opened != Some(self.epoch) {
-            if self.failed_epoch == Some(self.epoch) {
-                return;
-            }
-            live.opened = Some(self.epoch);
-            live.size = Some(self.viewport);
-            let source = Box::new(self.document_source());
-            let fetch = self.subresource_fetch();
-            let Page::Live(live) = &mut self.page else {
-                unreachable!()
-            };
-            live.page.open(self.epoch, source, fetch, self.viewport);
-        } else if live.size != Some(self.viewport) {
-            live.size = Some(self.viewport);
-            live.page.resize(self.viewport.0, self.viewport.1);
-        }
-        let Page::Live(live) = &mut self.page else {
-            unreachable!()
-        };
-        let mut navigate = None;
-        for event in live.page.take_events() {
-            match event {
-                aero::live::LiveEvent::Navigate { epoch, url } if epoch == self.epoch => {
-                    navigate = Some(url);
-                }
-                aero::live::LiveEvent::Copy { text } => {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                }
-                aero::live::LiveEvent::Failed { epoch, error } if epoch == self.epoch => {
-                    self.failed_epoch = Some(epoch);
-                    self.status = format!("Page failed: {error}");
-                    self.failure = Some(error);
-                }
-                _ => {}
-            }
-        }
-        self.title = live.page.title();
-        let url = live.page.url();
-        if !url.is_empty() && self.page_url.as_deref() != Some(url.as_str()) {
-            self.page_url = Some(url);
-        }
-        if let Some(frame) = live.page.take_frame()
-            && frame.epoch == self.epoch
-        {
-            let mut pixels = frame.pixels;
-            // GPUI's RenderImage contract is BGRA; the engine paints RGBA.
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-            if let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, pixels) {
-                self.retire_image();
-                self.image = Some(Arc::new(RenderImage::new(smallvec::smallvec![
-                    image::Frame::new(buffer)
-                ])));
-                self.presented = (frame.scroll_y, frame.content_height);
-                self.status = format!(
-                    "{} paint items · layout {:.1} ms · raster {:.1} ms · development build",
-                    frame.display_items,
-                    frame.layout_us as f64 / 1000.,
-                    frame.raster_us as f64 / 1000.
-                );
-            }
-        }
-        if let Some(url) = navigate {
-            self.follow_link(url);
-        }
-    }
-
-    #[cfg(not(feature = "script"))]
-    fn drive_live(&mut self, _: &mut Context<Self>) {}
-
-    /// Sends user input to a live page.
-    #[cfg(feature = "script")]
-    fn live_input(&self, event: aero::script::process::InputEvent) {
-        if let Page::Live(live) = &self.page {
-            live.page.input(self.epoch, event);
-        }
-    }
-
-    fn request_frame(&mut self, cx: &mut Context<Self>) {
-        let Page::Static(page) = &mut self.page else {
-            self.drive_live(cx);
-            return;
-        };
-        if self.failed_epoch == Some(self.epoch) {
-            return;
-        }
-        let key = (
-            self.epoch,
-            self.viewport.0,
-            self.viewport.1,
-            page.scroll.to_bits(),
-            if page.loading_resources {
-                page.clock.elapsed().as_millis() as u64 / 16
-            } else {
-                0
-            },
-        );
-        if page.pending || page.requested == Some(key) {
-            return;
-        }
-        page.pending = true;
-        page.requested = Some(key);
-        let scroll = page.scroll;
-        let renderer = page.renderer.clone();
-        let resource_pool = page.resource_pool.clone();
-        let source = self.document_source();
-        let fetch = self.subresource_fetch();
-        let navigation = self.navigation.clone();
-        let executable = self.executable.clone();
-        let task = cx.background_executor().spawn(async move {
-            let (html, url) = source()?;
-            let mut request = RenderRequest {
-                version: protocol::VERSION,
-                request_id: key.0,
-                html,
-                width: key.1,
-                height: key.2,
-                scroll_y: scroll,
-                url,
-                resources: Vec::new(),
-                discovery_only: false,
-                diagnostics: false,
-            };
-            anyhow::ensure!(navigation.is_current(key.0), "navigation cancelled");
-            let mut owner = renderer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("renderer owner poisoned"))?;
-            anyhow::ensure!(navigation.is_current(key.0), "navigation cancelled");
-            if owner.is_none() {
-                *owner = Some(PageRenderer::new(&executable, false, resource_pool)?);
-            }
-            let renderer = owner.as_mut().expect("renderer just created");
-            let result = renderer.render(key.0, &mut request, &fetch);
-            let loading_resources = renderer.resources_loading();
-            if result.is_err() {
-                *owner = None;
-            }
-            drop(owner);
-            let Some(frame) = result? else {
-                return Ok(FrameUpdate {
-                    pixels: None,
-                    loading_resources,
-                });
-            };
-            let mut pixels = image::load_from_memory(&frame.png)?.into_rgba8();
-            // GPUI's RenderImage contract is BGRA; the engine/PNG stays RGBA.
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-            let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
-                pixels
-            )]));
-            Ok::<_, anyhow::Error>(FrameUpdate {
-                pixels: Some((frame, image)),
-                loading_resources,
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.epoch != key.0 {
-                    return;
-                }
-                let Page::Static(page) = &mut this.page else {
-                    return;
-                };
-                page.pending = false;
-                match result {
-                    Ok(update) => {
-                        page.loading_resources = update.loading_resources;
-                        if let Some((frame, image)) = update.pixels {
-                            this.status = format!(
-                                "{} nodes · {} paint items · development build",
-                                frame.timings.nodes, frame.timings.display_items
-                            );
-                            page.content_height = frame.display_list.content_height;
-                            page.list = Some(frame.display_list);
-                            page.presented_scroll = scroll;
-                            this.presented = (scroll, page.content_height);
-                            this.retire_image();
-                            this.image = Some(image);
-                        }
-                    }
-                    Err(error) => {
-                        page.list = None;
-                        this.failed_epoch = Some(key.0);
-                        this.status = format!("Load failed: {error:#}");
-                        this.failure = Some(format!("{error:#}"));
-                        this.retire_image();
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// The surface point of a window position (CSS px of the viewport).
     fn surface_point(position: gpui::Point<gpui::Pixels>) -> (f32, f32) {
-        (f32::from(position.x), f32::from(position.y) - TOOLBAR)
-    }
-
-    fn cursor(&self) -> CursorStyle {
-        match &self.page {
-            Page::Static(_) => CursorStyle::Arrow,
-            #[cfg(feature = "script")]
-            Page::Live(live) => css_cursor(&live.page.cursor()),
-            #[cfg(not(feature = "script"))]
-            Page::Live(never) => match *never {},
-        }
-    }
-
-    /// A thin indicator of the visible part of a document taller than the
-    /// viewport.
-    fn scroll_thumb(&self) -> Option<gpui::Div> {
-        let (scroll, content) = self.presented;
-        let height = self.viewport.1 as f32;
-        if content <= height + 1. {
-            return None;
-        }
-        let thumb = (height * height / content).max(24.).min(height);
-        let top = (scroll / (content - height)).clamp(0., 1.) * (height - thumb);
-        Some(
-            div()
-                .absolute()
-                .top(px(top))
-                .right(px(2.))
-                .w(px(6.))
-                .h(px(thumb))
-                .rounded(px(3.))
-                .bg(gpui::rgba(0x2029_3466)),
-        )
-    }
-
-    /// Whether the live page has kept its renderer busy for so long that the
-    /// user should be offered to stop it.
-    fn page_hung(&self) -> bool {
-        const HUNG_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
-        match &self.page {
-            #[cfg(feature = "script")]
-            Page::Live(live) => live.page.busy_for().is_some_and(|busy| busy >= HUNG_AFTER),
-            _ => false,
-        }
+        (f32::from(position.x), f32::from(position.y) - PAGE_TOP)
     }
 
     /// Shown in place of a page that failed to load or whose renderer ended.
     fn failure_panel(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let reason = self.failure.as_ref()?;
-        if self.failed_epoch != Some(self.epoch) {
+        let tab = self.tab();
+        let reason = tab.failure.as_ref()?;
+        if tab.failed_epoch != Some(tab.epoch) {
             return None;
         }
         Some(
@@ -833,7 +1255,7 @@ impl Browser {
                         .cursor_pointer()
                         .child("Reload")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.reload();
+                            this.tab_mut().reload();
                             cx.notify();
                         })),
                 ),
@@ -842,7 +1264,7 @@ impl Browser {
 
     /// Offered while a page's script keeps its renderer busy.
     fn hang_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if !self.hung {
+        if !self.tab().hung {
             return None;
         }
         Some(
@@ -872,11 +1294,12 @@ impl Browser {
                         .cursor_pointer()
                         .child("Stop page")
                         .on_click(cx.listener(|this, _, _, cx| {
+                            let tab = this.tab_mut();
                             #[cfg(feature = "script")]
-                            if let Page::Live(live) = &this.page {
+                            if let Page::Live(live) = &tab.page {
                                 live.page.stop();
                             }
-                            this.hung = false;
+                            tab.hung = false;
                             cx.notify();
                         })),
                 ),
@@ -884,6 +1307,7 @@ impl Browser {
     }
 
     fn web_surface(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let tab = self.tab();
         let surface = div()
             .id("web-surface")
             .track_focus(&self.focus)
@@ -892,18 +1316,19 @@ impl Browser {
             .overflow_hidden()
             .bg(rgb(0xffffff))
             .relative()
-            .cursor(self.cursor())
-            .children(self.image.as_ref().map(|image| {
+            .cursor(tab.cursor())
+            .children(tab.image.as_ref().map(|image| {
                 img(image.clone())
-                    .w(px(self.viewport.0 as f32))
-                    .h(px(self.viewport.1 as f32))
+                    .w(px(tab.viewport.0 as f32))
+                    .h(px(tab.viewport.1 as f32))
             }))
-            .children(self.scroll_thumb())
+            .children(tab.scroll_thumb())
             .children(self.failure_panel(cx))
             .children(self.hang_banner(cx));
-        match &self.page {
+        match &tab.page {
             Page::Static(_) => surface
                 .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    let this = this.tab_mut();
                     let height = this.viewport.1 as f32;
                     let Page::Static(page) = &mut this.page else {
                         return;
@@ -917,6 +1342,7 @@ impl Browser {
                     MouseButton::Left,
                     cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                         let (x, y) = Self::surface_point(event.position);
+                        let this = this.tab_mut();
                         let Page::Static(page) = &this.page else {
                             return;
                         };
@@ -1185,32 +1611,61 @@ mod live_input {
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = window.viewport_size();
-        self.viewport = (
+        let viewport = (
             f32::from(bounds.width).clamp(64., 4096.) as u32,
-            (f32::from(bounds.height) - TOOLBAR - STATUS_LINE).clamp(1., 4096.) as u32,
+            (f32::from(bounds.height) - PAGE_TOP - STATUS_LINE).clamp(1., 4096.) as u32,
         );
-        self.request_frame(cx);
-        self.hung = self.failed_epoch != Some(self.epoch) && self.page_hung();
-        for image in self.retired.drain(..) {
+        for tab in &mut self.tabs {
+            tab.viewport = viewport;
+        }
+        self.drive_tabs(cx);
+        let tab = self.tab_mut();
+        tab.hung = tab.failed_epoch != Some(tab.epoch) && tab.page_hung();
+        let loading_static = matches!(&tab.page, Page::Static(page) if page.loading_resources)
+            && tab.failed_epoch != Some(tab.epoch);
+        let mut retired = std::mem::take(&mut self.retired);
+        for tab in &mut self.tabs {
+            retired.append(&mut tab.retired);
+        }
+        for image in retired {
             let _ = window.drop_image(image);
         }
-        if let Page::Static(page) = &self.page
-            && page.loading_resources
-            && self.failed_epoch != Some(self.epoch)
-        {
+        if loading_static {
             window.request_animation_frame();
         }
-        let title = if self.title.is_empty() {
+        let title = if self.tab().title.is_empty() {
             "Aero".to_owned()
         } else {
-            format!("{} — Aero", self.title)
+            format!("{} — Aero", self.tab().title)
         };
         window.set_window_title(&title);
         if self.address.is_some() && !self.address_focus.is_focused(window) {
             self.address = None;
         }
+        let strip = self.tab_strip(cx);
         let surface = self.web_surface(cx);
         let address = self.address_bar(window, cx);
+        let button = |id: &'static str, label: &'static str, enabled: bool| {
+            div()
+                .id(id)
+                .w(px(30.))
+                .h(px(30.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(if enabled { 0x202934 } else { 0xa3acb8 }))
+                .when(enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|button| button.bg(rgb(0xe2e7ed)))
+                })
+                .child(label)
+        };
+        let (back, forward) = (
+            !self.tab().history.is_empty(),
+            !self.tab().forward.is_empty(),
+        );
         div()
             .size_full()
             .capture_key_down(cx.listener(Self::shortcut))
@@ -1218,45 +1673,37 @@ impl Render for Browser {
             .flex_col()
             .bg(rgb(0xeff2f5))
             .text_color(rgb(0x202934))
+            .child(strip)
             .child(
                 div()
                     .h(px(TOOLBAR))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_3()
+                    .gap_1()
+                    .px_2()
+                    .bg(rgb(0xffffff))
+                    .border_b_1()
+                    .border_color(rgb(0xd5dbe3))
                     .child(
-                        div()
-                            .id("back")
-                            .cursor_pointer()
-                            .child("←")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.traverse(false);
-                                cx.notify();
-                            })),
+                        button("back", "←", back).on_click(cx.listener(|this, _, _, cx| {
+                            this.tab_mut().traverse(false);
+                            cx.notify();
+                        })),
                     )
+                    .child(button("forward", "→", forward).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.tab_mut().traverse(true);
+                            cx.notify();
+                        },
+                    )))
                     .child(
-                        div()
-                            .id("forward")
-                            .cursor_pointer()
-                            .child("→")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.traverse(true);
-                                cx.notify();
-                            })),
+                        button("reload", "↻", true).on_click(cx.listener(|this, _, _, cx| {
+                            this.tab_mut().reload();
+                            cx.notify();
+                        })),
                     )
-                    .child(
-                        div()
-                            .id("reload")
-                            .cursor_pointer()
-                            .child("↻")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload();
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().font_weight(gpui::FontWeight::BOLD).child("Aero"))
+                    .child(div().w(px(6.)))
                     .child(address),
             )
             .child(surface)
@@ -1268,7 +1715,9 @@ impl Render for Browser {
                     .text_xs()
                     .flex()
                     .items_center()
-                    .child(self.status.clone()),
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.tab().status.clone()),
             )
     }
 }
@@ -1319,61 +1768,31 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
         aero::profile::cookie_jar(),
     )));
     let storage = aero::profile::web_storage();
-    let navigation = aero::navigation::NavigationLoader::http(Arc::clone(&fetcher));
-    let document = navigation.navigate(
-        1,
-        match &location {
-            Location::Web(url) => Some(url.as_str()),
-            Location::File(..) => None,
-        },
-    )?;
     let resource_pool = aero::resources::ThreadedResourcePool::new();
-    // The live driver wakes the window when it has a frame or an event; one
+    // Live pages wake the window when they have a frame or an event; one
     // pending wake is enough.
     let (wake, woken) = async_channel::bounded::<()>(1);
-    let page = if scripts {
-        #[cfg(feature = "script")]
-        {
-            Page::Live(LiveShell {
-                page: aero::live::LivePage::spawn(
-                    executable.clone(),
-                    aero::live::LiveOptions { benchmark },
-                    resource_pool.clone(),
-                    Arc::new(move || {
-                        let _ = wake.try_send(());
-                    }),
-                ),
-                opened: None,
-                size: None,
-            })
-        }
-        #[cfg(not(feature = "script"))]
-        unreachable!("checked above")
-    } else {
-        drop(wake);
-        let _ = benchmark;
-        Page::Static(StaticPage {
-            renderer: Arc::new(Mutex::new(None)),
-            resource_pool,
-            clock: std::time::Instant::now(),
-            scroll: 0.,
-            requested: None,
-            pending: false,
-            loading_resources: false,
-            list: None,
-            presented_scroll: 0.,
-            content_height: 0.,
-        })
+    let factory = TabFactory {
+        executable,
+        fetcher,
+        storage,
+        resource_pool,
+        scripts,
+        benchmark,
+        wake: Arc::new(move || {
+            let _ = wake.try_send(());
+        }),
     };
-    let mut page = Some(page);
+    let mut start = Some((factory, location, root));
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1000.), px(760.)), cx);
+        let bounds = Bounds::centered(None, size(px(1100.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
             |window, cx| {
+                let (factory, location, root) = start.take().expect("one window");
                 let browser = cx.new(|cx| {
                     cx.spawn(async move |this, cx| {
                         // Events (navigations, failures) are acted on here,
@@ -1382,12 +1801,7 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         // never follow a link.
                         while woken.recv().await.is_ok() {
                             let driven = this.update(cx, |this: &mut Browser, cx| {
-                                let epoch = this.epoch;
-                                this.drive_live(cx);
-                                // A navigation opens its document right away.
-                                if this.epoch != epoch {
-                                    this.drive_live(cx);
-                                }
+                                this.drive_tabs(cx);
                                 cx.notify();
                             });
                             if driven.is_err() {
@@ -1404,9 +1818,9 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                                 .timer(std::time::Duration::from_millis(500))
                                 .await;
                             let alive = this.update(cx, |this: &mut Browser, cx| {
-                                let hung =
-                                    this.failed_epoch != Some(this.epoch) && this.page_hung();
-                                if hung != this.hung {
+                                let tab = this.tab();
+                                let hung = tab.failed_epoch != Some(tab.epoch) && tab.page_hung();
+                                if hung != tab.hung {
                                     cx.notify();
                                 }
                             });
@@ -1416,32 +1830,19 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         }
                     })
                     .detach();
-                    Browser {
-                        executable,
-                        root,
-                        location,
-                        history: Vec::new(),
-                        forward: Vec::new(),
-                        fetcher,
-                        storage,
-                        navigation,
-                        document,
-                        epoch: 1,
-                        viewport: (1000, 680),
-                        failed_epoch: None,
-                        failure: None,
-                        hung: false,
-                        image: None,
+                    let mut browser = Browser {
+                        tabs: Vec::new(),
+                        active: 0,
+                        closed: Vec::new(),
+                        next_id: 0,
+                        factory,
                         retired: Vec::new(),
-                        status: "Loading…".into(),
-                        title: String::new(),
-                        page_url: None,
-                        presented: (0., 0.),
                         focus: cx.focus_handle(),
                         address_focus: cx.focus_handle(),
                         address: None,
-                        page: page.take().expect("one window"),
-                    }
+                    };
+                    browser.add_tab(location, Some(root), true);
+                    browser
                 });
                 let focus = browser.read(cx).focus.clone();
                 window.focus(&focus);
