@@ -125,6 +125,11 @@ pub enum LiveEvent {
         epoch: u64,
         popup: crate::script::process::SelectPopup,
     },
+    /// The user right-clicked the page (and it did not cancel the menu).
+    ContextMenu {
+        epoch: u64,
+        menu: crate::script::process::ContextMenu,
+    },
     /// The user copied text from the page.
     Copy { text: String },
     /// The document's session failed; it stays on its last frame.
@@ -403,6 +408,10 @@ impl Outbox {
         if let Some(popup) = client.take_select_popup() {
             let epoch = session.epoch;
             self.publish(|shared| shared.events.push(LiveEvent::SelectPopup { epoch, popup }));
+        }
+        if let Some(menu) = client.take_context_menu() {
+            let epoch = session.epoch;
+            self.publish(|shared| shared.events.push(LiveEvent::ContextMenu { epoch, menu }));
         }
         let opened = client.take_open_windows();
         if !opened.is_empty() {

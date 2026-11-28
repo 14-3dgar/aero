@@ -185,6 +185,25 @@ pub struct PageState {
     /// answers with `InputEvent::ChooseOption`.
     #[serde(default)]
     pub select_popup: Option<SelectPopup>,
+    /// A right click the page let through: the browser shows its menu.
+    #[serde(default)]
+    pub context_menu: Option<ContextMenu>,
+}
+
+/// What a right click was on, for the browser's context menu.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextMenu {
+    /// The pointer position (viewport CSS px).
+    pub x: f32,
+    pub y: f32,
+    /// The absolute URL of the link under the pointer.
+    pub link: Option<String>,
+    /// The absolute URL of the image under the pointer.
+    pub image: Option<String>,
+    /// The selected text, when the click was on or in a selection.
+    pub selection: String,
+    /// Whether the click was in an editable control (paste works there).
+    pub editable: bool,
 }
 
 /// The options of an opened `<select>`, and where it is.
@@ -721,6 +740,7 @@ fn page_state() -> PageState {
         navigation: super::host::take_navigation(),
         open_windows: super::host::take_open_windows(),
         select_popup: super::host::take_select_popup(),
+        context_menu: super::host::take_context_menu(),
     }
 }
 

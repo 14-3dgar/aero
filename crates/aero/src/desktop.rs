@@ -122,6 +122,9 @@ struct Tab {
     #[cfg(feature = "script")]
     select_popup: Option<aero::script::process::SelectPopup>,
     popups: u64,
+    /// The context menu of the page's last right click.
+    #[cfg(feature = "script")]
+    context_menu: Option<aero::script::process::ContextMenu>,
     page: Page,
 }
 
@@ -147,6 +150,18 @@ struct PendingDialog {
     epoch: u64,
     dialog: aero::dialog::Dialog,
     reply: std::sync::mpsc::Sender<aero::dialog::Answer>,
+}
+
+/// An entry of the page context menu.
+#[derive(Clone)]
+enum MenuAction {
+    OpenInNewTab(String),
+    CopyText(String),
+    Search(String),
+    Paste,
+    Back,
+    Forward,
+    Reload,
 }
 
 /// What a tab asks of the window.
@@ -243,6 +258,8 @@ impl TabFactory {
             #[cfg(feature = "script")]
             select_popup: None,
             popups: 0,
+            #[cfg(feature = "script")]
+            context_menu: None,
             page: self.page(),
         }
     }
@@ -737,6 +754,10 @@ impl Tab {
                     navigate = Some(url);
                 }
                 aero::live::LiveEvent::Copy { text } => requests.push(TabRequest::Copy(text)),
+                aero::live::LiveEvent::ContextMenu { epoch, menu } if epoch == self.epoch => {
+                    self.context_menu = Some(menu);
+                    self.popups += 1;
+                }
                 aero::live::LiveEvent::SelectPopup { epoch, popup } if epoch == self.epoch => {
                     self.select_popup = Some(popup);
                     self.popups += 1;
@@ -1512,6 +1533,181 @@ impl Browser {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The entries of a context menu (None: a separator).
+    #[cfg(feature = "script")]
+    fn menu_entries(
+        &self,
+        menu: &aero::script::process::ContextMenu,
+    ) -> Vec<Option<(String, MenuAction)>> {
+        let mut entries = Vec::new();
+        if let Some(link) = &menu.link {
+            entries.push(Some((
+                "Open link in new tab".into(),
+                MenuAction::OpenInNewTab(link.clone()),
+            )));
+            entries.push(Some((
+                "Copy link address".into(),
+                MenuAction::CopyText(link.clone()),
+            )));
+            entries.push(None);
+        }
+        if let Some(image) = &menu.image {
+            entries.push(Some((
+                "Open image in new tab".into(),
+                MenuAction::OpenInNewTab(image.clone()),
+            )));
+            entries.push(Some((
+                "Copy image address".into(),
+                MenuAction::CopyText(image.clone()),
+            )));
+            entries.push(None);
+        }
+        if !menu.selection.trim().is_empty() {
+            entries.push(Some((
+                "Copy".into(),
+                MenuAction::CopyText(menu.selection.clone()),
+            )));
+            let shown: String = menu.selection.trim().chars().take(24).collect();
+            let ellipsis = if menu.selection.trim().chars().count() > 24 {
+                "…"
+            } else {
+                ""
+            };
+            entries.push(Some((
+                format!("Search for \u{201c}{shown}{ellipsis}\u{201d}"),
+                MenuAction::Search(menu.selection.trim().to_owned()),
+            )));
+            entries.push(None);
+        }
+        if menu.editable {
+            entries.push(Some(("Paste".into(), MenuAction::Paste)));
+            entries.push(None);
+        }
+        let tab = self.tab();
+        if !tab.history.is_empty() {
+            entries.push(Some(("Back".into(), MenuAction::Back)));
+        }
+        if !tab.forward.is_empty() {
+            entries.push(Some(("Forward".into(), MenuAction::Forward)));
+        }
+        entries.push(Some(("Reload".into(), MenuAction::Reload)));
+        entries
+    }
+
+    /// Runs a context menu entry and closes the menu.
+    #[cfg(feature = "script")]
+    fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_mut().context_menu = None;
+        window.focus(&self.focus);
+        match action {
+            MenuAction::OpenInNewTab(url) => self.open_link_in_tab(self.active, url, true),
+            MenuAction::CopyText(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text))
+            }
+            MenuAction::Search(text) => {
+                let url = address::search_url(&text);
+                self.open_link_in_tab(self.active, url, false);
+            }
+            MenuAction::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.live_input(aero::script::process::InputEvent::Paste { text });
+                }
+            }
+            MenuAction::Back => self.tab_mut().traverse(false),
+            MenuAction::Forward => self.tab_mut().traverse(true),
+            MenuAction::Reload => self.tab_mut().reload(),
+        }
+    }
+
+    /// The shown tab's context menu at the pointer.
+    #[cfg(feature = "script")]
+    fn context_menu_view(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        const ROW: f32 = 28.;
+        let tab = self.tab();
+        let menu = tab.context_menu.as_ref()?;
+        let entries = self.menu_entries(menu);
+        let height = entries
+            .iter()
+            .map(|entry| if entry.is_some() { ROW } else { 9. })
+            .sum::<f32>()
+            + 10.;
+        let width = 230.;
+        let (surface_width, surface_height) = (tab.surface.0 as f32, tab.surface.1 as f32);
+        let (x, y) = (menu.x * tab.zoom, menu.y * tab.zoom);
+        let left = if x + width > surface_width {
+            (x - width).max(0.)
+        } else {
+            x
+        };
+        let top = if y + height > surface_height {
+            (y - height).max(0.)
+        } else {
+            y
+        };
+        let rows = entries.into_iter().enumerate().map(|(index, entry)| {
+            let Some((label, action)) = entry else {
+                return div()
+                    .id(("menu-separator", index))
+                    .my(px(4.))
+                    .h(px(1.))
+                    .bg(rgb(0xe3e7ed));
+            };
+            div()
+                .id(("menu-entry", index))
+                .h(px(ROW))
+                .flex()
+                .items_center()
+                .px_3()
+                .text_sm()
+                .text_color(rgb(0x202934))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(|row| row.bg(rgb(0xeef2f7)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.menu_action(action.clone(), window, cx);
+                    cx.notify();
+                }))
+        });
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                    this.tab_mut().context_menu = None;
+                    window.focus(&this.focus);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("context-menu")
+                        .track_focus(&self.popup_focus)
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.tab_mut().context_menu = None;
+                                window.focus(&this.focus);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(width))
+                        .py(px(4.))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(0xc3cad4))
+                        .bg(rgb(0xffffff))
+                        .children(rows),
+                ),
+        )
     }
 
     /// The shown tab's open select list, under (or above) its select.
@@ -2787,14 +2983,18 @@ impl Render for Browser {
         {
             let tab = self.tab();
             let key = (tab.id, tab.popups);
-            match &tab.select_popup {
-                Some(popup) if self.shown_popup != Some(key) => {
+            match (&tab.select_popup, &tab.context_menu) {
+                (Some(popup), _) if self.shown_popup != Some(key) => {
                     self.popup_highlight = usize::try_from(popup.selected).unwrap_or(0);
                     self.shown_popup = Some(key);
                     window.focus(&self.popup_focus);
                 }
-                Some(_) => {}
-                None => self.shown_popup = None,
+                (None, Some(_)) if self.shown_popup != Some(key) => {
+                    self.shown_popup = Some(key);
+                    window.focus(&self.popup_focus);
+                }
+                (None, None) => self.shown_popup = None,
+                _ => {}
             }
         }
         let waiting = self.active_dialog().is_some();
@@ -2830,7 +3030,7 @@ impl Render for Browser {
         let dialog = self.dialog_view(window, cx);
         let start = self.new_tab_page(cx);
         #[cfg(feature = "script")]
-        let popup = self.popup_view(cx);
+        let popup = self.popup_view(cx).or_else(|| self.context_menu_view(cx));
         #[cfg(not(feature = "script"))]
         let popup: Option<gpui::Div> = None;
         let zoom = self.tab().zoom;

@@ -27,6 +27,8 @@ pub struct ScriptClient {
     open_windows: Vec<super::process::OpenWindow>,
     /// A `<select>` list the page opened, until `take_select_popup`.
     select_popup: Option<super::process::SelectPopup>,
+    /// A right click the page let through, until `take_context_menu`.
+    context_menu: Option<super::process::ContextMenu>,
 }
 
 /// What a page did with an input event (`ScriptClient::input`).
@@ -152,6 +154,7 @@ impl ScriptClient {
             navigation: None,
             open_windows: Vec::new(),
             select_popup: None,
+            context_menu: None,
         }
     }
     fn send(&mut self, command: Command) -> Result<Reply> {
@@ -270,11 +273,15 @@ impl ScriptClient {
                 navigation,
                 open_windows,
                 select_popup,
+                context_menu,
             } = std::mem::take(page);
             self.scroll_y = scroll_y;
             self.open_windows.extend(open_windows);
             if select_popup.is_some() {
                 self.select_popup = select_popup;
+            }
+            if context_menu.is_some() {
+                self.context_menu = context_menu;
             }
             if navigation.is_some() {
                 self.navigation = navigation;
@@ -686,6 +693,9 @@ impl ScriptClient {
         self.navigation.take()
     }
     /// Tabs the page opened (`target=_blank` links, `window.open`).
+    pub fn take_context_menu(&mut self) -> Option<super::process::ContextMenu> {
+        self.context_menu.take()
+    }
     pub fn take_select_popup(&mut self) -> Option<super::process::SelectPopup> {
         self.select_popup.take()
     }

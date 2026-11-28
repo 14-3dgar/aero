@@ -170,6 +170,9 @@ pub(super) struct Agent {
     /// A `<select>` list the page opened (`openSelect`), until the host
     /// takes it with a reply.
     select_popup: Option<super::process::SelectPopup>,
+    /// A right click the page let through (`contextMenu`), until the host
+    /// takes it with a reply.
+    context_menu: Option<super::process::ContextMenu>,
     /// The painted text selection: its realm and range (`paintSelection`).
     selection: Option<(usize, crate::render::selection::TextRange)>,
     /// Find in page in the top-level document: the query and the active
@@ -724,6 +727,13 @@ pub(super) fn take_navigation() -> Option<String> {
             .and_then(|agent| agent.navigation.take())
     })
 }
+pub(super) fn take_context_menu() -> Option<super::process::ContextMenu> {
+    AGENT.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().and_then(|agent| agent.context_menu.take()))
+    })
+}
 pub(super) fn take_select_popup() -> Option<super::process::SelectPopup> {
     AGENT.with(|slot| {
         slot.try_borrow_mut()
@@ -968,6 +978,7 @@ impl Agent {
             clipboard: None,
             open_windows: Vec::new(),
             select_popup: None,
+            context_menu: None,
             selection: None,
             find: None,
             found: None,
@@ -2215,6 +2226,23 @@ impl Agent {
                         .push(super::process::OpenWindow { url, background });
                 }
                 return Ok(json!(opened));
+            }
+            "contextMenu" => {
+                let mut menu: super::process::ContextMenu = serde_json::from_str(request.text(0)?)
+                    .map_err(|error| anyhow::anyhow!("invalid context menu: {error}"))?;
+                // Keep what the browser shows and copies reasonable.
+                const MAX_TEXT: usize = 1 << 20;
+                if menu.selection.len() > MAX_TEXT {
+                    let mut end = MAX_TEXT;
+                    while !menu.selection.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    menu.selection.truncate(end);
+                }
+                menu.link = menu.link.filter(|url| url.len() <= 8192);
+                menu.image = menu.image.filter(|url| url.len() <= 8192);
+                self.context_menu = Some(menu);
+                return Ok(Json::Null);
             }
             "openSelect" => {
                 let popup: super::process::SelectPopup = serde_json::from_str(request.text(0)?)

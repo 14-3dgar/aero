@@ -203,6 +203,7 @@
         }
       } else if (button === 2 && allowed) {
         allowed = fireClick('contextmenu', target, x, y, bits, button, 0);
+        if (allowed && globalThis.frameElement == null) contextMenu(target, x, y);
       }
       return allowed;
     }
@@ -381,6 +382,19 @@
     N.setSelectedIndex(handle, index);
     trusted(wrap(handle), new Event('input', {bubbles: true, composed: true}));
     trusted(wrap(handle), new Event('change', {bubbles: true}));
+  };
+  // The browser's context menu: what the right click was on.
+  const contextMenu = (target, x, y) => {
+    let link = null, image = null, editableTarget = false;
+    for (const handle of elementChain(target)) {
+      const node = wrap(handle);
+      if (link === null && (isHTML(node, 'a') || isHTML(node, 'area')) && node.hasAttribute('href') && node.href) link = node.href;
+      if (image === null && isHTML(node, 'img') && node.currentSrc) image = node.currentSrc;
+      if (editable(handle)) editableTarget = true;
+    }
+    const selection = document.getSelection();
+    const text = selection === null ? '' : selection.toString();
+    call('contextMenu', 0, JSON.stringify({x, y, link, image, selection: text, editable: editableTarget}));
   };
   const selectKey = (handle, key) => {
     if ((key === 'Enter' || key === ' ') && opensList(handle)) { openList(handle); return true; }

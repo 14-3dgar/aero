@@ -853,3 +853,43 @@ fn selects_open_a_list_whose_choice_changes_them() {
     check(&mut client, "s.value === 'c' && log.length === 2");
     client.close().unwrap();
 }
+
+#[test]
+fn right_clicks_report_what_they_were_on_unless_the_page_cancels() {
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0; font: 20px sans-serif } a, p { display: block; height: 30px; margin: 0 }</style>
+        <a href="/next">link</a><p id=own oncontextmenu="event.preventDefault()">own menu</p>"#,
+    );
+    let right = |client: &mut ScriptClient, y: f32| {
+        for down in [true, false] {
+            let (x, button, clicks, modifiers) = (10., 2, 1, NONE);
+            send(
+                client,
+                if down {
+                    InputEvent::PointerDown {
+                        x,
+                        y,
+                        button,
+                        clicks,
+                        modifiers,
+                    }
+                } else {
+                    InputEvent::PointerUp {
+                        x,
+                        y,
+                        button,
+                        clicks,
+                        modifiers,
+                    }
+                },
+            );
+        }
+    };
+    right(&mut client, 10.);
+    let menu = client.take_context_menu().expect("a menu for the link");
+    assert_eq!(menu.link.as_deref(), Some("https://example.test/next"));
+    assert_eq!((menu.x, menu.y, menu.editable), (10., 10., false));
+    right(&mut client, 40.);
+    assert_eq!(client.take_context_menu(), None, "the page showed its own");
+    client.close().unwrap();
+}
