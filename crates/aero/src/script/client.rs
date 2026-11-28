@@ -23,6 +23,8 @@ pub struct ScriptClient {
     scroll_y: f32,
     /// A navigation the page requested, until `take_navigation`.
     navigation: Option<String>,
+    /// Tabs the page opened, until `take_open_windows`.
+    open_windows: Vec<super::process::OpenWindow>,
 }
 
 /// What a page did with an input event (`ScriptClient::input`).
@@ -142,6 +144,7 @@ impl ScriptClient {
             console: Vec::new(),
             scroll_y: 0.,
             navigation: None,
+            open_windows: Vec::new(),
         }
     }
     fn send(&mut self, command: Command) -> Result<Reply> {
@@ -258,8 +261,10 @@ impl ScriptClient {
             let PageState {
                 scroll_y,
                 navigation,
+                open_windows,
             } = std::mem::take(page);
             self.scroll_y = scroll_y;
+            self.open_windows.extend(open_windows);
             if navigation.is_some() {
                 self.navigation = navigation;
             }
@@ -655,6 +660,10 @@ impl ScriptClient {
     /// `location`, form submission), as an absolute URL.
     pub fn take_navigation(&mut self) -> Option<String> {
         self.navigation.take()
+    }
+    /// Tabs the page opened (`target=_blank` links, `window.open`).
+    pub fn take_open_windows(&mut self) -> Vec<super::process::OpenWindow> {
+        std::mem::take(&mut self.open_windows)
     }
     /// Console messages the page logged since the last call.
     pub fn take_console(&mut self) -> Vec<super::ConsoleMessage> {

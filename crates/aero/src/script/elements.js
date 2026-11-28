@@ -304,7 +304,7 @@
       switch (kind.local) {
         case 'a': case 'area':
           if (!N.hasAttribute(handle, 'href')) return null;
-          return {run() { K.realmOf(handle).followHyperlink(node); }};
+          return {run(event) { K.realmOf(handle).followHyperlink(node, event); }};
         case 'label': {
           // Clicking a label clicks its control, unless the click was on the
           // control (or inside it) already.

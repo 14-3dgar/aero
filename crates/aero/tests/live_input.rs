@@ -609,3 +609,93 @@ fn pointer_and_key_input_reach_the_documents_of_iframes() {
     );
     client.close().unwrap();
 }
+
+#[test]
+fn new_tabs_open_from_links_and_window_open_with_user_activation() {
+    use aero::script::process::OpenWindow;
+    let mut client = open_page(
+        r##"<!doctype html><style>body { margin: 0 } a { display: block; height: 20px }</style>
+        <a id=blank href="a.html" target="_blank">blank</a>
+        <a id=plain href="b.html">plain</a>
+        <a id=named href="c.html" target="elsewhere">named</a>
+        <a id=opener href="#" onclick="window.opened = open('d.html'); return false">open</a>
+        <script>window.early = open('e.html');</script>"##,
+    );
+    let tab = |url: &str, background: bool| OpenWindow {
+        url: format!("https://example.test/dir/{url}"),
+        background,
+    };
+    // Without user activation window.open is blocked.
+    assert!(client.take_open_windows().is_empty());
+    check(&mut client, "window.early === null");
+    // A target=_blank link opens a tab in front.
+    click(&mut client, 5., 5.);
+    assert_eq!(client.take_open_windows(), [tab("a.html", false)]);
+    assert!(client.take_navigation().is_none());
+    // Ctrl-click opens a plain link in a background tab; a middle click too.
+    let control = Modifiers {
+        control: true,
+        ..NONE
+    };
+    for down in [true, false] {
+        let (x, y, button, clicks, modifiers) = (5., 25., 0, 1, control);
+        send(
+            &mut client,
+            if down {
+                InputEvent::PointerDown {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    modifiers,
+                }
+            } else {
+                InputEvent::PointerUp {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    modifiers,
+                }
+            },
+        );
+    }
+    assert_eq!(client.take_open_windows(), [tab("b.html", true)]);
+    for down in [true, false] {
+        let (x, y, button, clicks, modifiers) = (5., 25., 1, 1, NONE);
+        send(
+            &mut client,
+            if down {
+                InputEvent::PointerDown {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    modifiers,
+                }
+            } else {
+                InputEvent::PointerUp {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    modifiers,
+                }
+            },
+        );
+    }
+    assert_eq!(client.take_open_windows(), [tab("b.html", true)]);
+    assert!(client.take_navigation().is_none());
+    // A target naming no frame opens a tab.
+    click(&mut client, 5., 45.);
+    assert_eq!(client.take_open_windows(), [tab("c.html", false)]);
+    // window.open from a click handler opens one tab and returns null.
+    click(&mut client, 5., 65.);
+    assert_eq!(client.take_open_windows(), [tab("d.html", false)]);
+    check(&mut client, "window.opened === null");
+    // Opening used up the activation.
+    check(&mut client, "open('f.html') === null");
+    advance(&mut client);
+    assert!(client.take_open_windows().is_empty());
+    client.close().unwrap();
+}

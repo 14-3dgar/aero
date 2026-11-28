@@ -282,9 +282,11 @@
 
   // Following a hyperlink: the anchor's realm navigates its own document.
   // An <a> navigates even when disconnected, but not from a document made by
-  // script (not fully active). Downloads and other browsing contexts
-  // (target names other than the current one) are not supported yet.
-  realm.followHyperlink = element => {
+  // script (not fully active). `_blank`, a target naming no frame, or a
+  // click with Ctrl/Meta/Shift (`event`) or the middle button
+  // (`background`) opens a new tab instead; Ctrl/Meta and the middle
+  // button leave it in the background, as in Chrome.
+  realm.followHyperlink = (element, event = null, background = false) => {
     const handle = id(element);
     if (N.ownerDocument(handle) !== id(document)) return;
     const href = N.getAttribute(handle, 'href');
@@ -293,17 +295,54 @@
       consoleEmit('warn', `Aero: downloading ${href} is not supported yet`);
       return;
     }
+    const record = N.urlParse(href, nodeBaseURL(handle));
+    if (record === null) return;
+    const url = record[HREF];
     const target = (N.getAttribute(handle, 'target') ?? '').toLowerCase();
-    // Aero has one window and no tabs: a new browsing context (_blank)
-    // replaces the current document.
-    const current = target === '' || target === '_self' || target === '_blank' ||
-      ((target === '_parent' || target === '_top') && realm.parent === null);
-    if (!current) {
-      consoleEmit('warn', `Aero: following ${href} into target '${target}' is not supported yet`);
+    const control = event !== null && (event.ctrlKey || event.metaKey);
+    const tab = background || control || (event !== null && event.shiftKey);
+    const isScript = url.slice(0, 11).toLowerCase() === 'javascript:';
+    if (tab && !isScript) { call('openWindow', 0, url, background || (control && !event.shiftKey)); return; }
+    if (target === '' || target === '_self' || ((target === '_parent' || target === '_top') && realm.parent === null)) {
+      navigate(url, false);
       return;
     }
-    const record = N.urlParse(href, nodeBaseURL(handle));
-    if (record !== null) navigate(record[HREF], false);
+    if (target === '_top' || target === '_parent') {
+      const record = target === '_top' ? realm.top : realm.parent;
+      realm.viewWindow(record).location.href = url;
+      return;
+    }
+    const frame = target === '_blank' ? null : realm.top.childRecordNamed?.(target) ?? realm.childRecordNamed?.(target) ?? null;
+    if (frame !== null) { realm.viewWindow(frame).location.href = url; return; }
+    if (!isScript) call('openWindow', 0, url, false);
+  };
+  // window.open: a new tab (with the user's activation, else blocked) for
+  // the URL resolved against the entry document; `_self`, `_top` and
+  // `_parent` navigate those windows. There is no opener relationship:
+  // it returns null as for a blocked or `noopener` popup.
+  globalThis.open = function open(url = '', target = '_blank', features = '') {
+    url = usv(url);
+    target = String(target);
+    const lowered = target.toLowerCase();
+    const resolved = url === '' ? 'about:blank' : N.urlParse(url, baseURL())?.[HREF];
+    if (resolved === undefined) throw new DOMException(`Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`, 'SyntaxError');
+    if (lowered === '_self' || ((lowered === '_top' || lowered === '_parent') && realm.parent === null)) {
+      if (url !== '') navigate(resolved, false);
+      return globalThis;
+    }
+    if (lowered === '_top' || lowered === '_parent') {
+      const record = lowered === '_top' ? realm.top : realm.parent;
+      if (url !== '') realm.viewWindow(record).location.href = resolved;
+      return realm.viewWindow(record);
+    }
+    const frame = lowered === '_blank' || lowered === '' ? null : realm.top.childRecordNamed?.(target) ?? null;
+    if (frame !== null) {
+      if (url !== '') realm.viewWindow(frame).location.href = resolved;
+      return realm.viewWindow(frame);
+    }
+    if (resolved === 'about:blank' || resolved.slice(0, 11).toLowerCase() === 'javascript:') return null;
+    call('openWindow', 0, resolved, false);
+    return null;
   };
   // HTMLHyperlinkElementUtils over the href attribute, resolved against the
   // document base URL.

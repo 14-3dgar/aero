@@ -167,6 +167,18 @@ pub struct PageState {
     /// A navigation of the top-level document the page started (link
     /// activation, `location`), as an absolute URL.
     pub navigation: Option<String>,
+    /// New tabs the page opened (`target=_blank` links, `window.open`).
+    #[serde(default)]
+    pub open_windows: Vec<OpenWindow>,
+}
+
+/// A new top-level browsing context the page asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenWindow {
+    /// The absolute URL to load in it.
+    pub url: String,
+    /// Opened without taking focus (a Ctrl-click or middle click).
+    pub background: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -618,6 +630,7 @@ fn page_state() -> PageState {
     PageState {
         scroll_y: super::host::scroll_y(),
         navigation: super::host::take_navigation(),
+        open_windows: super::host::take_open_windows(),
     }
 }
 
@@ -1216,6 +1229,13 @@ fn input_source(
 ) -> Result<(super::SessionAction, Option<(usize, crate::dom::NodeId)>)> {
     const INPUT: &str = "globalThis[Symbol.for('aero.input')]";
     let alive = |realm: usize| super::host::realm_alive(realm);
+    // Activation-triggering input (HTML: keydown other than Escape,
+    // mousedown) lets the page open a tab.
+    if matches!(event, InputEvent::PointerDown { .. })
+        || matches!(event, InputEvent::KeyDown { key, .. } if key != "Escape")
+    {
+        super::host::note_user_activation();
+    }
     // Pointer events: the realm hit, plus a leave in the realm the pointer
     // was over before when it changed.
     let pointer = |x: f32,

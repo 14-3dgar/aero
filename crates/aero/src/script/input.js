@@ -172,6 +172,14 @@
       }
     } else if (button === 1) {
       allowed = fireClick('auxclick', target, x, y, bits, 1, clicks);
+      // A middle click on a link opens it in a background tab.
+      if (allowed && connectedElement(target)) {
+        const link = elementChain(target).find(handle => {
+          const kind = kindOf(wrap(handle));
+          return kind.namespace === HTML_NS && (kind.local === 'a' || kind.local === 'area') && N.hasAttribute(handle, 'href');
+        });
+        if (link !== undefined) K.realmOf(link).followHyperlink(wrap(link), null, true);
+      }
     }
     return allowed;
   };

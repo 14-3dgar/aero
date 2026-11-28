@@ -118,6 +118,8 @@ pub struct LiveFrame {
 pub enum LiveEvent {
     /// The page navigated (a link, `location`, a form) to this absolute URL.
     Navigate { epoch: u64, url: String },
+    /// The page opened a new tab (a `target=_blank` link, `window.open`).
+    OpenTab { url: String, background: bool },
     /// The user copied text from the page.
     Copy { text: String },
     /// The document's session failed; it stays on its last frame.
@@ -365,6 +367,17 @@ impl Outbox {
         if let Some(url) = client.take_navigation() {
             let epoch = session.epoch;
             self.publish(|shared| shared.events.push(LiveEvent::Navigate { epoch, url }));
+        }
+        let opened = client.take_open_windows();
+        if !opened.is_empty() {
+            self.publish(|shared| {
+                shared
+                    .events
+                    .extend(opened.into_iter().map(|open| LiveEvent::OpenTab {
+                        url: open.url,
+                        background: open.background,
+                    }))
+            });
         }
     }
 }

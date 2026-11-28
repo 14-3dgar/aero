@@ -164,6 +164,9 @@ pub(super) struct Agent {
     navigation: Option<String>,
     /// Text the user copied from the page (`setClipboard`), for the host.
     clipboard: Option<String>,
+    /// New top-level browsing contexts (tabs) the page asked for
+    /// (`openWindow`), until the host takes them with a reply.
+    open_windows: Vec<super::process::OpenWindow>,
     /// Render revision of the whole agent: any document's change dirties
     /// every observation cache (conservative, never stale).
     revision: u64,
@@ -710,6 +713,39 @@ pub(super) fn take_navigation() -> Option<String> {
             .and_then(|agent| agent.navigation.take())
     })
 }
+pub(super) fn take_open_windows() -> Vec<super::process::OpenWindow> {
+    AGENT.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| {
+                slot.as_mut()
+                    .map(|agent| std::mem::take(&mut agent.open_windows))
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// How long a user's press or key keeps the page allowed to open a tab
+/// (HTML's transient activation duration; Chrome uses 5 s).
+const ACTIVATION_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+thread_local! {
+    static USER_ACTIVATION: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+/// Records trusted input that activates the page (a press, a key).
+pub(super) fn note_user_activation() {
+    USER_ACTIVATION.with(|at| at.set(Some(std::time::Instant::now())));
+}
+/// Whether the page has transient activation; using it ends it.
+fn consume_user_activation() -> bool {
+    USER_ACTIVATION.with(|at| {
+        let active = at
+            .get()
+            .is_some_and(|at| at.elapsed() < ACTIVATION_DURATION);
+        at.set(None);
+        active
+    })
+}
 pub(super) fn take_clipboard() -> Option<String> {
     AGENT.with(|slot| {
         slot.try_borrow_mut()
@@ -904,6 +940,7 @@ impl Agent {
             input_result: None,
             navigation: None,
             clipboard: None,
+            open_windows: Vec::new(),
             revision: 0,
             pending_scripts: Vec::new(),
             rerun_insertion: false,
@@ -2010,6 +2047,19 @@ impl Agent {
             "setClipboard" => {
                 self.clipboard = Some(request.text(0)?.to_owned());
                 return Ok(Json::Null);
+            }
+            "openWindow" => {
+                // A new tab for an absolute URL. Only with transient user
+                // activation, which opening consumes (popup blocking).
+                const MAX_OPEN: usize = 16;
+                let url = request.text(0)?.to_owned();
+                let background = request.args.get(1).and_then(Json::as_bool) == Some(true);
+                let opened = consume_user_activation() && self.open_windows.len() < MAX_OPEN;
+                if opened {
+                    self.open_windows
+                        .push(super::process::OpenWindow { url, background });
+                }
+                return Ok(json!(opened));
             }
             "inputResult" => {
                 self.input_result = Some(
