@@ -1476,6 +1476,29 @@ mod tests {
     }
 
     #[test]
+    fn pre_wrap_text_wraps_at_spaces_in_shrink_to_fit_boxes() {
+        // A centered column flex item shrinks to its container: its
+        // pre-wrap text breaks at preserved spaces instead of setting a
+        // min-content of the whole line.
+        let d = parse(b"<style>body{margin:0;font:16px monospace} .o{display:flex;flex-direction:column;align-items:center;width:100px} .i{background:red;white-space:pre-wrap}</style>\
+            <div class=o><div class=i>aaaa bbbb cccc dddd</div></div>").unwrap();
+        let list = layout(&d, 400).unwrap();
+        let item = list.items.iter().find_map(|i| match i {
+            DisplayItem::Rect {
+                rect,
+                color: [255, 0, 0, 255],
+            } => Some(*rect),
+            _ => None,
+        });
+        // fit-content: the available width (less than max-content).
+        let item = item.unwrap();
+        assert!((item.width - 100.).abs() < 0.01, "{item:?}");
+        let lines: std::collections::BTreeSet<i32> =
+            texts(&list).iter().map(|t| t.2 as i32).collect();
+        assert_eq!(lines.len(), 2, "{:?}", texts(&list));
+    }
+
+    #[test]
     fn blocks_inside_inlines_are_laid_out_as_blocks() {
         let d = parse(b"<style>body{margin:0;font:16px sans-serif}</style>a<a href=/x><div style=width:10px;height:10px;margin-top:5px;background:red></div><div>in</div></a>b").unwrap();
         let list = layout(&d, 400).unwrap();

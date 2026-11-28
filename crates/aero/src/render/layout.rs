@@ -1203,16 +1203,30 @@ impl<'a> Layout<'a> {
                         // The pieces inline layout places (and shapes, so the
                         // shape cache serves both passes).
                         let line = preserved_line(line);
-                        let w = if nowrap {
-                            measure(&line)
-                        } else {
-                            line.split_inclusive(' ').map(measure).sum()
-                        };
-                        acc.line += w;
-                        acc.word += w;
-                        if !nowrap {
-                            acc.word_break();
+                        if nowrap {
+                            let w = measure(&line);
+                            acc.line += w;
+                            acc.word += w;
+                            continue;
                         }
+                        // A preserved space is a soft wrap opportunity after
+                        // it (CSS Text 3 §4.1.2); with pre-wrap it hangs at
+                        // the end of the line, so it adds no min-content.
+                        let hang = s.white_space == WhiteSpace::PreWrap;
+                        for piece in line.split_inclusive(' ') {
+                            let w = measure(piece);
+                            acc.line += w;
+                            let word = piece.trim_end_matches(' ');
+                            acc.word += if hang && word.len() < piece.len() {
+                                if word.is_empty() { 0. } else { measure(word) }
+                            } else {
+                                w
+                            };
+                            if piece.ends_with(' ') {
+                                acc.word_break();
+                            }
+                        }
+                        acc.word_break();
                     }
                     return;
                 }
