@@ -797,10 +797,24 @@ impl Driver {
             && last.elapsed() >= Duration::from_millis(500)
         {
             *last = Instant::now();
-            let errors = client.evaluate(format!(
-                "try {{ console.log('probe:', JSON.stringify({expression})) }} catch (e) {{ console.log('probe error:', String(e)) }}"
-            ))?;
-            report(&errors, "probe");
+            // `AERO_LIVE_PROBE_REALMS=n`: also in the first n-1 frames'
+            // documents (cross-origin ones included: this is diagnostics).
+            let realms = std::env::var("AERO_LIVE_PROBE_REALMS")
+                .ok()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 32);
+            for realm in 0..realms {
+                let source = format!(
+                    "try {{ console.log('probe[{realm}]:', JSON.stringify({expression})) }} catch (e) {{ console.log('probe error:', String(e)) }}"
+                );
+                let errors = if realm == 0 {
+                    client.evaluate(source)?
+                } else {
+                    client.evaluate_in(realm, source).unwrap_or_default()
+                };
+                report(&errors, "probe");
+            }
         }
         // The renderer already prints the page console to stderr.
         client.take_console();

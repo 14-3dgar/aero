@@ -442,6 +442,13 @@ impl ScriptClient {
     pub fn evaluate(&mut self, source: String) -> Result<Vec<String>> {
         self.evaluate_with_loader(source, None)
     }
+    /// Evaluates `source` in document realm `realm` (diagnostics).
+    pub fn evaluate_in(&mut self, realm: usize, source: String) -> Result<Vec<String>> {
+        match self.send_with_loader(Command::EvaluateIn { realm, source }, None)? {
+            Reply::Ready { errors, .. } => Ok(errors),
+            _ => anyhow::bail!("unexpected evaluation response"),
+        }
+    }
     pub fn evaluate_with_resources(
         &mut self,
         source: String,

@@ -50,6 +50,12 @@ pub enum Command {
     Evaluate {
         source: String,
     },
+    /// Evaluates `source` in the document realm `realm` (0: the top-level
+    /// document; iframes' documents follow), for diagnostics.
+    EvaluateIn {
+        realm: usize,
+        source: String,
+    },
     Advance {
         timestamp_ms: f64,
         #[serde(default)]
@@ -1249,6 +1255,20 @@ fn serve_with(
                         }
                         pending.set(Some(id));
                         return Ok(Some(source.into()));
+                    }
+                    Command::EvaluateIn { realm, source } => {
+                        if source.len() > engine.limits().script_bytes {
+                            respond(
+                                output,
+                                id,
+                                Err(anyhow::anyhow!("script exceeds input size limit")),
+                            )?;
+                            continue;
+                        }
+                        pending.set(Some(id));
+                        return Ok(Some(super::SessionAction::EvaluateIn(vec![(
+                            realm, source,
+                        )])));
                     }
                 }
             }
