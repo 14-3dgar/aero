@@ -441,14 +441,18 @@ impl Tab {
             Ok(path) => format!("Downloaded {}", path.display()),
             Err(error) => format!("Download of {} failed: {error:#}", download.file_name),
         };
+        let blank = !self.restore_shown();
+        Some(TabRequest::Downloaded { message, blank })
+    }
+
+    /// Goes back to the page shown before the navigation in progress (a
+    /// download, or the user stopped it); false when there was none.
+    fn restore_shown(&mut self) -> bool {
         self.status.clear();
         let Some(shown) = self.shown.take() else {
             self.location = Location::Blank;
             self.document = None;
-            return Some(TabRequest::Downloaded {
-                message,
-                blank: true,
-            });
+            return false;
         };
         if shown.remembered {
             self.history.pop();
@@ -463,10 +467,36 @@ impl Tab {
             self.page_url = shown.page_url;
         }
         self.status.clear();
-        Some(TabRequest::Downloaded {
-            message,
-            blank: false,
-        })
+        true
+    }
+
+    /// Stops a navigation still waiting for its response.
+    fn stop(&mut self) -> bool {
+        if !self.awaiting_response() {
+            return false;
+        }
+        self.restore_shown();
+        true
+    }
+
+    /// How far the shown page has loaded (None: loaded): waiting for the
+    /// response, for the first frame, or for the rest of its resources.
+    fn load_progress(&self) -> Option<f32> {
+        if self.failed_epoch == Some(self.epoch) || self.location == Location::Blank {
+            return None;
+        }
+        if self.awaiting_response() {
+            return Some(0.2);
+        }
+        if self.status == "Loading…" {
+            return Some(0.5);
+        }
+        let resources = match &self.page {
+            Page::Static(page) => page.loading_resources,
+            #[cfg(feature = "script")]
+            Page::Live(live) => live.page.is_loading(),
+        };
+        resources.then_some(0.8)
     }
 
     /// The URL the address bar shows: the document's after redirects once
@@ -2215,6 +2245,9 @@ impl Browser {
                 }
             }
             ("9", true, false, false) => self.select_tab(count - 1, window),
+            ("escape", false, false, false) if self.tab().awaiting_response() => {
+                self.tab_mut().stop();
+            }
             // Escape stops a page stuck in a script.
             ("escape", false, false, false) if self.tab().hung => {
                 let tab = self.tab_mut();
@@ -3179,6 +3212,7 @@ impl Render for Browser {
                 div()
                     .h(px(TOOLBAR))
                     .flex_none()
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -3186,6 +3220,15 @@ impl Render for Browser {
                     .bg(rgb(0xffffff))
                     .border_b_1()
                     .border_color(rgb(0xd5dbe3))
+                    .children(self.tab().load_progress().map(|progress| {
+                        div()
+                            .absolute()
+                            .left_0()
+                            .bottom(px(-1.))
+                            .h(px(2.))
+                            .w(gpui::relative(progress))
+                            .bg(rgb(0x3b82f6))
+                    }))
                     .child(
                         button("back", "←", back).on_click(cx.listener(|this, _, _, cx| {
                             this.tab_mut().traverse(false);
@@ -3198,12 +3241,17 @@ impl Render for Browser {
                             cx.notify();
                         },
                     )))
-                    .child(
+                    .child(if self.tab().awaiting_response() {
+                        button("stop", "✕", true).on_click(cx.listener(|this, _, _, cx| {
+                            this.tab_mut().stop();
+                            cx.notify();
+                        }))
+                    } else {
                         button("reload", "↻", true).on_click(cx.listener(|this, _, _, cx| {
                             this.tab_mut().reload();
                             cx.notify();
-                        })),
-                    )
+                        }))
+                    })
                     .child(div().w(px(6.)))
                     .child(address)
                     .children(zoom_badge)

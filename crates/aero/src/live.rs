@@ -166,6 +166,9 @@ struct Shared {
     found: (u32, u32),
     /// The open document's URL as it now is (pushState, fragments).
     url: String,
+    /// Whether the open document is still loading (scripts, stylesheets,
+    /// images).
+    loading: bool,
     /// Since when the driver has been in a renderer call, and how to end that
     /// renderer.
     busy: Option<(Instant, RendererKiller)>,
@@ -302,6 +305,11 @@ impl LivePage {
             .lock()
             .map(|shared| shared.url.clone())
             .unwrap_or_default()
+    }
+    /// Whether the open document is still loading its scripts, stylesheets
+    /// or images.
+    pub fn is_loading(&self) -> bool {
+        self.shared.lock().is_ok_and(|shared| shared.loading)
     }
     /// How long the page has kept the driver in one renderer call (a script
     /// in a long loop), when it is in one.
@@ -690,6 +698,7 @@ impl Driver {
         self.outbox.publish(|shared| {
             shared.cursor.clear();
             shared.link.clear();
+            shared.loading = true;
             shared.title.clear();
             shared.url.clear();
         });
@@ -872,8 +881,17 @@ impl Driver {
         let (Some(session), Some(client)) = (&self.session, &self.client) else {
             return Ok(wait);
         };
-        if client.is_loading() || session.resources.is_loading() {
+        let loading = client.is_loading() || session.resources.is_loading();
+        if loading {
             wait = Some(wait.map_or(LOADING_POLL, |wait| wait.min(LOADING_POLL)));
+        }
+        let changed = self
+            .outbox
+            .shared
+            .lock()
+            .is_ok_and(|shared| shared.loading != loading);
+        if changed {
+            self.outbox.publish(|shared| shared.loading = loading);
         }
         Ok(wait)
     }
