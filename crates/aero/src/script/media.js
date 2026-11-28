@@ -7,8 +7,9 @@
   // The element's state machine runs here: each rendering step polls the
   // players (realm.mediaStep) and moves readyState, the official playback
   // position, seeking, stalls and the end of playback forward, firing the
-  // spec's events. Simplified: no text, audio or video track lists, no
-  // preload or network states beyond loading/idle, every autoplay allowed.
+  // spec's events. Simplified: no text, audio or video track lists,
+  // preload only distinguishes none (fetching waits for play()), every
+  // autoplay allowed.
   // References: https://html.spec.whatwg.org/#media-elements,
   // https://w3c.github.io/media-source/.
   {
@@ -182,7 +183,7 @@
       state.error = null;
       state.ended = false; state.endedFired = false;
       state.metadata = false; state.width = 0; state.height = 0; state.pictures = 0;
-      state.waiting = false; state.seekTarget = null;
+      state.waiting = false; state.seekTarget = null; state.suspended = null;
       selectResource(element, state);
     };
 
@@ -209,6 +210,20 @@
         return;
       }
       if (url.startsWith('blob:')) { fail('MEDIA_ELEMENT_ERROR: Blob URLs of files are not supported'); return; }
+      // preload=none without autoplay: the resource fetch algorithm suspends
+      // until playback is asked for (no pipeline, no decoders loaded).
+      const handle = handleOf(element);
+      if (state.paused && !N.hasAttribute(handle, 'autoplay') && N.getAttribute(handle, 'preload')?.trim().toLowerCase() === 'none') {
+        state.suspended = url;
+        state.networkState = NETWORK_IDLE;
+        queue(element, 'suspend');
+        return;
+      }
+      openPlayer(element, state, url, fail);
+    };
+    const openPlayer = (element, state, url, fail) => {
+      state.suspended = null;
+      state.networkState = NETWORK_LOADING;
       try {
         state.player = N.mediaPlayerUrl(handleOf(element), url);
       } catch (error) {
@@ -511,6 +526,15 @@
         }
         const promise = new Promise((resolve, reject) => state.promises.push({resolve, reject}));
         if (state.networkState === NETWORK_EMPTY) load(this);
+        if (state.suspended) {
+          const url = state.suspended;
+          openPlayer(this, state, url, message => {
+            state.error = new MediaError(MediaError, 4, message);
+            state.networkState = NETWORK_NO_SOURCE;
+            queue(this, 'error');
+            settlePromises(state, new DOMException(message, 'NotSupportedError'));
+          });
+        }
         if (state.ended && state.endedFired) seek(this, state, 0);
         if (state.paused) {
           state.paused = false;

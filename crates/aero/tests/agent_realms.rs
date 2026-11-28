@@ -40,6 +40,7 @@ fn agents_realms_windows_and_script_documents() {
     cross_realm_event_dispatch(&engine);
     script_documents_and_replace_children(&engine);
     window_navigator_and_media(&engine);
+    media_without_preload_waits_for_play(&engine);
     cross_realm_failures_records_and_limits(&mut engine);
 }
 
@@ -223,6 +224,33 @@ fn window_navigator_and_media(engine: &ScriptEngine) {
          log.push('window');",
     );
     assert_eq!(log, "window,clipboard:undefined");
+}
+
+/// preload=none suspends the resource fetch (no player, no decoders) until
+/// play(); other preload values start loading at once.
+fn media_without_preload_waits_for_play(engine: &ScriptEngine) {
+    let log = run_log(
+        engine,
+        "const video = document.createElement('video');
+         video.preload = 'none';
+         const source = document.createElement('source');
+         source.src = 'https://media.test/clip.webm';
+         video.append(source);
+         document.body.append(video);
+         for (const type of ['loadstart', 'suspend', 'error']) video.addEventListener(type, () => { log.push(type); out(); });
+         video.load();
+         log.push('loaded:' + video.networkState + ':' + (video.currentSrc === 'https://media.test/clip.webm'));
+         video.play().catch(() => {});
+         log.push('played:' + video.networkState);
+         const eager = document.createElement('video');
+         eager.src = 'https://media.test/other.webm';
+         eager.load();
+         log.push('eager:' + eager.networkState);",
+    );
+    assert!(
+        log.starts_with("loaded:1:true,played:2,eager:2,loadstart,suspend"),
+        "{log}"
+    );
 }
 
 fn cross_realm_failures_records_and_limits(engine: &mut ScriptEngine) {
