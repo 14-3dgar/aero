@@ -198,7 +198,8 @@
 
   // matchMedia evaluates with the realm's viewport (prefers-* features take
   // their defaults: light, no-preference). Lists are live: `matches`
-  // re-evaluates; change events are not dispatched yet.
+  // re-evaluates, and lists whose result a resize changed get a `change`
+  // event (CSSOM View §4.2).
   const mediaStates = K.table('mediaQueries');
   const mediaState = list => {
     const state = mediaStates.get(list);
@@ -225,9 +226,40 @@
     const list = Object.create(MediaQueryList.prototype);
     registerTarget(list);
     const media = String(query).trim().replace(/\s+/g, ' ').toLowerCase();
-    mediaStates.set(list, {media, handler: null});
+    mediaStates.set(list, {media, handler: null, matches: N.matchMedia(media)});
+    mediaLists.add(new WeakRef(list));
+    if (mediaLists.size >= mediaPruneAt) {
+      for (const ref of mediaLists) if (!ref.deref()) mediaLists.delete(ref);
+      mediaPruneAt = Math.max(1024, mediaLists.size * 2);
+    }
     return list;
   }, writable: true, enumerable: true, configurable: true});
+  // Lists still alive, to tell of changes.
+  const mediaLists = new Set();
+  let mediaPruneAt = 1024;
+  const mediaEventStates = K.table('mediaQueryListEvents');
+  class MediaQueryListEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      mediaEventStates.set(this, {media: String(init.media ?? ''), matches: Boolean(init.matches)});
+    }
+    get media() { return mediaEventStates.get(this)?.media ?? ''; }
+    get matches() { return mediaEventStates.get(this)?.matches ?? false; }
+  }
+  Object.defineProperty(globalThis, 'MediaQueryListEvent', {value: MediaQueryListEvent, writable: true, configurable: true});
+  // The resize steps: the host calls this when the viewport changed size.
+  Object.defineProperty(globalThis, Symbol.for('aero.resize'), {value: () => {
+    globalThis.dispatchEvent(new Event('resize'));
+    for (const ref of [...mediaLists]) {
+      const list = ref.deref();
+      if (!list) { mediaLists.delete(ref); continue; }
+      const state = mediaStates.get(list);
+      const matches = N.matchMedia(state.media);
+      if (matches === state.matches) continue;
+      state.matches = matches;
+      list.dispatchEvent(new MediaQueryListEvent('change', {media: state.media, matches}));
+    }
+  }});
 
   class Clipboard extends EventTarget {
     constructor() { throw new TypeError('Illegal constructor'); }

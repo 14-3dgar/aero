@@ -649,8 +649,34 @@ pub(super) fn update_viewport(viewport: super::ScriptViewport) -> anyhow::Result
         let agent = slot
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no active document"))?;
-        agent.top().view.borrow_mut().viewport(viewport)
+        let mut view = agent.top().view.borrow_mut();
+        let before = view.inputs.viewport();
+        view.viewport(viewport)?;
+        if (before.width, before.height) != (viewport.width, viewport.height) {
+            note_resized(0);
+        }
+        Ok(())
     })
+}
+
+thread_local! {
+    /// Realms whose viewport changed size since the last turn: they get a
+    /// `resize` event (and media query `change` events) next turn.
+    static RESIZED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_resized(realm: usize) {
+    RESIZED.with(|resized| {
+        let mut resized = resized.borrow_mut();
+        if !resized.contains(&realm) {
+            resized.push(realm);
+        }
+    });
+}
+
+/// The realms resized since the last call (see `RESIZED`).
+pub(super) fn take_resized() -> Vec<usize> {
+    RESIZED.with(|resized| std::mem::take(&mut *resized.borrow_mut()))
 }
 
 pub(super) fn mark_parser_progress() {
@@ -1254,12 +1280,16 @@ impl Agent {
                     let current = view.inputs.viewport();
                     let width = (content.width.round() as u32).clamp(64, 4096);
                     let height = (content.height.round() as u32).clamp(1, 4096);
-                    if (width, height) != (current.width, current.height) {
-                        let _ = view.viewport(super::ScriptViewport {
-                            width,
-                            height,
-                            scroll_y: current.scroll_y,
-                        });
+                    if (width, height) != (current.width, current.height)
+                        && view
+                            .viewport(super::ScriptViewport {
+                                width,
+                                height,
+                                scroll_y: current.scroll_y,
+                            })
+                            .is_ok()
+                    {
+                        note_resized(child);
                     }
                 }
                 if let Some(painted) = self.frame_paint(child, depth + 1) {

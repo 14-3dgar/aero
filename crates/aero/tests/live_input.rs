@@ -893,3 +893,41 @@ fn right_clicks_report_what_they_were_on_unless_the_page_cancels() {
     assert_eq!(client.take_context_menu(), None, "the page showed its own");
     client.close().unwrap();
 }
+
+#[test]
+fn viewport_resizes_fire_resize_and_media_query_changes() {
+    let mut client = open_page(
+        "<!doctype html><script>window.log = [];\
+         addEventListener('resize', () => log.push('resize:' + innerWidth + 'x' + innerHeight));\
+         const query = matchMedia('(max-width: 300px)');\
+         query.addEventListener('change', e => log.push('change:' + e.matches + ':' + e.media));\
+         </script>",
+    );
+    // Scrolling alone is no resize.
+    let errors = client
+        .advance_with_viewport(
+            0.,
+            Some(ScriptViewport {
+                scroll_y: 5.,
+                ..view()
+            }),
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    check(&mut client, "log.length === 0");
+    let narrow = ScriptViewport {
+        width: 250,
+        height: 200,
+        scroll_y: 0.,
+    };
+    let errors = client.advance_with_viewport(0., Some(narrow)).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    check(
+        &mut client,
+        "log.join() === 'resize:250x200,change:true:(max-width: 300px)'",
+    );
+    // The same size again: nothing new.
+    let errors = client.advance_with_viewport(0., Some(narrow)).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    check(&mut client, "log.length === 2");
+}

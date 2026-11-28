@@ -848,6 +848,16 @@ fn evaluate_turn(
             // With the real clock it also ends after a rendering step, so the
             // host can paint. A loading turn runs one task between resource polls.
             anyhow::ensure!(now.is_finite() && now >= 0., "invalid frame timestamp");
+            // Resize steps of documents whose viewport changed size (HTML
+            // "update the rendering"): `resize`, then media query changes.
+            for realm in host::take_resized() {
+                if host::realm_alive(realm) {
+                    let mut source =
+                        Source::inline("globalThis[Symbol.for('aero.resize')]?.()".into());
+                    source.realm = Some(realm);
+                    evaluate_source(runtime, global, value, source, errors, budget);
+                }
+            }
             let real = event_loop::mode() == ClockMode::Real;
             for _ in 0..if turn.loading {
                 1
