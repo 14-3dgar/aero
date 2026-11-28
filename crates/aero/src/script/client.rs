@@ -35,6 +35,8 @@ pub struct InputOutcome {
     pub cursor: String,
     /// Text the user copied or cut, for the system clipboard.
     pub clipboard: Option<String>,
+    /// The `href` of the link under the pointer, as written.
+    pub link: Option<String>,
 }
 
 /// One rasterized frame of a retained document (`ScriptClient::paint`, or
@@ -640,12 +642,14 @@ impl ScriptClient {
                 default_prevented,
                 cursor,
                 clipboard,
+                link,
                 ..
             } => Ok(InputOutcome {
                 errors,
                 default_prevented,
                 cursor,
                 clipboard,
+                link,
             }),
             _ => anyhow::bail!("unexpected input response"),
         }

@@ -268,6 +268,9 @@ pub enum Reply {
         cursor: String,
         /// Text the user copied or cut, for the system clipboard.
         clipboard: Option<String>,
+        /// The `href` of the link under the pointer (top-level document).
+        #[serde(default)]
+        link: Option<String>,
         page: PageState,
     },
     Painted {
@@ -955,6 +958,9 @@ fn serve_with(
                             |(realm, node)| cursor(document, realm, node),
                         ),
                         clipboard: super::host::take_clipboard(),
+                        link: target
+                            .filter(|(realm, _)| *realm == 0)
+                            .and_then(|(_, node)| link_target(document, node)),
                         page: page_state(),
                     }
                 } else {

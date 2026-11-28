@@ -148,6 +148,8 @@ struct Shared {
     /// open document.
     cursor: String,
     title: String,
+    /// The `href` of the link under the pointer (empty: none).
+    link: String,
     /// The open document's URL as it now is (pushState, fragments).
     url: String,
     /// Since when the driver has been in a renderer call, and how to end that
@@ -250,6 +252,13 @@ impl LivePage {
         self.shared
             .lock()
             .map(|shared| shared.cursor.clone())
+            .unwrap_or_default()
+    }
+    /// The `href` of the link under the pointer, as written (empty: none).
+    pub fn link(&self) -> String {
+        self.shared
+            .lock()
+            .map(|shared| shared.link.clone())
             .unwrap_or_default()
     }
     /// The open document's title.
@@ -678,6 +687,10 @@ impl Driver {
         if pointer {
             self.outbox
                 .update(&outcome.cursor, |shared| &mut shared.cursor);
+            self.outbox
+                .update(outcome.link.as_deref().unwrap_or_default(), |shared| {
+                    &mut shared.link
+                });
         }
         if let Some(text) = outcome.clipboard {
             self.outbox

@@ -22,7 +22,6 @@ mod address;
 
 const TAB_STRIP: f32 = 34.;
 const TOOLBAR: f32 = 44.;
-const STATUS_LINE: f32 = 24.;
 /// Where the web surface starts in the window.
 const PAGE_TOP: f32 = TAB_STRIP + TOOLBAR;
 
@@ -90,7 +89,10 @@ struct Tab {
     image: Option<Arc<RenderImage>>,
     /// Replaced frames whose GPU textures are released at the next render.
     retired: Vec<Arc<RenderImage>>,
+    /// A message about the page (loading, a refused navigation).
     status: String,
+    /// Paint statistics of the last frame (shown with `AERO_SHOW_TIMINGS`).
+    metrics: String,
     title: String,
     /// The live document's URL as the page last reported it (history
     /// pushState / replaceState and fragment changes keep the document).
@@ -175,6 +177,7 @@ impl TabFactory {
             image: None,
             retired: Vec::new(),
             status: String::new(),
+            metrics: String::new(),
             title: String::new(),
             page_url: None,
             presented: (0., 0.),
@@ -580,8 +583,9 @@ impl Tab {
                     image::Frame::new(buffer)
                 ])));
                 self.presented = (frame.scroll_y, frame.content_height);
-                self.status = format!(
-                    "{} paint items · layout {:.1} ms · raster {:.1} ms · development build",
+                self.status.clear();
+                self.metrics = format!(
+                    "{} paint items · layout {:.1} ms · raster {:.1} ms",
                     frame.display_items,
                     frame.layout_us as f64 / 1000.,
                     frame.raster_us as f64 / 1000.
@@ -704,8 +708,9 @@ impl Tab {
                     Ok(update) => {
                         page.loading_resources = update.loading_resources;
                         if let Some((frame, image)) = update.pixels {
-                            this.status = format!(
-                                "{} nodes · {} paint items · development build",
+                            this.status.clear();
+                            this.metrics = format!(
+                                "{} nodes · {} paint items",
                                 frame.timings.nodes, frame.timings.display_items
                             );
                             page.content_height = frame.display_list.content_height;
@@ -760,6 +765,57 @@ impl Tab {
                 .h(px(thumb))
                 .rounded(px(3.))
                 .bg(gpui::rgba(0x2029_3466)),
+        )
+    }
+
+    /// The URL of the link under the pointer (absolute), if any.
+    fn hovered_link(&self) -> Option<String> {
+        #[cfg(feature = "script")]
+        if let Page::Live(live) = &self.page {
+            let href = live.page.link();
+            if href.is_empty() {
+                return None;
+            }
+            return Some(
+                self.document_url()
+                    .and_then(|base| base.join(href.trim()).ok())
+                    .map_or(href, String::from),
+            );
+        }
+        None
+    }
+
+    /// The bubble at the bottom left of the page: the link under the
+    /// pointer, else a message about the page.
+    fn status_bubble(&self) -> Option<gpui::Div> {
+        let text = self
+            .hovered_link()
+            .or_else(|| (!self.status.is_empty()).then(|| self.status.clone()))
+            .or_else(|| {
+                std::env::var_os("AERO_SHOW_TIMINGS")
+                    .is_some()
+                    .then(|| self.metrics.clone())
+            })
+            .filter(|text| !text.is_empty())?;
+        Some(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .max_w(px(self.viewport.0 as f32 * 0.6))
+                .px_2()
+                .py(px(3.))
+                .bg(rgb(0xf3f5f7))
+                .border_t_1()
+                .border_r_1()
+                .border_color(rgb(0xd5dbe3))
+                .rounded_tr(px(4.))
+                .text_xs()
+                .text_color(rgb(0x202934))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(text),
         )
     }
 
@@ -1323,6 +1379,7 @@ impl Browser {
                     .h(px(tab.viewport.1 as f32))
             }))
             .children(tab.scroll_thumb())
+            .children(tab.status_bubble())
             .children(self.failure_panel(cx))
             .children(self.hang_banner(cx));
         match &tab.page {
@@ -1613,7 +1670,7 @@ impl Render for Browser {
         let bounds = window.viewport_size();
         let viewport = (
             f32::from(bounds.width).clamp(64., 4096.) as u32,
-            (f32::from(bounds.height) - PAGE_TOP - STATUS_LINE).clamp(1., 4096.) as u32,
+            (f32::from(bounds.height) - PAGE_TOP).clamp(1., 4096.) as u32,
         );
         for tab in &mut self.tabs {
             tab.viewport = viewport;
@@ -1707,18 +1764,6 @@ impl Render for Browser {
                     .child(address),
             )
             .child(surface)
-            .child(
-                div()
-                    .h(px(STATUS_LINE))
-                    .flex_none()
-                    .px_3()
-                    .text_xs()
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(self.tab().status.clone()),
-            )
     }
 }
 
