@@ -421,8 +421,8 @@ fn review_edge_cases(engine: &ScriptEngine) {
          location.protocol = 'ftp';
          check(history.state.n === 0 && location.protocol === 'https:', 'protocol ignored');
          try { location.href = 'http://[::'; check(false, 'href throws'); } catch (error) { check(error instanceof DOMException && error.name === 'SyntaxError', 'href SyntaxError'); }
-         // Links: downloads and named targets stay; _blank uses the one
-         // window; a disconnected <a> navigates.
+         // Links: downloads and named targets stay; _blank opens a tab (not
+         // this window); a disconnected <a> navigates.
          const named = document.body.appendChild(document.createElement('a'));
          named.href = '#named'; named.target = 'other';
          named.dispatchEvent(new MouseEvent('click'));
@@ -443,7 +443,7 @@ fn review_edge_cases(engine: &ScriptEngine) {
            && typeof notAnId === 'undefined', 'named elements');
          window.target = 1;
          check(target === 1, 'globals shadow named elements');
-         check(location.hash === '#blank', '_blank navigates the window');
+         check(location.hash === '#loose', '_blank leaves the window');
          // History state is deserialized again on each traversal.
          history.pushState({n: 1}, '');
          history.state.n = 2;

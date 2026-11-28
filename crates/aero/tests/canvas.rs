@@ -64,7 +64,8 @@ fn context_identity(engine: &ScriptEngine) {
          check(ctx === canvas.getContext('2d'), 'cached');
          check(ctx.canvas === canvas, 'canvas back pointer');
          check(canvas.getContext('webgl') === null && canvas.getContext('bitmaprenderer') === null, 'other ids');
-         check(document.createElement('canvas').getContext('webgl') === null, 'webgl');
+         // A fresh canvas gets a WebGL context where EGL is available.
+         check((gl => gl === null || typeof gl.drawArrays === 'function')(document.createElement('canvas').getContext('webgl')), 'webgl');
          throws(() => canvas.getContext(), 'TypeError', 'no id');
          throws(() => new CanvasRenderingContext2D(), 'TypeError', 'constructor');
          throws(() => CanvasRenderingContext2D.prototype.fillRect.call({}, 0, 0, 1, 1), 'TypeError', 'brand');
