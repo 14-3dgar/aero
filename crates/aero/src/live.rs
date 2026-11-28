@@ -120,6 +120,11 @@ pub enum LiveEvent {
     Navigate { epoch: u64, url: String },
     /// The page opened a new tab (a `target=_blank` link, `window.open`).
     OpenTab { url: String, background: bool },
+    /// The page opened a `<select>`'s list of options.
+    SelectPopup {
+        epoch: u64,
+        popup: crate::script::process::SelectPopup,
+    },
     /// The user copied text from the page.
     Copy { text: String },
     /// The document's session failed; it stays on its last frame.
@@ -394,6 +399,10 @@ impl Outbox {
         if let Some(url) = client.take_navigation() {
             let epoch = session.epoch;
             self.publish(|shared| shared.events.push(LiveEvent::Navigate { epoch, url }));
+        }
+        if let Some(popup) = client.take_select_popup() {
+            let epoch = session.epoch;
+            self.publish(|shared| shared.events.push(LiveEvent::SelectPopup { epoch, popup }));
         }
         let opened = client.take_open_windows();
         if !opened.is_empty() {

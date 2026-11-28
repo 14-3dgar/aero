@@ -118,6 +118,10 @@ struct Tab {
     notice: Option<(String, std::time::Instant)>,
     /// A restored tab not loaded yet: it loads `location` when first shown.
     deferred: bool,
+    /// The `<select>` list the page opened, and how many it opened.
+    #[cfg(feature = "script")]
+    select_popup: Option<aero::script::process::SelectPopup>,
+    popups: u64,
     page: Page,
 }
 
@@ -236,6 +240,9 @@ impl TabFactory {
             shown: None,
             notice: None,
             deferred: false,
+            #[cfg(feature = "script")]
+            select_popup: None,
+            popups: 0,
             page: self.page(),
         }
     }
@@ -267,6 +274,11 @@ struct Browser {
     /// Whether a timer will drive the tabs again (a navigation waits for
     /// its response).
     polling: bool,
+    /// The shown select list: (tab id, its `popups` count) when it opened,
+    /// the highlighted entry, and its focus.
+    shown_popup: Option<(u64, u64)>,
+    popup_highlight: usize,
+    popup_focus: FocusHandle,
     /// Page zoom of each site (host) zoomed away from 100%.
     zooms: std::collections::HashMap<String, f32>,
     /// The session as last saved.
@@ -725,6 +737,10 @@ impl Tab {
                     navigate = Some(url);
                 }
                 aero::live::LiveEvent::Copy { text } => requests.push(TabRequest::Copy(text)),
+                aero::live::LiveEvent::SelectPopup { epoch, popup } if epoch == self.epoch => {
+                    self.select_popup = Some(popup);
+                    self.popups += 1;
+                }
                 aero::live::LiveEvent::OpenTab { url, background } => {
                     requests.push(TabRequest::Open { url, background })
                 }
@@ -1430,6 +1446,160 @@ impl Browser {
                         this.close_find(window);
                         cx.notify();
                     })),
+                ),
+        )
+    }
+
+    /// Closes the shown tab's select list: picks entry `entry` (None:
+    /// closes it without choosing).
+    #[cfg(feature = "script")]
+    fn close_popup(&mut self, entry: Option<usize>, window: &mut Window) {
+        let tab = self.tab_mut();
+        let Some(popup) = tab.select_popup.take() else {
+            return;
+        };
+        let index = entry
+            .and_then(|entry| popup.options.get(entry))
+            .filter(|option| !option.disabled && !option.group)
+            .map_or(-1, |option| option.index);
+        tab.live_input(aero::script::process::InputEvent::ChooseOption { index });
+        window.focus(&self.focus);
+    }
+
+    /// Keys typed while a select list is open.
+    #[cfg(feature = "script")]
+    fn popup_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(popup) = &self.tab().select_popup else {
+            return;
+        };
+        let choosable = |entry: &usize| {
+            popup
+                .options
+                .get(*entry)
+                .is_some_and(|option| !option.disabled && !option.group)
+        };
+        let count = popup.options.len();
+        let current = self.popup_highlight;
+        match event.keystroke.key.as_str() {
+            "down" => {
+                if let Some(next) = (current + 1..count).find(choosable) {
+                    self.popup_highlight = next;
+                }
+            }
+            "up" => {
+                if let Some(previous) = (0..current).rev().find(choosable) {
+                    self.popup_highlight = previous;
+                }
+            }
+            "home" => {
+                if let Some(first) = (0..count).find(choosable) {
+                    self.popup_highlight = first;
+                }
+            }
+            "end" => {
+                if let Some(last) = (0..count).rev().find(choosable) {
+                    self.popup_highlight = last;
+                }
+            }
+            "enter" | "space" => self.close_popup(Some(current), window),
+            "escape" | "tab" => self.close_popup(None, window),
+            _ => {}
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The shown tab's open select list, under (or above) its select.
+    #[cfg(feature = "script")]
+    fn popup_view(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        const ROW: f32 = 26.;
+        let tab = self.tab();
+        let popup = tab.select_popup.as_ref()?;
+        let zoom = tab.zoom;
+        let (surface_width, surface_height) = (tab.surface.0 as f32, tab.surface.1 as f32);
+        let height = (popup.options.len() as f32 * ROW + 2.).min(320.);
+        let width = (popup.width * zoom).max(120.).min(surface_width);
+        let left = (popup.x * zoom).clamp(0., (surface_width - width).max(0.));
+        let below = (popup.y + popup.height) * zoom;
+        let top = if below + height > surface_height && popup.y * zoom - height >= 0. {
+            popup.y * zoom - height
+        } else {
+            below.min((surface_height - height).max(0.))
+        };
+        let rows = popup.options.iter().enumerate().map(|(entry, option)| {
+            let highlighted = entry == self.popup_highlight;
+            let row = div()
+                .id(("select-option", entry))
+                .h(px(ROW))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px_2()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_sm();
+            if option.group {
+                return row
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x4a5563))
+                    .child(option.label.clone());
+            }
+            let row = row
+                .pl(px(if option.grouped { 20. } else { 8. }))
+                .child(option.label.clone());
+            if option.disabled {
+                return row.text_color(rgb(0x9aa3ae));
+            }
+            row.text_color(rgb(if highlighted { 0xffffff } else { 0x202934 }))
+                .when(highlighted, |row| row.bg(rgb(0x1d4f91)))
+                .cursor_pointer()
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    if this.popup_highlight != entry {
+                        this.popup_highlight = entry;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_popup(Some(entry), window);
+                    cx.notify();
+                }))
+        });
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_popup(None, window);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("select-list")
+                        .track_focus(&self.popup_focus)
+                        .on_key_down(cx.listener(Self::popup_key))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(width))
+                        .max_h(px(height))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgb(0xa9b3c1))
+                        .bg(rgb(0xffffff))
+                        .children(rows),
                 ),
         )
     }
@@ -2613,6 +2783,20 @@ impl Render for Browser {
                 window.focus(&self.dialog_focus);
             }
         }
+        #[cfg(feature = "script")]
+        {
+            let tab = self.tab();
+            let key = (tab.id, tab.popups);
+            match &tab.select_popup {
+                Some(popup) if self.shown_popup != Some(key) => {
+                    self.popup_highlight = usize::try_from(popup.selected).unwrap_or(0);
+                    self.shown_popup = Some(key);
+                    window.focus(&self.popup_focus);
+                }
+                Some(_) => {}
+                None => self.shown_popup = None,
+            }
+        }
         let waiting = self.active_dialog().is_some();
         let tab = self.tab_mut();
         // A page waiting for the user in a dialog is not hung.
@@ -2645,6 +2829,10 @@ impl Render for Browser {
         let find = self.find_bar(window, cx);
         let dialog = self.dialog_view(window, cx);
         let start = self.new_tab_page(cx);
+        #[cfg(feature = "script")]
+        let popup = self.popup_view(cx);
+        #[cfg(not(feature = "script"))]
+        let popup: Option<gpui::Div> = None;
         let zoom = self.tab().zoom;
         let zoom_badge = (zoom != 1.).then(|| {
             div()
@@ -2666,6 +2854,7 @@ impl Render for Browser {
             .web_surface(cx)
             .children(start)
             .children(find)
+            .children(popup)
             .children(dialog);
         let session = self.session();
         if session != self.saved_session {
@@ -2921,6 +3110,9 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                         polling: false,
                         saved_session: session::Session::default(),
                         zooms: std::collections::HashMap::new(),
+                        shown_popup: None,
+                        popup_highlight: 0,
+                        popup_focus: cx.focus_handle(),
                         dialogs: Vec::new(),
                         shown_dialog: None,
                         dialog_edit: address::LineEdit::default(),

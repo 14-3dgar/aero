@@ -167,6 +167,9 @@ pub(super) struct Agent {
     /// New top-level browsing contexts (tabs) the page asked for
     /// (`openWindow`), until the host takes them with a reply.
     open_windows: Vec<super::process::OpenWindow>,
+    /// A `<select>` list the page opened (`openSelect`), until the host
+    /// takes it with a reply.
+    select_popup: Option<super::process::SelectPopup>,
     /// The painted text selection: its realm and range (`paintSelection`).
     selection: Option<(usize, crate::render::selection::TextRange)>,
     /// Find in page in the top-level document: the query and the active
@@ -721,6 +724,13 @@ pub(super) fn take_navigation() -> Option<String> {
             .and_then(|agent| agent.navigation.take())
     })
 }
+pub(super) fn take_select_popup() -> Option<super::process::SelectPopup> {
+    AGENT.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().and_then(|agent| agent.select_popup.take()))
+    })
+}
 pub(super) fn take_open_windows() -> Vec<super::process::OpenWindow> {
     AGENT.with(|slot| {
         slot.try_borrow_mut()
@@ -957,6 +967,7 @@ impl Agent {
             navigation: None,
             clipboard: None,
             open_windows: Vec::new(),
+            select_popup: None,
             selection: None,
             find: None,
             found: None,
@@ -2204,6 +2215,13 @@ impl Agent {
                         .push(super::process::OpenWindow { url, background });
                 }
                 return Ok(json!(opened));
+            }
+            "openSelect" => {
+                let popup: super::process::SelectPopup = serde_json::from_str(request.text(0)?)
+                    .map_err(|error| anyhow::anyhow!("invalid select popup: {error}"))?;
+                anyhow::ensure!(popup.options.len() <= 10_000, "too many options");
+                self.select_popup = Some(popup);
+                return Ok(Json::Null);
             }
             "inputResult" => {
                 self.input_result = Some(

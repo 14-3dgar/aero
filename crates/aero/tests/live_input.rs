@@ -811,3 +811,45 @@ fn find_in_page_counts_matches_and_scrolls_to_the_active_one() {
     assert_eq!(find(&mut client, "", false), Some((0, 0)));
     client.close().unwrap();
 }
+
+#[test]
+fn selects_open_a_list_whose_choice_changes_them() {
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0 } select { position: absolute; left: 10px; top: 10px; width: 100px; height: 20px }</style>
+        <script>var log = [];</script>
+        <select id=s onchange="log.push('change ' + this.value)" oninput="log.push('input')">
+          <option>a<optgroup label=G><option disabled>b<option>c</optgroup><option>d</select>"#,
+    );
+    click(&mut client, 50., 20.);
+    let popup = client
+        .take_select_popup()
+        .expect("the press opens the list");
+    assert_eq!((popup.x, popup.y, popup.width), (10., 10., 100.));
+    assert_eq!(popup.selected, 0);
+    let entries: Vec<(&str, bool, bool, bool, i32)> = popup
+        .options
+        .iter()
+        .map(|o| (o.label.as_str(), o.disabled, o.group, o.grouped, o.index))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("a", false, false, false, 0),
+            ("G", true, true, false, -1),
+            ("b", true, false, true, 1),
+            ("c", false, false, true, 2),
+            ("d", false, false, false, 3),
+        ]
+    );
+    send(&mut client, InputEvent::ChooseOption { index: 2 });
+    check(
+        &mut client,
+        "s.value === 'c' && log.join() === 'input,change c'",
+    );
+    // Closing the list without a choice changes nothing.
+    click(&mut client, 50., 20.);
+    assert!(client.take_select_popup().is_some());
+    send(&mut client, InputEvent::ChooseOption { index: -1 });
+    check(&mut client, "s.value === 'c' && log.length === 2");
+    client.close().unwrap();
+}

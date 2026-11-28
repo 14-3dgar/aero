@@ -16,7 +16,7 @@
   // `origin`: the element last pressed, where scrolling keys start when no
   // element has focus.
   const pointerState = {hover: 0, pressed: 0, origin: 0, buttons: 0, x: 0, y: 0, mouseSuppressed: false,
-    slider: 0, sliderStart: '', selecting: false};
+    slider: 0, sliderStart: '', selecting: false, list: 0};
   const topDocument = () => handleOf(document);
   const trusted = (target, event) => dispatchEventInternal(target, event, true);
   const connectedElement = handle => handle !== 0 && N.isConnected(handle) && kindOf(wrap(handle)).type === 1;
@@ -191,7 +191,10 @@
         pointerState.pressed = pointerState.origin = target;
         N.setPointerState(topDocument(), target, target);
         if (allowed) focusForPointer(target);
-        if (allowed && isSlider(target)) {
+        const list = elementChain(target).find(opensList);
+        if (allowed && list !== undefined) {
+          openList(list);
+        } else if (allowed && isSlider(target)) {
           pointerState.slider = target;
           pointerState.sliderStart = wrap(target).value;
           slideTo(target, x);
@@ -347,7 +350,40 @@
   };
   // Arrow keys in a focused select pick the next or previous enabled
   // option, as a user's choice: input and change follow.
+  // A select's list: the browser shows its options over the page and
+  // answers with the chosen one (`choose`). Only selects of the top-level
+  // document that show one option at a time open one.
+  const opensList = handle => connectedElement(handle) && isHTML(wrap(handle), 'select')
+    && !wrap(handle).multiple && wrap(handle).size <= 1 && !actuallyDisabled(handle, kindOf(wrap(handle)))
+    && globalThis.frameElement == null;
+  const openList = handle => {
+    const select = wrap(handle), box = select.getBoundingClientRect(), options = [];
+    let group = null, selected = -1;
+    Array.prototype.forEach.call(select.options, (option, index) => {
+      const parent = option.parentElement;
+      const heading = parent !== select && parent !== null && parent.localName === 'optgroup' ? parent : null;
+      if (heading !== group && heading !== null) {
+        options.push({label: heading.label, disabled: true, group: true, grouped: false, index: -1});
+      }
+      group = heading;
+      if (option.selected && selected < 0) selected = options.length;
+      options.push({label: option.label || option.text, disabled: actuallyDisabled(handleOf(option), kindOf(option)),
+        group: false, grouped: heading !== null, index});
+    });
+    pointerState.list = handle;
+    call('openSelect', 0, JSON.stringify({x: box.left, y: box.top, width: box.width, height: box.height, options, selected}));
+  };
+  const choose = index => {
+    const handle = pointerState.list;
+    pointerState.list = 0;
+    if (!connectedElement(handle) || index < 0) return;
+    if (index === N.selectedIndex(handle)) return;
+    N.setSelectedIndex(handle, index);
+    trusted(wrap(handle), new Event('input', {bubbles: true, composed: true}));
+    trusted(wrap(handle), new Event('change', {bubbles: true}));
+  };
   const selectKey = (handle, key) => {
+    if ((key === 'Enter' || key === ' ') && opensList(handle)) { openList(handle); return true; }
     if (key !== 'ArrowDown' && key !== 'ArrowUp') return false;
     const options = N.options(handle), current = N.selectedIndex(handle);
     const step = key === 'ArrowDown' ? 1 : -1;
@@ -520,6 +556,7 @@
     wheel(...args) { report(wheel(...args)); },
     key(...args) { report(key(...args)); },
     paste(text) { report(paste(text)); },
+    choose(index) { choose(index); report(true); },
     // Find in page: the active match scrolls into view.
     find(text, backward) {
       const found = call('findText', 0, text, backward);

@@ -164,6 +164,9 @@ pub enum InputEvent {
     /// Find in page: `text` again moves to the next match (`backward`:
     /// the previous one); empty text ends finding.
     Find { text: String, backward: bool },
+    /// The user picked option `index` of the opened `<select>` (-1:
+    /// closed the list without choosing).
+    ChooseOption { index: i32 },
 }
 
 /// Page state a host follows, reported with each turn's reply.
@@ -178,6 +181,38 @@ pub struct PageState {
     /// New tabs the page opened (`target=_blank` links, `window.open`).
     #[serde(default)]
     pub open_windows: Vec<OpenWindow>,
+    /// A `<select>` the user opened: the browser shows its options and
+    /// answers with `InputEvent::ChooseOption`.
+    #[serde(default)]
+    pub select_popup: Option<SelectPopup>,
+}
+
+/// The options of an opened `<select>`, and where it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelectPopup {
+    /// The select's border box in the viewport (CSS px).
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub options: Vec<PopupOption>,
+    /// Index into `options` of the selected one (-1: none).
+    pub selected: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PopupOption {
+    pub label: String,
+    pub disabled: bool,
+    /// An `<optgroup>` heading, not an option (not counted in indices
+    /// sent back).
+    #[serde(default)]
+    pub group: bool,
+    /// An option inside an `<optgroup>` (shown indented).
+    #[serde(default)]
+    pub grouped: bool,
+    /// The option's index in the select (-1 for a heading).
+    pub index: i32,
 }
 
 /// A new top-level browsing context the page asked for.
@@ -685,6 +720,7 @@ fn page_state() -> PageState {
         scroll_y: super::host::scroll_y(),
         navigation: super::host::take_navigation(),
         open_windows: super::host::take_open_windows(),
+        select_popup: super::host::take_select_popup(),
     }
 }
 
@@ -1437,6 +1473,10 @@ fn input_source(
                 0,
                 format!("{INPUT}.find({}, {backward})", text(query)),
             )]),
+            None,
+        ),
+        InputEvent::ChooseOption { index } => (
+            super::SessionAction::EvaluateIn(vec![(0, format!("{INPUT}.choose({index})"))]),
             None,
         ),
     })
