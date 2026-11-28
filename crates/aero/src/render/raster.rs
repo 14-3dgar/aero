@@ -960,29 +960,88 @@ fn box_shadow(
     if mw * mh > 16_000_000 {
         return;
     }
-    let mut mask = vec![0f32; mw * mh];
+    // Coverage is computed only where it is neither 0 nor 1 for sure (near
+    // the shape's edges and corners): large shadows are mostly interior.
+    let mut mask = vec![if inset { 1. } else { 0. }; mw * mh];
     for y in 0..mh {
-        for x in 0..mw {
-            let (px, py) = (
-                (mx0 + x as isize) as f32 + 0.5,
-                (my0 + y as isize) as f32 + 0.5,
-            );
-            let c = rrect_coverage(px, py, shape, &shape_radii);
-            mask[y * mw + x] = if inset { 1. - c } else { c };
+        let py = (my0 + y as isize) as f32 + 0.5;
+        let row = &mut mask[y * mw..(y + 1) * mw];
+        let (a, b, ia, ib) = rrect_spans(py, shape, &shape_radii, mx0, mw);
+        for (x, value) in row.iter_mut().enumerate().take(b).skip(a) {
+            if (ia..ib).contains(&x) {
+                *value = if inset { 0. } else { 1. };
+            } else {
+                let c = rrect_coverage((mx0 + x as isize) as f32 + 0.5, py, shape, &shape_radii);
+                *value = if inset { 1. - c } else { c };
+            }
         }
     }
     blur(&mut mask, mw, mh, sigma);
     for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        // The border box's coverage: 0 outside [a, b), 1 within [ia, ib).
+        let (a, b, ia, ib) = rrect_spans(py, border_box, &box_radii, 0, canvas.width);
+        let mask_row = (y as isize - my0) as usize * mw;
         for x in x0..x1 {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let inside_box = rrect_coverage(px, py, border_box, &box_radii);
             // Outer shadows show only outside the border box; inset ones only inside.
-            let visible = if inset { inside_box } else { 1. - inside_box };
-            let index = (y as isize - my0) as usize * mw + (x as isize - mx0) as usize;
-            let c = mask[index] * visible;
+            let visible = if (ia..ib).contains(&x) {
+                if inset { 1. } else { continue }
+            } else if !(a..b).contains(&x) {
+                if inset { continue } else { 1. }
+            } else {
+                let inside_box = rrect_coverage(x as f32 + 0.5, py, border_box, &box_radii);
+                if inset { inside_box } else { 1. - inside_box }
+            };
+            let c = mask[mask_row + (x as isize - mx0) as usize] * visible;
             canvas.blend(x, y, color, c);
         }
     }
+}
+
+/// For the row of pixel centers at `py`, the pixel columns `[a, b)` (of a
+/// row starting at `origin`, `len` long) outside which [`rrect_coverage`]
+/// of `r` is exactly 0, and `[ia, ib)` within which it is exactly 1. Both
+/// leave a pixel of slack, so the result never depends on rounding.
+fn rrect_spans(
+    py: f32,
+    r: Rect,
+    radii: &[(f32, f32); 4],
+    origin: isize,
+    len: usize,
+) -> (usize, usize, usize, usize) {
+    let (left, top, right, bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
+    // Columns whose centers lie in [lo, hi].
+    let columns = |lo: f32, hi: f32| {
+        let a = ((lo - 0.5 - origin as f32).ceil().max(0.) as usize).min(len);
+        let b = (((hi - 0.5 - origin as f32).floor() + 1.).max(0.) as usize).clamp(a, len);
+        (a, b)
+    };
+    if py <= top - 1.5 || py >= bottom + 1.5 {
+        return (0, 0, 0, 0);
+    }
+    let (a, b) = columns(left - 1.5, right + 1.5);
+    if py - top < 1.5 || bottom - py < 1.5 {
+        return (a, b, a, a);
+    }
+    // Clear of the edges and of each corner's ellipse box.
+    let (mut lo, mut hi) = (left + 1.5, right - 1.5);
+    if py < top + radii[0].1 + 1. {
+        lo = lo.max(left + radii[0].0 + 1.);
+    }
+    if py > bottom - radii[3].1 - 1. {
+        lo = lo.max(left + radii[3].0 + 1.);
+    }
+    if py < top + radii[1].1 + 1. {
+        hi = hi.min(right - radii[1].0 - 1.);
+    }
+    if py > bottom - radii[2].1 - 1. {
+        hi = hi.min(right - radii[2].0 - 1.);
+    }
+    if lo > hi {
+        return (a, b, a, a);
+    }
+    let (ia, ib) = columns(lo, hi);
+    (a, b, ia.clamp(a, b), ib.clamp(a, b))
 }
 
 fn gradient_color(stops: &[(f32, [u8; 4])], t: f32, repeating: bool) -> [u8; 4] {
@@ -1038,8 +1097,15 @@ fn linear_gradient(
     let (cx, cy) = (r.x + r.width / 2., r.y + r.height / 2.);
     let (x0, y0, x1, y1) = pixel_bounds(r, clip);
     let x1 = x1.min(canvas.width);
-    // Axis-aligned gradients repeat `t` along rows or columns; reuse the last color.
+    // Axis-aligned gradients repeat `t` along rows or columns: reuse the
+    // last color (vertical ones), or the first row's colors (horizontal ones,
+    // where `t` depends on the column alone).
     let mut last: Option<(u32, [u8; 4])> = None;
+    let mut columns: Vec<Option<[u8; 4]>> = if direction.1 == 0. {
+        vec![None; x1.saturating_sub(x0)]
+    } else {
+        Vec::new()
+    };
     for y in y0..y1.min(canvas.height) {
         let (start, end) = full_span_within(y, r, &radii, x0, x1);
         for x in x0..x1 {
@@ -1057,12 +1123,16 @@ fn linear_gradient(
             } else {
                 0.
             };
-            let color = match last {
-                Some((bits, color)) if bits == t.to_bits() => color,
-                _ => {
-                    let color = gradient_color(stops, t, repeating);
-                    last = Some((t.to_bits(), color));
-                    color
+            let color = if let Some(column) = columns.get_mut(x - x0) {
+                *column.get_or_insert_with(|| gradient_color(stops, t, repeating))
+            } else {
+                match last {
+                    Some((bits, color)) if bits == t.to_bits() => color,
+                    _ => {
+                        let color = gradient_color(stops, t, repeating);
+                        last = Some((t.to_bits(), color));
+                        color
+                    }
                 }
             };
             canvas.blend(x, y, color, coverage);
@@ -1914,6 +1984,69 @@ fn rasterize_band(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The spans box shadows skip agree with the coverage they stand for.
+    #[test]
+    fn rounded_rect_spans_bound_exact_coverage() {
+        let shapes = [
+            (
+                Rect {
+                    x: 10.3,
+                    y: 4.7,
+                    width: 80.2,
+                    height: 40.9,
+                },
+                [(0., 0.); 4],
+            ),
+            (
+                Rect {
+                    x: -5.5,
+                    y: 2.,
+                    width: 60.,
+                    height: 30.25,
+                },
+                [(12., 8.), (3., 20.), (0., 6.), (7.5, 0.)],
+            ),
+            (
+                Rect {
+                    x: 20.,
+                    y: 20.,
+                    width: 9.,
+                    height: 9.,
+                },
+                [(4.5, 4.5); 4],
+            ),
+            (
+                Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 0.6,
+                    height: 50.,
+                },
+                [(0., 0.); 4],
+            ),
+        ];
+        for (shape, radii) in shapes {
+            let radii = fit_radii(shape, radii);
+            for origin in [-12isize, 0, 7] {
+                for row in -10..80 {
+                    let py = row as f32 + 0.5;
+                    let (a, b, ia, ib) = rrect_spans(py, shape, &radii, origin, 120);
+                    assert!(a <= ia && ia <= ib && ib <= b && b <= 120);
+                    for x in 0..120usize {
+                        let c =
+                            rrect_coverage((origin + x as isize) as f32 + 0.5, py, shape, &radii);
+                        if !(a..b).contains(&x) {
+                            assert_eq!(c, 0., "{shape:?} row {row} column {x}");
+                        }
+                        if (ia..ib).contains(&x) {
+                            assert_eq!(c, 1., "{shape:?} row {row} column {x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sticky_boxes_shift_on_both_axes_within_their_containing_block() {
