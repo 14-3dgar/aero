@@ -83,7 +83,11 @@
   // source, edited, media, disabled, title, href, adopters, document}.
   const sheetRules = state => {
     if (state.owner !== null) {
+      // The text is fetched again only when its stamp says it may differ.
+      const stamp = call('sheetStamp', handleOf(state.owner));
+      if (state.rules !== null && stamp === state.stamp) return state.rules;
       const {text, edited} = call('sheetText', handleOf(state.owner));
+      state.stamp = stamp;
       if (state.rules === null || (!edited && text !== state.source)) {
         state.source = text ?? '';
         state.rules = text === null ? [] : splitRules(text).map(rule => makeRule(rule, state, null));

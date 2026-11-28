@@ -2691,9 +2691,37 @@ impl Agent {
                         .iter()
                         .find(|resource| resource.url == url.as_str())
                         .and_then(|resource| resource.bytes.as_ref())
-                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                        .map(|bytes| crate::style::decode_stylesheet(bytes))
                 });
                 Ok(json!({"text": text, "edited": false}))
+            }
+            // A cheap stand-in for `sheetText` that changes whenever it may:
+            // CSSOM rule lists re-read the (possibly large) text only then.
+            "sheetStamp" => {
+                let NodeKind::Element(element) = &document.node(node).kind else {
+                    anyhow::bail!("not a style sheet owner");
+                };
+                let edited = document
+                    .sheet_text(node)
+                    .map_or(-1, |text| text.len() as i64);
+                let loaded = match element.attr("href") {
+                    Some(href) if &*element.name.local != "style" => {
+                        let view = view_state.borrow();
+                        super::loading::document_base(&document, view.resource_url())
+                            .resolve(href, None)
+                            .and_then(|url| {
+                                view.inputs
+                                    .resources
+                                    .iter()
+                                    .find(|resource| resource.url == url.as_str())
+                                    .and_then(|resource| resource.bytes.as_ref())
+                                    .map(|bytes| bytes.len() as i64)
+                            })
+                            .unwrap_or(-1)
+                    }
+                    _ => -1,
+                };
+                Ok(json!(format!("{}:{edited}:{loaded}", document.version())))
             }
             "setSheetText" => {
                 let text = request
