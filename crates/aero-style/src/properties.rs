@@ -1726,15 +1726,23 @@ pub fn parse_longhand<'i>(id: LonghandId, input: &mut Parser<'i>) -> ParseResult
             if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
                 Value::ClipInset(None)
             } else {
-                // Only `inset()` is supported; its `round` radii are ignored.
-                input.expect_function_matching("inset")?;
-                let sides = input.parse_nested_block(|i| {
-                    let sides = parse_four(i, |i| LengthPercentage::parse(i, true))?;
-                    if i.try_parse(|i| i.expect_ident_matching("round")).is_ok() {
-                        while i.next().is_ok() {}
-                    }
-                    Ok(sides)
-                })?;
+                // `inset()` (its `round` radii ignored) and `polygon()`,
+                // which clips to its bounding box: exact for the empty
+                // polygons that hide content, a rectangle around others.
+                let function = input.expect_function()?.clone();
+                let sides = if function.eq_ignore_ascii_case("polygon") {
+                    input.parse_nested_block(polygon_bounds)?
+                } else if function.eq_ignore_ascii_case("inset") {
+                    input.parse_nested_block(|i| {
+                        let sides = parse_four(i, |i| LengthPercentage::parse(i, true))?;
+                        if i.try_parse(|i| i.expect_ident_matching("round")).is_ok() {
+                            while i.next().is_ok() {}
+                        }
+                        Ok(sides)
+                    })?
+                } else {
+                    return Err(crate::values::err());
+                };
                 Value::ClipInset(Some(Box::new(sides)))
             }
         }
@@ -3044,6 +3052,79 @@ pub fn parse_declaration_str(
 ) -> Result<Vec<Declaration>, DeclarationError> {
     let mut parser = Parser::new(value);
     parse_declaration(name, &mut parser)
+}
+
+/// The bounding box of a `polygon()`'s points as `inset()` sides (top,
+/// right, bottom, left). Each axis's coordinates must be all percentages or
+/// all lengths in one unit (zeros fit either) to be compared here.
+fn polygon_bounds<'i>(i: &mut Parser<'i>) -> ParseResult<[LengthPercentage; 4]> {
+    let rule = i.try_parse(|i| {
+        let name = i.expect_ident()?.clone();
+        if name.eq_ignore_ascii_case("nonzero") || name.eq_ignore_ascii_case("evenodd") {
+            Ok(())
+        } else {
+            Err(crate::values::err())
+        }
+    });
+    if rule.is_ok() {
+        i.expect_comma()?;
+    }
+    let (mut xs, mut ys) = (Vec::new(), Vec::new());
+    loop {
+        xs.push(LengthPercentage::parse(i, true)?);
+        ys.push(LengthPercentage::parse(i, true)?);
+        if i.try_parse(|i| i.expect_comma()).is_err() {
+            break;
+        }
+    }
+    let (left, right) = polygon_span(&xs).ok_or_else(crate::values::err)?;
+    let (top, bottom) = polygon_span(&ys).ok_or_else(crate::values::err)?;
+    Ok([top, right, bottom, left])
+}
+
+/// The insets from the start and from the end of the box that bound
+/// `values` on one axis.
+fn polygon_span(values: &[LengthPercentage]) -> Option<(LengthPercentage, LengthPercentage)> {
+    let mut unit = None;
+    let mut percent = false;
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for value in values {
+        let v = match value {
+            LengthPercentage::Percent(p) => {
+                percent = true;
+                *p
+            }
+            LengthPercentage::Length(l) if l.value == 0. => 0.,
+            LengthPercentage::Length(l) => {
+                if unit.is_some_and(|u| u != l.unit) {
+                    return None;
+                }
+                unit = Some(l.unit);
+                l.value
+            }
+            LengthPercentage::Calc(_) => return None,
+        };
+        low = low.min(v);
+        high = high.max(v);
+    }
+    match (percent, unit) {
+        (true, Some(_)) => None,
+        (true, None) => Some((
+            LengthPercentage::Percent(low),
+            LengthPercentage::Percent(100. - high),
+        )),
+        (false, unit) => {
+            let unit = unit.unwrap_or(crate::values::LengthUnit::Px);
+            let length = |value| crate::values::Length { value, unit };
+            Some((
+                LengthPercentage::Length(length(low)),
+                LengthPercentage::Calc(crate::values::SpecifiedCalc::from_percent_minus(
+                    100.,
+                    length(high),
+                )),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

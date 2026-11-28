@@ -1762,6 +1762,19 @@ mod tests {
             "inset(50%) hides everything"
         );
         assert!(!red(105, 20) && red(115, 20) && !red(135, 20));
+        // polygon() clips to its points' bounding box; an empty one hides all.
+        let d = parse(b"<style>body{margin:0} div{position:absolute;top:0;width:40px;height:40px;background:red}\
+            .a{left:0;clip-path:polygon(0 0,0 0,0 0)} .b{left:50px;clip-path:polygon(evenodd, 25% 0%, 75% 50%, 25% 100%)}\
+            .c{left:100px;clip-path:polygon(10px 10px, 30px 10px, 20px 30px)}</style><div class=a></div><div class=b></div><div class=c></div>").unwrap();
+        let list = layout_viewport(&d, 200, 60).unwrap();
+        let image = rasterize(&list, 60, 0.).unwrap();
+        let red = |x: u32, y: u32| image.get_pixel(x, y).0 == [255, 0, 0, 255];
+        assert!(
+            (0..40).all(|x| (0..40).all(|y| !red(x, y))),
+            "empty polygon"
+        );
+        assert!(!red(55, 20) && red(65, 20) && red(78, 20) && !red(85, 20));
+        assert!(!red(105, 5) && red(115, 15) && !red(135, 15) && !red(115, 35));
     }
 
     #[test]
