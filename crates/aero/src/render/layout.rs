@@ -6300,6 +6300,41 @@ pub fn layout_document(
     layout_document_with_styles(document, styled, width, height, images).map(|(list, _)| list)
 }
 
+/// The bottom of the root's scrollable overflow (CSS Overflow 3 §2.2): the
+/// border boxes in the document, except fixed-position subtrees and the
+/// content of boxes that clip their overflow.
+fn overflow_bottom(
+    document: &Document,
+    styled: &StyledDocument<'_>,
+    root: NodeId,
+    boxes: &[super::BoxFragment],
+) -> f32 {
+    let mut bottoms: std::collections::HashMap<NodeId, f32> = Default::default();
+    for fragment in boxes {
+        let rect = fragment.metrics.border_box;
+        let bottom = bottoms.entry(fragment.metrics.node).or_insert(f32::MIN);
+        *bottom = bottom.max(rect.y + rect.height);
+    }
+    let mut extent: f32 = 0.;
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        let Some(style) = DomElement::new(document, id).and_then(|e| styled.tree.get(e)) else {
+            continue;
+        };
+        if style.display == Display::None || style.position == Position::Fixed {
+            continue;
+        }
+        if let Some(bottom) = bottoms.get(&id) {
+            extent = extent.max(*bottom);
+        }
+        let clips = style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible;
+        if id == root || !clips {
+            pending.extend(document.children(id));
+        }
+    }
+    extent
+}
+
 /// Also returns the final container-restyled tree when layout needed a second
 /// cascade. CSSOM queries must use these styles rather than the first pass.
 pub fn layout_document_with_styles<'a>(
@@ -6504,6 +6539,14 @@ pub(crate) fn layout_document_memo<'a>(
     }
     layout.items = items;
     let boxes = boxes.boxes;
+    // The document scrolls over its scrollable overflow, not only the root
+    // box (pages often make html and body as tall as the viewport and let
+    // their content overflow them).
+    let content_height = if root_style.display == Display::None {
+        content_height
+    } else {
+        content_height.max(overflow_bottom(document, styled, root.id, &boxes))
+    };
     Ok((
         DisplayList {
             items: layout.items,
@@ -7116,6 +7159,23 @@ mod cache_tests {
         // Column 1 is 200px; the last track grows from 0 into the free space
         // (800 - 200 - 2 * 16 = 568), and main covers it, a gap and the 0px track.
         assert_eq!(green_rect(&json), Some((216., 584.)));
+    }
+
+    #[test]
+    fn the_document_scrolls_over_content_overflowing_the_root() {
+        // html and body as tall as the viewport, content overflowing them:
+        // the document still scrolls over all of it, except content that a
+        // box clips and fixed boxes.
+        let height = |css: &str| {
+            let html = format!(
+                "<!doctype html><style>html, body {{ height: 100%; margin: 0 }} {css}</style>\
+                 <div style=\"height: 2000px\"></div><div id=fixed style=\"position: fixed; top: 0; height: 9000px\"></div>"
+            );
+            let document = crate::parser::parse(html.as_bytes()).unwrap();
+            layout_viewport(&document, 400, 300).unwrap().content_height
+        };
+        assert_eq!(height(""), 2000.);
+        assert_eq!(height("body { overflow: hidden }"), 300.);
     }
 
     #[test]
