@@ -23,10 +23,17 @@ thread_local! {
     static REPORTED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+/// Whether the current turn's deadline (if any) is still ahead.
+fn within_deadline() -> bool {
+    DEADLINE.with(Cell::get).is_none_or(|d| Instant::now() < d)
+}
 unsafe extern "C" fn interrupt(raw: *mut RawJSContext) -> bool {
     let deadline = DEADLINE.with(Cell::get);
-    let go_on = deadline.is_none_or(|d| Instant::now() < d);
-    if !go_on && REPORTED.with(|r| r.replace(deadline)) != deadline {
+    let go_on = within_deadline();
+    // Capturing a stack needs an entered realm (SpiderMonkey aborts the
+    // process otherwise); outside one no script is running anyway.
+    let in_realm = !raw.is_null() && unsafe { !jsapi::CurrentGlobalOrNull(raw).is_null() };
+    if !go_on && in_realm && REPORTED.with(|r| r.replace(deadline)) != deadline {
         // Say where a script was stopped, once per deadline: otherwise a
         // page that loops or crawls leaves no clue which code did it.
         let stack = NonNull::new(raw).and_then(|raw| unsafe {
@@ -81,7 +88,7 @@ unsafe extern "C" fn drain(raw: *mut RawJSContext) {
     // execution globals are rooted across GC; no Rust DOM borrow is held here.
     unsafe {
         let mut cx = JSContext::from_ptr(raw);
-        while HasRegularMicroTasks(&cx) && interrupt(cx.raw_cx()) {
+        while HasRegularMicroTasks(&cx) && within_deadline() {
             rooted!(&in(cx) let generic = DequeueNextRegularMicroTask(&cx));
             rooted!(&in(cx) let job = jsapi::ToMaybeWrappedJSMicroTask(&generic.get()));
             if job.get().is_null() {
