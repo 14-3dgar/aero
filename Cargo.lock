@@ -31,6 +31,7 @@ dependencies = [
  "khronos-egl",
  "libc",
  "memchr",
+ "memmap2",
  "mozjs",
  "resvg",
  "rustybuzz 0.20.1",

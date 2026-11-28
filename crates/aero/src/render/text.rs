@@ -997,6 +997,21 @@ fn script_families(c: char) -> &'static [&'static str] {
     }
 }
 
+/// A system font file's bytes for the rest of the process: mapped, so they
+/// are shared page cache the kernel can drop and reload, not private memory
+/// (fallback faces such as CJK fonts are tens of megabytes). Read into
+/// memory when mapping fails.
+fn map_font_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: the map is read-only and never unmapped; installed font files
+    // are not modified in place while a program uses them (font packages
+    // replace files, which keeps the mapped inode alive).
+    match unsafe { memmap2::Mmap::map(&file) } {
+        Ok(map) => Some(&**Box::leak(Box::new(map))),
+        Err(_) => Some(Box::leak(std::fs::read(path).ok()?.into_boxed_slice())),
+    }
+}
+
 impl Registry {
     fn load_db_face(&mut self, id: fontdb::ID) -> Option<FontId> {
         if let Some(existing) = self.by_db_id.get(&id) {
@@ -1004,13 +1019,14 @@ impl Registry {
         }
         let db = self.db.as_ref()?;
         let (source, index) = db.face_source(id)?;
-        let data: Vec<u8> = match source {
-            fontdb::Source::File(path) => std::fs::read(path).ok()?,
+        let data: &'static [u8] = match source {
+            fontdb::Source::File(path) => map_font_file(&path)?,
+            // Keep the shared bytes alive instead of copying them.
             fontdb::Source::SharedFile(_, data) | fontdb::Source::Binary(data) => {
-                (*data).as_ref().to_vec()
+                let data: &'static _ = Box::leak(Box::new(data.clone()));
+                (**data).as_ref()
             }
         };
-        let data: &'static [u8] = Box::leak(data.into_boxed_slice());
         let loaded = load(data, index)?;
         let font_id = FontId::try_from(self.fonts.len()).ok()?;
         self.fonts.push(Some(loaded));

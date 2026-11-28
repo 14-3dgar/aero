@@ -53,6 +53,7 @@ unicode-linebreak = "0.1"
 unicode-segmentation = "1"
 # SIMD byte search for the fast HTML fragment path (already in the tree via html5ever deps).
 memchr = "2"
+memmap2 = "0.9"
 stacker = "0.1"
 resvg = { version = "0.45", default-features = false, features = ["text"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "avif-native"] }
