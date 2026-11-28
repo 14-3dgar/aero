@@ -7,6 +7,49 @@
 use aero::script::client::ScriptClient;
 use std::path::Path;
 
+/// Without GC stress, the wrapper sweep's own collection frees a removed
+/// frame whose code was JIT-compiled (JIT inline caches hold its shapes).
+#[test]
+fn the_wrapper_sweep_collects_removed_frames_with_compiled_code() {
+    let mut client =
+        ScriptClient::spawn_with_env(Path::new(env!("CARGO_BIN_EXE_aero")), &[]).unwrap();
+    let errors = client
+        .open(
+            br#"<!doctype html><body><script>
+            globalThis.refs = [];
+            for (let i = 0; i < 3; i++) {
+              const element = document.body.appendChild(document.createElement('iframe'));
+              refs.push(new WeakRef(element.contentWindow));
+              element.contentWindow.eval("const o = {x: 0}; for (let i = 0; i < 200000; i++) o.x += i % 7; document.body.append('x')");
+              element.remove();
+            }
+            </script>"#
+                .to_vec(),
+            4000,
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    // Enough detached nodes for a sweep (it runs once the live count doubled).
+    let errors = client
+        .evaluate(
+            "for (let round = 0; round < 3; round++) { const box = document.createElement('div'); for (let i = 0; i < 30000; i++) box.append(document.createElement('i')); } for (let i = 0; i < 5; i++) setTimeout(() => {}, i);"
+                .into(),
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    for _ in 0..5 {
+        assert!(client.advance(10.).unwrap().is_empty());
+    }
+    let errors = client
+        .evaluate(
+            "const alive = refs.filter(ref => ref.deref() !== undefined).length;
+             if (alive !== 0) throw new Error('frames alive: ' + alive);"
+                .into(),
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 #[test]
 fn removed_frames_are_collected() {
     let mut client = ScriptClient::spawn_with_env(

@@ -597,6 +597,7 @@ fn create(cx: &mut JSContext, frame: NodeId, parent: usize) -> bool {
 /// removed browsing context): its own browsing contexts first, its loads,
 /// its scheduler requests and module map, then the document itself.
 fn discard_realm(cx: &mut JSContext, realm: usize) -> bool {
+    super::bindings::realm_discarded();
     let nested: Vec<NodeId> = with_agent(|agent| {
         Ok(agent
             .frames

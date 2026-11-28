@@ -798,9 +798,22 @@ unsafe extern "C" fn test_panic(_raw: *mut RawJSContext, _argc: u32, _vp: *mut V
     })
     .unwrap_or_else(crate::script::host::native_panicked)
 }
+thread_local! {
+    /// A realm was discarded since the last wrapper sweep collection.
+    static REALM_DISCARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Notes that a realm was discarded: the next sweep collection also drops
+/// JIT code, whose inline caches hold shapes (and through them the
+/// prototypes and global) of the realms whose code ran.
+pub(crate) fn realm_discarded() {
+    REALM_DISCARDED.with(|flag| flag.set(true));
+}
 /// `sweepCollect()`: a full, non-incremental collection for the wrapper
 /// sweep (kernel.js). WeakRef targets kept for the current job are released
 /// first: the sweep runs between tasks, after the microtask checkpoint.
+/// After a realm was discarded the collection is a shrinking one: a normal
+/// one keeps JIT code, and with it every removed frame's realm whose code
+/// was compiled (in a Speedometer run, most suites' whole documents).
 unsafe extern "C" fn sweep_collect(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
     unsafe {
         let args = CallArgs::from_vp(vp, argc);
@@ -811,8 +824,13 @@ unsafe extern "C" fn sweep_collect(raw: *mut RawJSContext, argc: u32, vp: *mut V
         if jsapi::JS::IsIncrementalGCInProgress(raw) {
             jsapi::JS::FinishIncrementalGC(raw, jsapi::GCReason::API);
         }
+        let options = if REALM_DISCARDED.with(|flag| flag.replace(false)) {
+            jsapi::JS::GCOptions::Shrink
+        } else {
+            jsapi::JS::GCOptions::Normal
+        };
         jsapi::JS::PrepareForFullGC(raw);
-        jsapi::JS::NonIncrementalGC(raw, jsapi::JS::GCOptions::Normal, jsapi::GCReason::API);
+        jsapi::JS::NonIncrementalGC(raw, options, jsapi::GCReason::API);
         args.rval().set(UndefinedValue());
         true
     }
