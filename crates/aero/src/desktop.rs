@@ -20,6 +20,7 @@ use std::{
 
 mod address;
 mod bookmarks;
+mod downloads;
 mod history;
 mod instance;
 mod session;
@@ -173,7 +174,14 @@ enum TabRequest {
     /// Open a new tab for a URL the page opened.
     Open { url: String, background: bool },
     /// A navigation saved a file; `blank`: the tab has nothing to show.
-    Downloaded { message: String, blank: bool },
+    /// Save a navigation's response (`body` is None when it was taken
+    /// already); `blank`: the tab was opened only for it.
+    Download {
+        name: String,
+        size: Option<u64>,
+        body: Option<Box<dyn std::io::Read + Send>>,
+        blank: bool,
+    },
 }
 
 /// What every new tab shares: the network, storage and renderer settings.
@@ -312,6 +320,8 @@ struct Browser {
     /// The find bar's text, while it is open (Ctrl+F).
     find: Option<address::LineEdit>,
     find_focus: FocusHandle,
+    /// Downloads still listed (running, or ended a short while ago).
+    downloads: Vec<Arc<downloads::Progress>>,
 }
 
 enum Page {
@@ -438,12 +448,15 @@ impl Tab {
         let load = self.document.as_ref()?;
         let document = load.poll().ok().flatten()?;
         let download = document.download.as_ref()?;
-        let message = match save_download(&download.file_name, &download.bytes) {
-            Ok(path) => format!("Downloaded {}", path.display()),
-            Err(error) => format!("Download of {} failed: {error:#}", download.file_name),
-        };
+        let body = download.take_body();
+        let (name, size) = (download.file_name.clone(), download.size);
         let blank = !self.restore_shown();
-        Some(TabRequest::Downloaded { message, blank })
+        Some(TabRequest::Download {
+            name,
+            size,
+            body,
+            blank,
+        })
     }
 
     /// Goes back to the page shown before the navigation in progress (a
@@ -1309,7 +1322,12 @@ impl Browser {
                         self.open_link_in_tab(from, url, background);
                     }
                 }
-                TabRequest::Downloaded { message, blank } => {
+                TabRequest::Download {
+                    name,
+                    size,
+                    body,
+                    blank,
+                } => {
                     let index = self.tabs.iter().position(|tab| tab.id == id);
                     // A tab opened only for the download goes away again.
                     if blank
@@ -1323,10 +1341,22 @@ impl Browser {
                             self.active -= 1;
                         }
                     }
-                    self.tab_mut().notice = Some((message, std::time::Instant::now()));
+                    let Some(body) = body else {
+                        continue;
+                    };
+                    let progress = downloads::start(name, size, body, self.factory.wake.clone());
+                    self.downloads.push(progress.clone());
+                    // Repaints until it is no longer listed.
                     cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(NOTICE).await;
-                        let _ = this.update(cx, |_, cx| cx.notify());
+                        while progress.shown() {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(1))
+                                .await;
+                        }
+                        let _ = this.update(cx, |this: &mut Browser, cx| {
+                            this.downloads.retain(|d| d.shown());
+                            cx.notify();
+                        });
                     })
                     .detach();
                 }
@@ -2621,6 +2651,78 @@ impl Browser {
         )
     }
 
+    /// The downloads list at the bottom right of the page: each with its
+    /// progress, and a way to cancel it while it runs.
+    fn downloads_view(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let shown: Vec<_> = self.downloads.iter().filter(|d| d.shown()).collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let rows = shown.into_iter().enumerate().map(|(index, progress)| {
+            let running = progress.state() == downloads::State::Running;
+            let bar = progress.fraction().filter(|_| running).map(|fraction| {
+                div()
+                    .h(px(3.))
+                    .w_full()
+                    .bg(rgb(0xd5dbe3))
+                    .child(div().h_full().w(gpui::relative(fraction)).bg(rgb(0x1d4f91)))
+            });
+            let cancel = running.then(|| {
+                let progress = progress.clone();
+                div()
+                    .id(("cancel-download", index))
+                    .px_2()
+                    .rounded(px(4.))
+                    .text_color(rgb(0x1d4f91))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xe4e9ef)))
+                    .child("Cancel")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        progress.cancel();
+                        cx.notify();
+                    }))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(progress.summary()),
+                        )
+                        .children(cancel),
+                )
+                .children(bar)
+        });
+        Some(
+            div()
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .w(px(360.))
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .bg(rgb(0xf3f5f7))
+                .border_t_1()
+                .border_l_1()
+                .border_color(rgb(0xd5dbe3))
+                .rounded_tl(px(4.))
+                .text_xs()
+                .text_color(rgb(0x202934))
+                .children(rows),
+        )
+    }
+
     fn web_surface(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let tab = self.tab();
         let surface = div()
@@ -2639,6 +2741,7 @@ impl Browser {
             }))
             .children(tab.scroll_thumb())
             .children(tab.status_bubble())
+            .children(self.downloads_view(cx))
             .children(self.failure_panel(cx))
             .children(self.hang_banner(cx));
         match &tab.page {
@@ -2679,68 +2782,6 @@ impl Browser {
             Page::Live(never) => match *never {},
         }
     }
-}
-
-/// The directory downloads go to: the XDG download directory, else
-/// ~/Downloads.
-fn downloads_directory() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    std::fs::read_to_string(config.join("user-dirs.dirs"))
-        .ok()
-        .and_then(|dirs| {
-            dirs.lines().find_map(|line| {
-                let value = line
-                    .trim()
-                    .strip_prefix("XDG_DOWNLOAD_DIR=")?
-                    .trim_matches('"');
-                Some(match value.strip_prefix("$HOME") {
-                    Some(rest) => home.join(rest.trim_start_matches('/')),
-                    None => PathBuf::from(value),
-                })
-            })
-        })
-        .unwrap_or_else(|| home.join("Downloads"))
-}
-
-/// Saves a downloaded file under a name not taken yet ("name (1).ext").
-fn save_download(name: &str, bytes: &[u8]) -> Result<PathBuf> {
-    let directory = downloads_directory();
-    std::fs::create_dir_all(&directory)?;
-    let path = std::path::Path::new(name);
-    let stem = path
-        .file_stem()
-        .map_or_else(|| name.to_owned(), |s| s.to_string_lossy().into());
-    let extension = path
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()));
-    for n in 0..1000 {
-        let candidate = if n == 0 {
-            directory.join(name)
-        } else {
-            directory.join(format!(
-                "{stem} ({n}){}",
-                extension.as_deref().unwrap_or("")
-            ))
-        };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                std::io::Write::write_all(&mut file, bytes)?;
-                return Ok(candidate);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    anyhow::bail!("too many files named {name}")
 }
 
 /// Editing keys of a one-line field (caret motion, deletion, clipboard,
@@ -3499,6 +3540,7 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                             bookmarks: bookmarks::Bookmarks::profile(),
                             suggestions: Vec::new(),
                             suggestion: None,
+                            downloads: Vec::new(),
                         };
                         // Only the shown tab loads now; the others when shown.
                         for (index, (location, root)) in start_tabs.into_iter().enumerate() {

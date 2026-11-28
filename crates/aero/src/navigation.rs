@@ -20,15 +20,33 @@ pub struct LoadedDocument {
 }
 
 /// A navigation response to save as a file.
-#[derive(Debug)]
 pub struct Download {
     /// The file name the server suggested, else the URL's last segment.
     pub file_name: String,
-    pub bytes: Vec<u8>,
+    /// The size the server announced.
+    pub size: Option<u64>,
+    /// The content, still arriving; taken by whoever saves it.
+    body: Mutex<Option<Box<dyn std::io::Read + Send>>>,
+}
+
+impl std::fmt::Debug for Download {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Download")
+            .field("file_name", &self.file_name)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl Download {
+    /// The content to save (once: later calls get None).
+    pub fn take_body(&self) -> Option<Box<dyn std::io::Read + Send>> {
+        self.body.lock().ok()?.take()
+    }
 }
 
 impl LoadedDocument {
-    pub fn from_response(response: crate::net::Response) -> Result<Self> {
+    pub fn from_response(mut response: crate::net::Response) -> Result<Self> {
         let header = |name: &str| {
             response
                 .headers
@@ -58,14 +76,25 @@ impl LoadedDocument {
             let file_name = disposition
                 .and_then(disposition_file_name)
                 .unwrap_or_else(|| file_name(&response.url));
+            let (size, body): (_, Box<dyn std::io::Read + Send>) = match response.pending {
+                Some(pending) => (pending.content_length(), Box::new(pending.into_reader())),
+                None => (
+                    Some(response.body.len() as u64),
+                    Box::new(std::io::Cursor::new(response.body)),
+                ),
+            };
             return Ok(Self {
                 html: Vec::new(),
                 url: response.url,
                 download: Some(Download {
                     file_name: safe_file_name(&file_name),
-                    bytes: response.body,
+                    size,
+                    body: Mutex::new(Some(body)),
                 }),
             });
+        }
+        if let Some(pending) = response.pending.take() {
+            response.body = pending.read()?;
         }
         ensure!(
             response.body.len() <= crate::parser::MAX_HTML_BYTES,
@@ -371,10 +400,8 @@ pub struct NavigationLoader(Arc<Inner>);
 impl NavigationLoader {
     pub fn http(fetcher: Arc<crate::net::Fetcher>) -> Self {
         Self::new(move |url| {
-            LoadedDocument::from_response(match crate::net::HttpRequest::decode(url) {
-                Some(request) => fetcher.send(&request)?,
-                None => fetcher.fetch(url)?,
-            })
+            let request = crate::net::HttpRequest::decode(url);
+            LoadedDocument::from_response(fetcher.navigate(url, request.as_ref())?)
         })
     }
     pub fn new(fetch: impl Fn(&str) -> Result<LoadedDocument> + Send + Sync + 'static) -> Self {
@@ -659,6 +686,7 @@ mod tests {
             status_text: String::new(),
             headers: Vec::new(),
             redirected: false,
+            pending: None,
         };
         assert_eq!(
             LoadedDocument::from_response(response("text/html"))

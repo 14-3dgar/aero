@@ -230,6 +230,7 @@ impl Fetcher {
                     origin: Some(serialized.clone()),
                     cookies: CookiePolicy::Never,
                     follow_redirects: false,
+                    streaming: false,
                 })?;
                 if !(200..300).contains(&answer.status)
                     || !cors_allows(&answer, &serialized, include)
@@ -265,6 +266,7 @@ impl Fetcher {
                 .then_some(serialized.clone()),
             cookies: credentials,
             follow_redirects: options.redirect == "follow",
+            streaming: false,
         })?;
         if (300..400).contains(&response.status) && header(&response, "location").is_some() {
             if options.redirect == "error" {

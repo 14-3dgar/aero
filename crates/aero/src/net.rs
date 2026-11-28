@@ -137,6 +137,9 @@ struct Outgoing<'a> {
     cookies: CookiePolicy,
     /// False: a redirect response is returned as it is.
     follow_redirects: bool,
+    /// The body is left unread (`Response::pending`) and not limited in
+    /// size or time: a navigation, which may turn out to be a download.
+    streaming: bool,
 }
 
 /// A completed fetch.
@@ -156,6 +159,58 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     /// Whether a redirect was followed.
     pub redirected: bool,
+    /// The body still to read, for streaming requests (then `body` is empty).
+    pub pending: Option<PendingBody>,
+}
+
+/// A response body not read yet.
+pub struct PendingBody {
+    body: ureq::Body,
+    url: String,
+}
+
+impl std::fmt::Debug for PendingBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingBody")
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
+impl PendingBody {
+    /// The size the server announced.
+    pub fn content_length(&self) -> Option<u64> {
+        self.body.content_length()
+    }
+
+    /// Reads the body whole, as other fetches do (at most
+    /// `MAX_RESOURCE_BYTES`, giving up after the request timeout). The read
+    /// runs on a thread of its own: the request has no time limit, and a
+    /// server that stalls holds only that thread.
+    pub fn read(self) -> Result<Vec<u8>> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let url = self.url.clone();
+        std::thread::Builder::new()
+            .name("aero-body".into())
+            .spawn(move || {
+                let body = self
+                    .body
+                    .into_with_config()
+                    .limit(MAX_RESOURCE_BYTES)
+                    .read_to_vec();
+                let _ = sender.send(body);
+            })
+            .context("starting a body reader")?;
+        match receiver.recv_timeout(REQUEST_TIMEOUT) {
+            Ok(body) => body.with_context(|| format!("reading {url}")),
+            Err(_) => bail!("reading {url}: timed out"),
+        }
+    }
+
+    /// The body as a reader with no size or time limit (a download).
+    pub fn into_reader(self) -> impl std::io::Read + Send + 'static {
+        self.body.into_reader()
+    }
 }
 
 impl Response {
@@ -170,6 +225,7 @@ impl Response {
             status_text: stored.status_text,
             headers: stored.headers,
             redirected,
+            pending: None,
         }
     }
 }
@@ -233,9 +289,25 @@ impl Fetcher {
         self.get(url, None)
     }
 
+    /// A navigation to `url` (a GET), or a form submission (`request`):
+    /// the response's body is left to read (`Response::pending`), with no
+    /// size or time limit, since it may be a download.
+    pub fn navigate(&self, url: &str, request: Option<&HttpRequest>) -> Result<Response> {
+        let mut outgoing = match request {
+            Some(request) => self.outgoing(request)?,
+            None => Self::outgoing_get(url, None),
+        };
+        outgoing.streaming = true;
+        self.execute(outgoing)
+    }
+
     /// A GET request with the `Referer` a browser sends for a load from `referrer`'s document.
     fn get(&self, url: &str, referrer: Option<&str>) -> Result<Response> {
-        self.execute(Outgoing {
+        self.execute(Self::outgoing_get(url, referrer))
+    }
+
+    fn outgoing_get<'a>(url: &'a str, referrer: Option<&'a str>) -> Outgoing<'a> {
+        Outgoing {
             method: ureq::http::Method::GET,
             url,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -245,18 +317,23 @@ impl Fetcher {
             origin: None,
             cookies: CookiePolicy::Always,
             follow_redirects: true,
-        })
+            streaming: false,
+        }
     }
 
     /// Sends `request` (any method but CONNECT, TRACE and TRACK) to an
     /// `http:` or `https:` URL.
     pub fn send(&self, request: &HttpRequest) -> Result<Response> {
+        self.execute(self.outgoing(request)?)
+    }
+
+    fn outgoing<'a>(&self, request: &'a HttpRequest) -> Result<Outgoing<'a>> {
         let method = ureq::http::Method::from_bytes(request.method.as_bytes())
             .with_context(|| format!("invalid method {}", request.method))?;
         if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
             bail!("method {method} is not allowed");
         }
-        self.execute(Outgoing {
+        Ok(Outgoing {
             method,
             url: &request.url,
             accept: "*/*",
@@ -273,6 +350,7 @@ impl Fetcher {
                 .map(|url| url.origin().ascii_serialization()),
             cookies: CookiePolicy::Always,
             follow_redirects: true,
+            streaming: false,
         })
     }
 
@@ -334,9 +412,17 @@ impl Fetcher {
             for (name, value) in &conditions {
                 builder = builder.header(*name, value.as_str());
             }
-            let http = builder
+            let mut http = builder
                 .body(())
                 .with_context(|| format!("building request to {current}"))?;
+            if request.streaming {
+                // Bounded by the connect and response-header timeouts only.
+                http = self
+                    .agent
+                    .configure_request(http)
+                    .timeout_global(None)
+                    .build();
+            }
             let send = |agent: &ureq::Agent, http: ureq::http::Request<()>| {
                 if request.body.is_empty() {
                     agent.run(http)
@@ -417,6 +503,22 @@ impl Fetcher {
             let body = response.body_mut();
             let mime_type = body.mime_type().map(str::to_ascii_lowercase);
             let charset = body.charset().map(str::to_ascii_lowercase);
+            if request.streaming {
+                return Ok(Response {
+                    url: current.to_string(),
+                    status,
+                    mime_type,
+                    charset,
+                    body: Vec::new(),
+                    status_text,
+                    headers,
+                    redirected: hop > 0,
+                    pending: Some(PendingBody {
+                        body: response.into_body(),
+                        url: current.to_string(),
+                    }),
+                });
+            }
             let body = body
                 .with_config()
                 .limit(MAX_RESOURCE_BYTES)
@@ -444,6 +546,7 @@ impl Fetcher {
                 status_text,
                 headers,
                 redirected: hop > 0,
+                pending: None,
             });
         }
         unreachable!("the last hop returns or fails")
