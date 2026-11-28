@@ -137,9 +137,12 @@ const console = {
   clear() {},
 };
 Object.defineProperty(globalThis, 'console', {value: console, writable: true, configurable: true});
-// Modal dialogs never block: alert does nothing, confirm declines, prompt cancels.
+// Modal dialogs: the browser shows them and the page waits for the user.
+// Without a browser to show them, confirm declines and prompt cancels.
 Object.assign(globalThis, {
-  alert() {},
-  confirm() { return false; },
-  prompt() { return null; },
+  alert(message = '') { N.modalDialog('alert', String(message), '', N.documentUrl()); },
+  confirm(message = '') { return N.modalDialog('confirm', String(message), '', N.documentUrl()) !== null; },
+  prompt(message = '', defaultValue = '') {
+    return N.modalDialog('prompt', String(message), String(defaultValue), N.documentUrl());
+  },
 });

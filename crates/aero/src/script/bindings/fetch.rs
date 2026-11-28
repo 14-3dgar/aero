@@ -196,6 +196,35 @@ native!(fetch_blocking, false, realm, |ctx| {
     Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
 });
 
+// `modalDialog(kind, message, default, url)`: shows an alert, confirm or
+// prompt dialog in the browser and waits for the user: null when they
+// cancelled it (or no browser can show it), else the prompt's value ("" for
+// the others). The wait does not count against the script's time budget.
+native!(modal_dialog, false, realm, |ctx| {
+    let kind = match ctx.string(0)?.as_str() {
+        "alert" => crate::dialog::Kind::Alert,
+        "confirm" => crate::dialog::Kind::Confirm,
+        "prompt" => crate::dialog::Kind::Prompt,
+        other => anyhow::bail!("unknown dialog {other}"),
+    };
+    let dialog = crate::dialog::Dialog {
+        kind,
+        message: ctx.string(1)?,
+        default: ctx.string(2)?,
+        url: ctx.string(3)?,
+    };
+    let started = std::time::Instant::now();
+    let answer = crate::script::blocking::fetch(&dialog.encode());
+    crate::script::queue::postpone_deadline(started.elapsed());
+    let answer: Option<crate::dialog::Answer> = answer
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    Ok(answer
+        .filter(|answer| answer.accepted)
+        .map(|answer| answer.value))
+});
+
 // `socketRequest(json)`: queues a WebSocket operation for the browser (a
 // `net::SocketAccess` as JSON; websocket.js) and returns its fetch id. Its
 // completion carries the browser's JSON answer, or null when it failed.

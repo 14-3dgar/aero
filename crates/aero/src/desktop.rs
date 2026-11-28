@@ -77,6 +77,8 @@ struct Tab {
     fetcher: Arc<aero::net::Fetcher>,
     /// localStorage and sessionStorage of every origin (profile.rs).
     storage: Arc<aero::storage::WebStorage>,
+    /// Where the page's modal dialogs go to be shown.
+    dialogs: async_channel::Sender<PendingDialog>,
     navigation: aero::navigation::NavigationLoader,
     document: Option<aero::navigation::DocumentLoad>,
     epoch: u64,
@@ -123,6 +125,17 @@ struct Shown {
 /// How long a notice stays over the page.
 const NOTICE: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// A dialog a page opened, waiting for the user's answer.
+struct PendingDialog {
+    /// Set by the window when it receives the dialog.
+    id: u64,
+    tab: u64,
+    /// The navigation whose page opened it.
+    epoch: u64,
+    dialog: aero::dialog::Dialog,
+    reply: std::sync::mpsc::Sender<aero::dialog::Answer>,
+}
+
 /// What a tab asks of the window.
 enum TabRequest {
     /// Put text the user copied on the clipboard.
@@ -139,6 +152,7 @@ struct TabFactory {
     fetcher: Arc<aero::net::Fetcher>,
     storage: Arc<aero::storage::WebStorage>,
     resource_pool: aero::resources::ThreadedResourcePool,
+    dialogs: async_channel::Sender<PendingDialog>,
     scripts: bool,
     benchmark: bool,
     /// Wakes the window when a live page has a frame or an event.
@@ -190,6 +204,7 @@ impl TabFactory {
             forward: Vec::new(),
             fetcher: Arc::clone(&self.fetcher),
             storage: Arc::clone(&self.storage),
+            dialogs: self.dialogs.clone(),
             navigation: aero::navigation::NavigationLoader::http(Arc::clone(&self.fetcher)),
             document: None,
             epoch: 0,
@@ -229,6 +244,12 @@ struct Browser {
     address_focus: FocusHandle,
     /// The address being typed, while the address bar has focus.
     address: Option<address::LineEdit>,
+    /// Dialogs pages opened, oldest first; each tab shows its first.
+    dialogs: Vec<PendingDialog>,
+    /// The dialog shown last, and a shown prompt's text.
+    shown_dialog: Option<u64>,
+    dialog_edit: address::LineEdit,
+    dialog_focus: FocusHandle,
     /// Whether a timer will drive the tabs again (a navigation waits for
     /// its response).
     polling: bool,
@@ -572,7 +593,24 @@ impl Tab {
                     .map_or_else(|| web_url(url), |document| document.url.clone()),
             ),
         };
+        let dialogs = self.dialogs.clone();
+        let (tab, epoch) = (self.id, self.epoch);
         Arc::new(move |url| {
+            if let Some(dialog) = aero::dialog::Dialog::decode(url) {
+                // The page waits here (on its driver's thread) until the
+                // user answers; a closed tab or window answers Cancel.
+                let (reply, answer) = std::sync::mpsc::channel();
+                dialogs
+                    .send_blocking(PendingDialog {
+                        id: 0,
+                        tab,
+                        epoch,
+                        dialog,
+                        reply,
+                    })
+                    .ok()?;
+                return serde_json::to_vec(&answer.recv().ok()?).ok();
+            }
             let page = page();
             if let Some(access) = aero::storage::StorageAccess::decode(url) {
                 return storage.access(&access, page.as_deref());
@@ -1323,6 +1361,151 @@ impl Browser {
                         this.close_find(window);
                         cx.notify();
                     })),
+                ),
+        )
+    }
+
+    /// The dialog the shown tab shows (its oldest).
+    fn active_dialog(&self) -> Option<usize> {
+        let id = self.tab().id;
+        self.dialogs.iter().position(|dialog| dialog.tab == id)
+    }
+
+    /// Closes dialog `index` with the user's answer; the page goes on.
+    fn answer_dialog(&mut self, index: usize, accepted: bool, window: &mut Window) {
+        let pending = self.dialogs.remove(index);
+        let value = if accepted && pending.dialog.kind == aero::dialog::Kind::Prompt {
+            std::mem::take(&mut self.dialog_edit.text)
+        } else {
+            String::new()
+        };
+        let _ = pending.reply.send(aero::dialog::Answer { accepted, value });
+        window.focus(&self.focus);
+    }
+
+    /// Keys typed while a dialog is shown.
+    fn dialog_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.active_dialog() else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        let prompt = self.dialogs[index].dialog.kind == aero::dialog::Kind::Prompt;
+        match keystroke.key.as_str() {
+            "enter" => self.answer_dialog(index, true, window),
+            "escape" => self.answer_dialog(index, false, window),
+            _ if prompt && edit_line(&mut self.dialog_edit, keystroke, cx) => {}
+            _ => {}
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The shown tab's dialog over its page.
+    fn dialog_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let index = self.active_dialog()?;
+        let pending = &self.dialogs[index];
+        let dialog = &pending.dialog;
+        let origin = url::Url::parse(&dialog.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "This page".into());
+        let button = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .px_4()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(if primary { 0x1d4f91 } else { 0xc3cad4 }))
+                .bg(rgb(if primary { 0x1d4f91 } else { 0xffffff }))
+                .text_color(rgb(if primary { 0xffffff } else { 0x202934 }))
+                .cursor_pointer()
+                .child(label)
+        };
+        let id = pending.id;
+        let answer = |accepted: bool| {
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
+                if let Some(index) = this.dialogs.iter().position(|d| d.id == id) {
+                    this.answer_dialog(index, accepted, window);
+                    cx.notify();
+                }
+            })
+        };
+        let (on_cancel, on_ok) = (answer(false), answer(true));
+        let field = (dialog.kind == aero::dialog::Kind::Prompt).then(|| {
+            line_edit_view(
+                div()
+                    .id("dialog-field")
+                    .h(px(30.))
+                    .px_2()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(0x3b82f6))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap(),
+                &self.dialog_edit,
+            )
+        });
+        let cancel = dialog.kind != aero::dialog::Kind::Alert;
+        let _ = window;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x2029_3433))
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(60.))
+                .child(
+                    div()
+                        .id("dialog")
+                        .track_focus(&self.dialog_focus)
+                        .on_key_down(cx.listener(Self::dialog_key))
+                        .w(px(440.))
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(0xc3cad4))
+                        .bg(rgb(0xffffff))
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(format!("{origin} says")),
+                        )
+                        .child(
+                            div().text_sm().max_h(px(320.)).overflow_hidden().children(
+                                dialog
+                                    .message
+                                    .lines()
+                                    .take(40)
+                                    .map(|line| div().child(line.to_owned())),
+                            ),
+                        )
+                        .children(field)
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .when(cancel, |row| {
+                                    row.child(
+                                        button("dialog-cancel", "Cancel", false)
+                                            .on_click(on_cancel),
+                                    )
+                                })
+                                .child(button("dialog-ok", "OK", true).on_click(on_ok)),
+                        ),
                 ),
         )
     }
@@ -2217,8 +2400,24 @@ impl Render for Browser {
             tab.viewport = viewport;
         }
         self.drive_tabs(cx);
+        // Dialogs of pages that are gone answer Cancel.
+        let tabs = &self.tabs;
+        self.dialogs.retain(|dialog| {
+            tabs.iter()
+                .any(|tab| tab.id == dialog.tab && tab.epoch == dialog.epoch)
+        });
+        if let Some(index) = self.active_dialog() {
+            let pending = &self.dialogs[index];
+            if self.shown_dialog != Some(pending.id) {
+                self.shown_dialog = Some(pending.id);
+                self.dialog_edit = address::LineEdit::selected(pending.dialog.default.clone());
+                window.focus(&self.dialog_focus);
+            }
+        }
+        let waiting = self.active_dialog().is_some();
         let tab = self.tab_mut();
-        tab.hung = tab.failed_epoch != Some(tab.epoch) && tab.page_hung();
+        // A page waiting for the user in a dialog is not hung.
+        tab.hung = tab.failed_epoch != Some(tab.epoch) && !waiting && tab.page_hung();
         let loading_static = matches!(&tab.page, Page::Static(page) if page.loading_resources)
             && tab.failed_epoch != Some(tab.epoch);
         let mut retired = std::mem::take(&mut self.retired);
@@ -2245,7 +2444,8 @@ impl Render for Browser {
         let strip = self.tab_strip(cx);
         let suggestions = self.suggestion_list(cx);
         let find = self.find_bar(window, cx);
-        let surface = self.web_surface(cx).children(find);
+        let dialog = self.dialog_view(window, cx);
+        let surface = self.web_surface(cx).children(find).children(dialog);
         let address = self.address_bar(window, cx);
         let button = |id: &'static str, label: &'static str, enabled: bool| {
             div()
@@ -2364,11 +2564,13 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
     // Live pages wake the window when they have a frame or an event; one
     // pending wake is enough.
     let (wake, woken) = async_channel::bounded::<()>(1);
+    let (dialogs, dialog_requests) = async_channel::unbounded::<PendingDialog>();
     let factory = TabFactory {
         executable,
         fetcher,
         storage,
         resource_pool,
+        dialogs,
         scripts,
         benchmark,
         wake: Arc::new(move || {
@@ -2402,6 +2604,22 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         }
                     })
                     .detach();
+                    cx.spawn(async move |this, cx| {
+                        while let Ok(dialog) = dialog_requests.recv().await {
+                            let shown = this.update(cx, |this: &mut Browser, cx| {
+                                this.next_id += 1;
+                                this.dialogs.push(PendingDialog {
+                                    id: this.next_id,
+                                    ..dialog
+                                });
+                                cx.notify();
+                            });
+                            if shown.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                     // A page stuck in a script sends no frames: check twice a
                     // second whether to offer stopping it.
                     cx.spawn(async move |this, cx| {
@@ -2411,7 +2629,9 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                                 .await;
                             let alive = this.update(cx, |this: &mut Browser, cx| {
                                 let tab = this.tab();
-                                let hung = tab.failed_epoch != Some(tab.epoch) && tab.page_hung();
+                                let hung = tab.failed_epoch != Some(tab.epoch)
+                                    && this.active_dialog().is_none()
+                                    && tab.page_hung();
                                 if hung != tab.hung {
                                     cx.notify();
                                 }
@@ -2435,6 +2655,10 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         find: None,
                         find_focus: cx.focus_handle(),
                         polling: false,
+                        dialogs: Vec::new(),
+                        shown_dialog: None,
+                        dialog_edit: address::LineEdit::default(),
+                        dialog_focus: cx.focus_handle(),
                         history: history::History::profile(),
                         suggestions: Vec::new(),
                         suggestion: None,

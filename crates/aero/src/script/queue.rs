@@ -157,6 +157,19 @@ pub(super) fn set_deadline(deadline: Option<Instant>) {
     DEADLINE.with(|d| d.set(deadline));
 }
 
+/// Moves the running script's deadline `by` later: time spent waiting for
+/// the user (a modal dialog) is not script time.
+pub(super) fn postpone_deadline(by: Duration) {
+    let deadline = DEADLINE.with(|d| {
+        let later = d.get().map(|deadline| deadline + by);
+        d.set(later);
+        later
+    });
+    if deadline.is_some() {
+        arm(deadline);
+    }
+}
+
 /// One watchdog thread per runtime. Arming stores an absolute deadline in an
 /// atomic; the thread sleeps until the stored deadline and then requests the
 /// VM interrupt callback, which compares the thread-local `DEADLINE`, so a late

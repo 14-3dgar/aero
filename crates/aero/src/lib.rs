@@ -1,5 +1,6 @@
 //! Aero's web engine. Platform UI dependencies stay outside the core modules.
 pub mod client;
+pub mod dialog;
 pub mod dom;
 #[cfg(feature = "script")]
 pub mod live;
