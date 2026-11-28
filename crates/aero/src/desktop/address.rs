@@ -137,6 +137,30 @@ pub(super) fn parse(text: &str) -> anyhow::Result<(Location, Option<PathBuf>)> {
     Ok((Location::Web(url), None))
 }
 
+/// What typed text opens: its address, else a web search for it (text
+/// that names a local path stays an error when the file is missing).
+pub(super) fn parse_or_search(text: &str) -> anyhow::Result<(Location, Option<PathBuf>)> {
+    match parse(text) {
+        Ok(parsed) => Ok(parsed),
+        Err(error) if text.trim().is_empty() || text.trim().starts_with(['/', '.', '~']) => {
+            Err(error)
+        }
+        Err(_) if text.trim().starts_with("file:") => parse(text),
+        Err(_) => Ok((Location::Web(search_url(text.trim())), None)),
+    }
+}
+
+/// The search engine's URL for `query`: `AERO_SEARCH_URL` (with `%s` for
+/// the query), else DuckDuckGo.
+pub(super) fn search_url(query: &str) -> String {
+    let template = std::env::var("AERO_SEARCH_URL")
+        .ok()
+        .filter(|template| template.contains("%s"))
+        .unwrap_or_else(|| "https://duckduckgo.com/?q=%s".into());
+    let query: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    template.replace("%s", &query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +206,11 @@ mod tests {
             Location::File(file.canonicalize().unwrap(), "?q=1".into())
         );
         assert_eq!(root.as_deref(), file.canonicalize().unwrap().parent());
+        // Words that are no address search the web.
+        match parse_or_search("two words").unwrap() {
+            (Location::Web(url), None) => assert!(url.ends_with("?q=two+words"), "{url}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_or_search("/no/such/file.html").is_err());
     }
 }

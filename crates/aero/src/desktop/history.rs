@@ -1,0 +1,276 @@
+//! Browsing history of the profile: visited pages with their titles, for
+//! address bar suggestions. Kept in `history.jsonl` in the profile
+//! directory, one record per line (a visit or a title change), compacted
+//! when it holds many more lines than pages.
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Pages remembered at most; the least recently visited go first.
+const MAX_ENTRIES: usize = 10_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Entry {
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) visits: u32,
+    /// Unix seconds of the last visit.
+    pub(super) last: u64,
+}
+
+/// One line of the history file.
+#[derive(Serialize, Deserialize)]
+struct Record {
+    /// Unix seconds.
+    t: u64,
+    u: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    n: String,
+    /// A visit (else only a new title).
+    #[serde(default)]
+    v: bool,
+    /// Visits a compacted line stands for (instead of `v`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    c: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+pub(super) struct History {
+    path: Option<PathBuf>,
+    entries: HashMap<String, Entry>,
+    lines: usize,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
+impl History {
+    /// The profile's history (in memory only without a profile directory).
+    pub(super) fn profile() -> Self {
+        Self::load(aero::profile::directory().map(|directory| directory.join("history.jsonl")))
+    }
+
+    pub(super) fn load(path: Option<PathBuf>) -> Self {
+        let mut history = Self {
+            path,
+            entries: HashMap::new(),
+            lines: 0,
+        };
+        let Some(text) = history
+            .path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+        else {
+            return history;
+        };
+        for line in text.lines() {
+            if let Ok(record) = serde_json::from_str::<Record>(line) {
+                history.lines += 1;
+                history.apply(record);
+            }
+        }
+        history
+    }
+
+    fn apply(&mut self, record: Record) {
+        let entry = self.entries.entry(record.u.clone()).or_insert(Entry {
+            url: record.u,
+            title: String::new(),
+            visits: 0,
+            last: 0,
+        });
+        if !record.n.is_empty() {
+            entry.title = record.n;
+        }
+        let visits = if record.c > 0 {
+            record.c
+        } else {
+            u32::from(record.v)
+        };
+        if visits > 0 {
+            entry.visits = entry.visits.saturating_add(visits);
+            entry.last = entry.last.max(record.t);
+        }
+    }
+
+    /// Records a visit of `url` (titled `title` when known).
+    pub(super) fn visit(&mut self, url: &str, title: &str) {
+        self.record(Record {
+            t: now(),
+            u: url.to_owned(),
+            n: title.to_owned(),
+            v: true,
+            c: 0,
+        });
+    }
+
+    /// Records the title `url` showed (after its visit).
+    pub(super) fn retitle(&mut self, url: &str, title: &str) {
+        if title.is_empty()
+            || self
+                .entries
+                .get(url)
+                .is_some_and(|entry| entry.title == title)
+        {
+            return;
+        }
+        self.record(Record {
+            t: now(),
+            u: url.to_owned(),
+            n: title.to_owned(),
+            v: false,
+            c: 0,
+        });
+    }
+
+    fn record(&mut self, record: Record) {
+        let line = serde_json::to_string(&record).ok();
+        self.apply(record);
+        self.lines += 1;
+        if self.entries.len() > MAX_ENTRIES || self.lines > 4 * self.entries.len() + 1000 {
+            self.compact();
+            return;
+        }
+        if let (Some(path), Some(line)) = (&self.path, line) {
+            let appended = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut file| writeln!(file, "{line}"));
+            if let Err(error) = appended {
+                eprintln!("aero: cannot write history {}: {error}", path.display());
+            }
+        }
+    }
+
+    /// Rewrites the file with one line per page, dropping the least
+    /// recently visited pages beyond `MAX_ENTRIES`.
+    fn compact(&mut self) {
+        if self.entries.len() > MAX_ENTRIES {
+            let mut lasts: Vec<u64> = self.entries.values().map(|entry| entry.last).collect();
+            lasts.sort_unstable_by(|a, b| b.cmp(a));
+            let cutoff = lasts[MAX_ENTRIES - 1];
+            self.entries.retain(|_, entry| entry.last >= cutoff);
+        }
+        self.lines = self.entries.len();
+        let Some(path) = &self.path else {
+            return;
+        };
+        let mut text = String::new();
+        for entry in self.entries.values() {
+            let record = Record {
+                t: entry.last,
+                u: entry.url.clone(),
+                n: entry.title.clone(),
+                v: false,
+                c: entry.visits,
+            };
+            if let Ok(line) = serde_json::to_string(&record) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        let temporary = path.with_extension("jsonl.tmp");
+        let written =
+            std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+        if let Err(error) = written {
+            eprintln!("aero: cannot write history {}: {error}", path.display());
+        }
+    }
+
+    /// Up to `limit` pages matching what was typed (every word in the URL
+    /// or title, case-insensitive), most visited and recent first; pages
+    /// whose host starts with the text first of all.
+    pub(super) fn suggest(&self, text: &str, limit: usize) -> Vec<&Entry> {
+        let text = text.trim().to_lowercase();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let now = now();
+        let mut found: Vec<(f64, &Entry)> = self
+            .entries
+            .values()
+            .filter(|entry| entry.visits > 0)
+            .filter_map(|entry| {
+                let url = entry.url.to_lowercase();
+                let title = entry.title.to_lowercase();
+                if !words
+                    .iter()
+                    .all(|word| url.contains(word) || title.contains(word))
+                {
+                    return None;
+                }
+                let days = now.saturating_sub(entry.last) as f64 / 86_400.;
+                let mut score = f64::from(entry.visits) / (1. + days / 7.);
+                let bare = url
+                    .split_once("://")
+                    .map_or(url.as_str(), |(_, rest)| rest)
+                    .trim_start_matches("www.");
+                if bare.starts_with(&text) {
+                    score *= 8.;
+                    // The site itself before its pages.
+                    score /= 1. + bare.matches('/').count().saturating_sub(1) as f64 * 0.1;
+                }
+                Some((score, entry))
+            })
+            .collect();
+        found.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.url.len().cmp(&b.1.url.len()))
+        });
+        found
+            .into_iter()
+            .take(limit)
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visits_persist_and_suggest_matching_pages() {
+        let directory = std::env::temp_dir().join(format!("aero-history-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("history.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let mut history = History::load(Some(path.clone()));
+        history.visit("https://example.test/", "");
+        history.retitle("https://example.test/", "Example Domain");
+        history.visit("https://example.test/", "Example Domain");
+        history.visit("https://other.test/example", "Other");
+        history.visit("https://other.test/x", "Unrelated");
+        let history = History::load(Some(path.clone()));
+        let urls = |text| {
+            history
+                .suggest(text, 5)
+                .into_iter()
+                .map(|entry| entry.url.as_str())
+                .collect::<Vec<_>>()
+        };
+        // Host prefixes first, then other matches; titles match too.
+        assert_eq!(
+            urls("exa"),
+            ["https://example.test/", "https://other.test/example"]
+        );
+        assert_eq!(urls("domain"), ["https://example.test/"]);
+        assert_eq!(urls("other unrelated"), ["https://other.test/x"]);
+        assert!(urls("").is_empty());
+        let entry = history.suggest("example.test", 1)[0];
+        assert_eq!((entry.visits, entry.title.as_str()), (2, "Example Domain"));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}

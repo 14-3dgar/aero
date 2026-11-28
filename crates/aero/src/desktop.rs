@@ -19,6 +19,7 @@ use std::{
 };
 
 mod address;
+mod history;
 
 const TAB_STRIP: f32 = 34.;
 const TOOLBAR: f32 = 44.;
@@ -99,6 +100,8 @@ struct Tab {
     page_url: Option<String>,
     /// Scroll offset and document height of the presented frame.
     presented: (f32, f32),
+    /// The URL and title last recorded in the history.
+    recorded: Option<(String, String)>,
     page: Page,
 }
 
@@ -181,6 +184,7 @@ impl TabFactory {
             title: String::new(),
             page_url: None,
             presented: (0., 0.),
+            recorded: None,
             page: self.page(),
         }
     }
@@ -203,6 +207,12 @@ struct Browser {
     address_focus: FocusHandle,
     /// The address being typed, while the address bar has focus.
     address: Option<address::LineEdit>,
+    /// Pages visited in this profile (address bar suggestions).
+    history: history::History,
+    /// History entries (URL, title) matching the typed address, and the one
+    /// picked with the arrow keys.
+    suggestions: Vec<(String, String)>,
+    suggestion: Option<usize>,
     /// The find bar's text, while it is open (Ctrl+F).
     find: Option<address::LineEdit>,
     find_focus: FocusHandle,
@@ -438,7 +448,7 @@ impl Tab {
     /// Navigates to an address typed into the address bar; a local file
     /// becomes the new root for its links.
     fn open_address(&mut self, text: &str) {
-        let (location, root) = match address::parse(text) {
+        let (location, root) = match address::parse_or_search(text) {
             Ok(parsed) => parsed,
             Err(error) => {
                 self.status = format!("{error:#}");
@@ -970,6 +980,7 @@ impl Browser {
             }
             requests.extend(asked.into_iter().map(|request| (tab.id, request)));
         }
+        self.record_history();
         for (id, request) in requests {
             match request {
                 TabRequest::Copy(text) => {
@@ -981,6 +992,29 @@ impl Browser {
                     }
                 }
             }
+        }
+    }
+
+    /// Records the pages tabs show (once painted) and their titles.
+    fn record_history(&mut self) {
+        for tab in &mut self.tabs {
+            let shown = matches!(tab.location, Location::Web(_))
+                && tab.failed_epoch != Some(tab.epoch)
+                && tab.image.is_some()
+                && tab.status.is_empty();
+            if !shown {
+                continue;
+            }
+            let url = tab.shown_url();
+            match &tab.recorded {
+                Some((recorded, title)) if *recorded == url => {
+                    if *title != tab.title {
+                        self.history.retitle(&url, &tab.title);
+                    }
+                }
+                _ => self.history.visit(&url, &tab.title),
+            }
+            tab.recorded = Some((url, tab.title.clone()));
         }
     }
 
@@ -1346,22 +1380,130 @@ impl Browser {
             return;
         };
         let keystroke = &event.keystroke;
+        let before = edit.text.clone();
+        let count = self.suggestions.len();
         match keystroke.key.as_str() {
+            "escape" if count > 0 => {
+                self.suggestions.clear();
+                self.suggestion = None;
+            }
             "escape" => {
                 self.address = None;
                 window.focus(&self.focus);
             }
             "enter" => {
-                let text = std::mem::take(&mut edit.text);
-                self.address = None;
-                window.focus(&self.focus);
+                let typed = std::mem::take(&mut edit.text);
+                let text = match self.suggestion.and_then(|i| self.suggestions.get(i)) {
+                    Some((url, _)) => url.clone(),
+                    None => typed,
+                };
+                self.close_address(window);
                 self.tab_mut().open_address(&text);
             }
-            _ if edit_line(edit, keystroke, cx) => {}
+            "down" if count > 0 => {
+                self.suggestion = Some(self.suggestion.map_or(0, |i| (i + 1) % count));
+            }
+            "up" if count > 0 => {
+                self.suggestion = Some(
+                    self.suggestion
+                        .map_or(count - 1, |i| (i + count - 1) % count),
+                );
+            }
+            _ if edit_line(edit, keystroke, cx) => {
+                if edit.text != before {
+                    let text = edit.text.clone();
+                    self.suggest(&text);
+                }
+            }
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// History pages for the typed address.
+    fn suggest(&mut self, text: &str) {
+        self.suggestions = self
+            .history
+            .suggest(text, 6)
+            .into_iter()
+            .map(|entry| (entry.url.clone(), entry.title.clone()))
+            .collect();
+        self.suggestion = None;
+    }
+
+    /// Leaves the address bar for the page.
+    fn close_address(&mut self, window: &mut Window) {
+        self.address = None;
+        self.suggestions.clear();
+        self.suggestion = None;
+        window.focus(&self.focus);
+    }
+
+    /// The history pages matching the typed address, under the address bar.
+    fn suggestion_list(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.address.is_none() || self.suggestions.is_empty() {
+            return None;
+        }
+        let rows = self
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(index, (url, title))| {
+                let url = url.clone();
+                div()
+                    .id(("suggestion", index))
+                    .px_3()
+                    .py(px(5.))
+                    .flex()
+                    .flex_col()
+                    .cursor_pointer()
+                    .when(self.suggestion == Some(index), |row| row.bg(rgb(0xe2ebf8)))
+                    .hover(|row| row.bg(rgb(0xeef2f7)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(if title.is_empty() {
+                                url.clone()
+                            } else {
+                                title.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x2a62b8))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(url.clone()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_address(window);
+                            this.tab_mut().open_address(&url);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+            });
+        Some(
+            div()
+                .absolute()
+                .top(px(TAB_STRIP + TOOLBAR - 4.))
+                .left(px(108.))
+                .right(px(8.))
+                .py_1()
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(rgb(0xd5dbe3))
+                .rounded(px(6.))
+                .children(rows),
+        )
     }
 
     fn address_bar(&self, window: &Window, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -1890,8 +2032,11 @@ impl Render for Browser {
         window.set_window_title(&title);
         if self.address.is_some() && !self.address_focus.is_focused(window) {
             self.address = None;
+            self.suggestions.clear();
+            self.suggestion = None;
         }
         let strip = self.tab_strip(cx);
+        let suggestions = self.suggestion_list(cx);
         let find = self.find_bar(window, cx);
         let surface = self.web_surface(cx).children(find);
         let address = self.address_bar(window, cx);
@@ -1923,6 +2068,7 @@ impl Render for Browser {
             .flex_col()
             .bg(rgb(0xeff2f5))
             .text_color(rgb(0x202934))
+            .relative()
             .child(strip)
             .child(
                 div()
@@ -1957,6 +2103,7 @@ impl Render for Browser {
                     .child(address),
             )
             .child(surface)
+            .children(suggestions)
     }
 }
 
@@ -2080,6 +2227,9 @@ pub fn open(input: PathBuf, scripts: bool, benchmark: bool) -> Result<()> {
                         address: None,
                         find: None,
                         find_focus: cx.focus_handle(),
+                        history: history::History::profile(),
+                        suggestions: Vec::new(),
+                        suggestion: None,
                     };
                     browser.add_tab(location, Some(root), true);
                     browser
