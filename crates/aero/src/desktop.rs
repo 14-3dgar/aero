@@ -19,6 +19,7 @@ use std::{
 };
 
 mod address;
+mod bookmarks;
 mod history;
 mod session;
 
@@ -302,6 +303,7 @@ struct Browser {
     saved_session: session::Session,
     /// Pages visited in this profile (address bar suggestions).
     history: history::History,
+    bookmarks: bookmarks::Bookmarks,
     /// History entries (URL, title) matching the typed address, and the one
     /// picked with the arrow keys.
     suggestions: Vec<(String, String)>,
@@ -1950,40 +1952,24 @@ impl Browser {
         if self.tab().location != Location::Blank {
             return None;
         }
-        let sites = self.history.top(8);
-        let rows = sites.into_iter().enumerate().map(|(index, entry)| {
-            let url = entry.url.clone();
-            let host = url::Url::parse(&url)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .unwrap_or_else(|| url.clone());
-            div()
-                .id(("top-site", index))
-                .px_3()
-                .py_2()
-                .rounded(px(6.))
-                .flex()
-                .flex_col()
-                .cursor_pointer()
-                .hover(|row| row.bg(rgb(0xeef2f7)))
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(if entry.title.is_empty() {
-                            host.clone()
-                        } else {
-                            entry.title.clone()
-                        }),
-                )
-                .child(div().text_xs().text_color(rgb(0x6b7684)).child(host))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_address(window);
-                    this.tab_mut().open_address(&url);
-                    cx.notify();
-                }))
-        });
+        let bookmarked: Vec<(String, String)> = self
+            .bookmarks
+            .list
+            .iter()
+            .rev()
+            .take(12)
+            .map(|bookmark| (bookmark.url.clone(), bookmark.title.clone()))
+            .collect();
+        let sites: Vec<(String, String)> = self
+            .history
+            .top(8)
+            .into_iter()
+            .map(|entry| (entry.url.clone(), entry.title.clone()))
+            .collect();
+        let heading =
+            |text: &'static str| div().pt_3().pb_2().text_color(rgb(0x4a5563)).child(text);
+        let bookmark_rows = self.site_rows("bookmark", bookmarked, cx);
+        let site_rows = self.site_rows("top-site", sites, cx);
         Some(
             div()
                 .absolute()
@@ -1991,17 +1977,66 @@ impl Browser {
                 .bg(rgb(0xffffff))
                 .flex()
                 .justify_center()
-                .pt(px(80.))
+                .pt(px(60.))
                 .child(
                     div()
                         .w(px(520.))
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().pb_2().text_color(rgb(0x4a5563)).child("Most visited"))
-                        .children(rows),
+                        .when(!bookmark_rows.is_empty(), |column| {
+                            column.child(heading("Bookmarks")).children(bookmark_rows)
+                        })
+                        .when(!site_rows.is_empty(), |column| {
+                            column.child(heading("Most visited")).children(site_rows)
+                        }),
                 ),
         )
+    }
+
+    /// Clickable rows of (url, title) pages for the new-tab page.
+    fn site_rows(
+        &self,
+        id: &'static str,
+        pages: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Stateful<gpui::Div>> {
+        pages
+            .into_iter()
+            .enumerate()
+            .map(|(index, (url, title))| {
+                let host = url::Url::parse(&url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| url.clone());
+                div()
+                    .id((id, index))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .flex_col()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(0xeef2f7)))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(if title.is_empty() {
+                                host.clone()
+                            } else {
+                                title
+                            }),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x6b7684)).child(host))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_address(window);
+                        this.tab_mut().open_address(&url);
+                        cx.notify();
+                    }))
+            })
+            .collect()
     }
 
     /// The label of a tab in the strip.
@@ -2153,6 +2188,7 @@ impl Browser {
             }
             ("t", true, false, true) => self.reopen_tab(window),
             ("f", true, false, false) => self.open_find(window),
+            ("d", true, false, false) => self.toggle_bookmark(),
             ("=" | "+", true, false, _) => self.zoom(1),
             ("-", true, false, _) => self.zoom(-1),
             ("0", true, false, false) => self.zoom(0),
@@ -2246,15 +2282,43 @@ impl Browser {
         cx.notify();
     }
 
-    /// History pages for the typed address.
+    /// Bookmarks, then history pages, for the typed address.
     fn suggest(&mut self, text: &str) {
-        self.suggestions = self
-            .history
-            .suggest(text, 6)
+        const SHOWN: usize = 6;
+        let mut suggestions: Vec<(String, String)> = self
+            .bookmarks
+            .matching(text)
             .into_iter()
-            .map(|entry| (entry.url.clone(), entry.title.clone()))
+            .take(3)
+            .map(|bookmark| (bookmark.url.clone(), bookmark.title.clone()))
             .collect();
+        for entry in self.history.suggest(text, SHOWN) {
+            if suggestions.len() < SHOWN && !suggestions.iter().any(|(url, _)| *url == entry.url) {
+                suggestions.push((entry.url.clone(), entry.title.clone()));
+            }
+        }
+        self.suggestions = suggestions;
         self.suggestion = None;
+    }
+
+    /// Bookmarks the shown page, or removes its bookmark.
+    fn toggle_bookmark(&mut self) {
+        let tab = self.tab();
+        if !matches!(tab.location, Location::Web(_)) {
+            return;
+        }
+        let (url, title) = (tab.shown_url(), tab.title.clone());
+        let added = self.bookmarks.toggle(&url, &title);
+        let tab = self.tab_mut();
+        tab.notice = Some((
+            if added {
+                "Bookmarked"
+            } else {
+                "Bookmark removed"
+            }
+            .into(),
+            std::time::Instant::now(),
+        ));
     }
 
     /// Leaves the address bar for the page.
@@ -3033,6 +3097,25 @@ impl Render for Browser {
         let popup = self.popup_view(cx).or_else(|| self.context_menu_view(cx));
         #[cfg(not(feature = "script"))]
         let popup: Option<gpui::Div> = None;
+        let star = matches!(self.tab().location, Location::Web(_)).then(|| {
+            let bookmarked = self.bookmarks.contains(&self.tab().shown_url());
+            div()
+                .id("bookmark")
+                .w(px(30.))
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|star| star.bg(rgb(0xeef2f7)))
+                .text_color(rgb(if bookmarked { 0x1d4f91 } else { 0x6b7684 }))
+                .child(if bookmarked { "★" } else { "☆" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_bookmark();
+                    cx.notify();
+                }))
+        });
         let zoom = self.tab().zoom;
         let zoom_badge = (zoom != 1.).then(|| {
             div()
@@ -3123,7 +3206,8 @@ impl Render for Browser {
                     )
                     .child(div().w(px(6.)))
                     .child(address)
-                    .children(zoom_badge),
+                    .children(zoom_badge)
+                    .children(star),
             )
             .child(surface)
             .children(suggestions)
@@ -3318,6 +3402,7 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                         dialog_edit: address::LineEdit::default(),
                         dialog_focus: cx.focus_handle(),
                         history: history::History::profile(),
+                        bookmarks: bookmarks::Bookmarks::profile(),
                         suggestions: Vec::new(),
                         suggestion: None,
                     };
