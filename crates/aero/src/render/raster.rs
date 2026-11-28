@@ -235,12 +235,21 @@ impl Canvas {
         let filters = self.filters.pop().flatten();
         let bounds = self.bounds.pop().expect("checked length");
         if !bounds.is_empty() {
-            self.composite(&mut layer, opacity, matrix, filters, bounds);
+            // Zero what was painted (and filtered), so the buffer goes back
+            // clear without touching the rest of it.
+            let [x0, y0, x1, y1] = self
+                .composite(&mut layer, opacity, matrix, filters, bounds)
+                .0;
+            for y in y0..y1 {
+                layer[y * self.width + x0..y * self.width + x1].fill([0.; 4]);
+            }
         }
-        recycle_layer(layer);
+        recycle_layer(layer, true);
     }
 
-    /// Composites a popped layer, painted within `bounds`, onto the one below.
+    /// Composites a popped layer, painted within `bounds`, onto the one
+    /// below. Returns the area of `layer` it changed or read (`bounds`, grown
+    /// by how far filters spread).
     fn composite(
         &mut self,
         layer: &mut [Pixel],
@@ -248,7 +257,7 @@ impl Canvas {
         matrix: Option<LayerTransform>,
         filters: Option<Vec<super::FilterOp>>,
         mut bounds: Bounds,
-    ) {
+    ) -> Bounds {
         let w = self.width;
         if let Some(filters) = filters {
             // Filter only the painted area plus how far the filters can spread it.
@@ -266,7 +275,7 @@ impl Canvas {
         }
         if let Some((m, clip)) = matrix {
             self.composite_transformed(layer, bounds, m, clip);
-            return;
+            return bounds;
         }
         let [x0, y0, x1, y1] = bounds.0;
         self.bounds.last_mut().expect("base layer").union(bounds);
@@ -287,6 +296,7 @@ impl Canvas {
                 dst[3] = a + dst[3] * (1. - a);
             }
         }
+        bounds
     }
 
     /// Composites `layer` through `m` by inverse mapping with bilinear
@@ -414,7 +424,7 @@ impl Canvas {
             px.copy_from_slice(&[channel(p[0]), channel(p[1]), channel(p[2]), 255]);
         }
         if let Some((base, ..)) = self.layers.pop() {
-            recycle_layer(base);
+            recycle_layer(base, false);
         }
         image
     }
@@ -424,24 +434,39 @@ thread_local! {
     /// Layer buffers of finished rasterizations on this thread, reused by the
     /// next ones: a fresh viewport-sized buffer costs page faults and zeroing
     /// on every frame.
-    static LAYER_BUFFERS: std::cell::RefCell<Vec<Vec<Pixel>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Each is kept with whether it is all zeros (transparent).
+    static LAYER_BUFFERS: std::cell::RefCell<Vec<(Vec<Pixel>, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A layer of `len` pixels set to `fill`.
+/// A layer of `len` pixels set to `fill`. Transparent layers reuse a
+/// buffer that is already clear when there is one: groups are pushed for
+/// every opacity, transform and filter, and clearing a whole canvas-sized
+/// buffer each time cost most of the raster time of pages with many.
 fn layer_buffer(len: usize, fill: Pixel) -> Vec<Pixel> {
-    let mut buffer = LAYER_BUFFERS
-        .with_borrow_mut(|buffers| buffers.pop())
+    let transparent = fill == [0.; 4];
+    let (mut buffer, clean) = LAYER_BUFFERS
+        .with_borrow_mut(|buffers| {
+            let at = buffers
+                .iter()
+                .rposition(|(_, clean)| *clean == transparent)
+                .unwrap_or(buffers.len().saturating_sub(1));
+            (at < buffers.len()).then(|| buffers.swap_remove(at))
+        })
         .unwrap_or_default();
-    buffer.clear();
+    if !(clean && transparent) {
+        buffer.clear();
+    }
+    // A clear buffer stays clear when shortened, and grows with `fill`.
     buffer.resize(len, fill);
     buffer
 }
 
-/// Returns a layer's buffer for reuse (a few are kept).
-fn recycle_layer(buffer: Vec<Pixel>) {
+/// Returns a layer's buffer for reuse (a few are kept); `clean` when every
+/// pixel is zero.
+fn recycle_layer(buffer: Vec<Pixel>, clean: bool) {
     LAYER_BUFFERS.with_borrow_mut(|buffers| {
         if buffers.len() < 4 {
-            buffers.push(buffer);
+            buffers.push((buffer, clean));
         }
     });
 }
