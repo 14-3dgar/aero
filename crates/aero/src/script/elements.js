@@ -870,14 +870,43 @@
   class SVGElement extends Element {}
   class SVGGraphicsElement extends SVGElement {}
   class SVGSVGElement extends SVGGraphicsElement {}
+  class SVGGeometryElement extends SVGGraphicsElement {}
+  class SVGTextContentElement extends SVGGraphicsElement {}
+  class SVGTextPositioningElement extends SVGTextContentElement {}
+  class SVGGradientElement extends SVGElement {}
   svgInterfaces['*'] = SVGElement;
-  for (const tag of ['g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'use', 'image',
-    'foreignObject', 'switch', 'a', 'tspan', 'textPath']) svgInterfaces[tag] = SVGGraphicsElement;
   svgInterfaces.svg = SVGSVGElement;
-  for (const constructor of [SVGElement, SVGGraphicsElement, SVGSVGElement]) {
-    Object.defineProperty(constructor.prototype, Symbol.toStringTag, {value: constructor.name, configurable: true});
+  const svgClasses = [SVGElement, SVGGraphicsElement, SVGSVGElement, SVGGeometryElement, SVGTextContentElement,
+    SVGTextPositioningElement, SVGGradientElement];
+  // The element interfaces of SVG 2 (each tag its own, named after it),
+  // by base interface; their members are still those of the base.
+  const svgTags = [
+    [SVGGraphicsElement, {g: 'G', use: 'Use', image: 'Image', foreignObject: 'ForeignObject', switch: 'Switch',
+      a: 'A', defs: 'Defs'}],
+    [SVGGeometryElement, {path: 'Path', rect: 'Rect', circle: 'Circle', ellipse: 'Ellipse', line: 'Line',
+      polyline: 'Polyline', polygon: 'Polygon'}],
+    [SVGTextPositioningElement, {text: 'Text', tspan: 'TSpan'}],
+    [SVGTextContentElement, {textPath: 'TextPath'}],
+    [SVGGradientElement, {linearGradient: 'LinearGradient', radialGradient: 'RadialGradient'}],
+    [SVGElement, {title: 'Title', desc: 'Desc', metadata: 'Metadata', style: 'Style', script: 'Script',
+      symbol: 'Symbol', stop: 'Stop', clipPath: 'ClipPath', mask: 'Mask', pattern: 'Pattern', marker: 'Marker',
+      filter: 'Filter', view: 'View', animate: 'Animate', animateTransform: 'AnimateTransform', set: 'Set',
+      feBlend: 'FEBlend', feColorMatrix: 'FEColorMatrix', feComposite: 'FEComposite', feFlood: 'FEFlood',
+      feGaussianBlur: 'FEGaussianBlur', feOffset: 'FEOffset', feMerge: 'FEMerge', feMergeNode: 'FEMergeNode'}],
+  ];
+  const svgGlobals = {};
+  for (const [base, tags] of svgTags) {
+    for (const [tag, name] of Object.entries(tags)) {
+      const constructor = {[`SVG${name}Element`]: class extends base {}}[`SVG${name}Element`];
+      svgInterfaces[tag] = constructor;
+      svgClasses.push(constructor);
+    }
   }
-  Object.assign(globalThis, {DOMStringMap, ToggleEvent, SVGElement, SVGGraphicsElement, SVGSVGElement});
+  for (const constructor of svgClasses) {
+    Object.defineProperty(constructor.prototype, Symbol.toStringTag, {value: constructor.name, configurable: true});
+    svgGlobals[constructor.name] = constructor;
+  }
+  Object.assign(globalThis, {DOMStringMap, ToggleEvent, ...svgGlobals});
   // Document collections of elements (live HTMLCollections).
   const documentLists = K.table('documentLists');
   const documentList = (object, key, read) => {

@@ -70,6 +70,11 @@ fn element_interfaces(engine: &ScriptEngine) {
             "<div id=d></div><svg id=v><rect id=rc /></svg>",
             "check(document.getElementById('v') instanceof SVGSVGElement && document.getElementById('rc') instanceof SVGGraphicsElement
                && !(document.getElementById('v') instanceof HTMLElement), 'svg');
+             const svg = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
+             check(svg('a') instanceof SVGAElement && svg('rect') instanceof SVGRectElement && svg('rect') instanceof SVGGeometryElement
+               && svg('tspan') instanceof SVGTSpanElement && svg('linearGradient') instanceof SVGGradientElement
+               && !(svg('title') instanceof SVGGraphicsElement) && svg('title') instanceof SVGTitleElement
+               && Object.prototype.toString.call(svg('path')) === '[object SVGPathElement]', 'svg element interfaces');
              check(document.createElement('iframe') instanceof HTMLIFrameElement && document.createElement('iframe').contentWindow === null, 'iframe stub');
              const pairs = {div: HTMLDivElement, span: HTMLSpanElement, p: HTMLParagraphElement, h3: HTMLHeadingElement,
                ul: HTMLUListElement, li: HTMLLIElement, label: HTMLLabelElement, img: HTMLImageElement, canvas: HTMLCanvasElement,
