@@ -2148,12 +2148,22 @@ fn load_source(
             };
             let bytes = resources.get(&url)?;
             (
-                String::from_utf8_lossy(&bytes).into_owned(),
+                decode_stylesheet(&bytes),
                 Some(url.clone()),
                 url.to_string(),
             )
         }
     })
+}
+
+/// A stylesheet's text: decoded by its byte order mark (which is not
+/// part of the text; a UTF-8 one before the first rule made its selector
+/// invalid), else as UTF-8 (CSS Syntax §3.2).
+pub fn decode_stylesheet(bytes: &[u8]) -> String {
+    let (text, _, _) = encoding_rs::Encoding::for_bom(bytes)
+        .map_or(encoding_rs::UTF_8, |(encoding, _)| encoding)
+        .decode(bytes);
+    text.into_owned()
 }
 
 fn add_loaded(
@@ -2263,7 +2273,7 @@ fn collect_sheet(
             continue;
         };
         if let Some(bytes) = resources.get(&import_url) {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let text = decode_stylesheet(&bytes);
             collect_sheet(
                 device,
                 &text,
@@ -2456,6 +2466,13 @@ pub fn dump_styles(doc: &Document, styled: &StyledDocument<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stylesheets_decode_without_their_byte_order_mark() {
+        assert_eq!(decode_stylesheet(b"\xEF\xBB\xBF:root{}"), ":root{}");
+        assert_eq!(decode_stylesheet(b"\xFF\xFEa\x00{\x00}\x00"), "a{}");
+        assert_eq!(decode_stylesheet(b"p{}"), "p{}");
+    }
     use crate::parser::parse;
     use aero_style::{Display, Rgba, TextAlign};
 
