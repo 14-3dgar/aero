@@ -699,3 +699,84 @@ fn new_tabs_open_from_links_and_window_open_with_user_activation() {
     assert!(client.take_open_windows().is_empty());
     client.close().unwrap();
 }
+
+#[test]
+fn dragging_selects_text_that_copies_as_shown() {
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0; font: 20px sans-serif; width: 300px }
+        p { margin: 0 0 20px }</style>
+        <p id=one>alpha   beta
+        gamma</p><p id=two>delta epsilon</p>
+        <script>window.copies = 0; addEventListener('copy', () => copies++);</script>"#,
+    );
+    let press = |client: &mut ScriptClient, x: f32, y: f32, clicks: u8, down: bool| {
+        let (button, modifiers) = (0, NONE);
+        send(
+            client,
+            if down {
+                InputEvent::PointerDown {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    modifiers,
+                }
+            } else {
+                InputEvent::PointerUp {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    modifiers,
+                }
+            },
+        );
+    };
+    // From the start of the first paragraph into the second one.
+    press(&mut client, 1., 10., 1, true);
+    send(
+        &mut client,
+        InputEvent::PointerMove {
+            x: 60.,
+            y: 50.,
+            modifiers: NONE,
+        },
+    );
+    press(&mut client, 60., 50., 1, false);
+    check(
+        &mut client,
+        "getSelection().anchorNode === one.firstChild && getSelection().anchorOffset === 0",
+    );
+    check(&mut client, "getSelection().focusNode === two.firstChild");
+    // Copying gives the text as shown: collapsed spaces, a line break
+    // between the paragraphs.
+    let control = Modifiers {
+        control: true,
+        ..NONE
+    };
+    let copied = send(
+        &mut client,
+        InputEvent::KeyDown {
+            key: "c".into(),
+            code: "KeyC".into(),
+            text: None,
+            repeat: false,
+            modifiers: control,
+        },
+    )
+    .clipboard
+    .unwrap_or_default();
+    assert!(copied.starts_with("alpha beta gamma\nd"), "{copied:?}");
+    check(&mut client, "copies === 1");
+    // A double press selects the word under the pointer.
+    press(&mut client, 70., 10., 1, true);
+    press(&mut client, 70., 10., 1, false);
+    press(&mut client, 70., 10., 2, true);
+    press(&mut client, 70., 10., 2, false);
+    check(&mut client, "getSelection().toString() === 'beta'");
+    // A plain press collapses it.
+    press(&mut client, 70., 10., 1, true);
+    press(&mut client, 70., 10., 1, false);
+    check(&mut client, "getSelection().isCollapsed");
+    client.close().unwrap();
+}

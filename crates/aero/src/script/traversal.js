@@ -546,11 +546,20 @@
     }
     return selection;
   };
+  // The host paints this document's selection (a collapsed one paints
+  // nothing).
+  const paintSelection = state => {
+    if (state.document !== document) return;
+    const range = state.range === null ? null : rangeSlots.get(state.range);
+    if (range === null || (range.start[0] === range.end[0] && range.start[1] === range.end[1])) call('paintSelection', 0);
+    else call('paintSelection', 0, handleOf(range.start[0]), range.start[1], handleOf(range.end[0]), range.end[1]);
+  };
   const selectRange = (state, range) => {
     if (state.range !== null) rangeSlots.get(state.range).selection = null;
     state.range = range;
     state.direction = 'none';
     if (range !== null) rangeSlots.get(range).selection = state;
+    paintSelection(state);
   };
   const anchorPoint = state => {
     if (state.range === null) return null;

@@ -167,6 +167,8 @@ pub(super) struct Agent {
     /// New top-level browsing contexts (tabs) the page asked for
     /// (`openWindow`), until the host takes them with a reply.
     open_windows: Vec<super::process::OpenWindow>,
+    /// The painted text selection: its realm and range (`paintSelection`).
+    selection: Option<(usize, crate::render::selection::TextRange)>,
     /// Render revision of the whole agent: any document's change dirties
     /// every observation cache (conservative, never stale).
     revision: u64,
@@ -941,6 +943,7 @@ impl Agent {
             navigation: None,
             clipboard: None,
             open_windows: Vec::new(),
+            selection: None,
             revision: 0,
             pending_scripts: Vec::new(),
             rerun_insertion: false,
@@ -1168,9 +1171,17 @@ impl Agent {
         let start = std::time::Instant::now();
         self.observe(realm, |_, _| ()).ok()?;
         let layout = start.elapsed();
+        let selection = self
+            .selection
+            .filter(|(owner, _)| *owner == realm)
+            .map(|(_, range)| range);
         let mut list = self
             .observe(realm, |document, snapshot| {
-                snapshot.display_list(document).paint_copy()
+                let mut list = snapshot.display_list(document).paint_copy();
+                if let Some(range) = selection {
+                    crate::render::selection::highlight(&mut list, document, range);
+                }
+                list
             })
             .ok()?;
         if timing {
@@ -2047,6 +2058,66 @@ impl Agent {
             "setClipboard" => {
                 self.clipboard = Some(request.text(0)?.to_owned());
                 return Ok(Json::Null);
+            }
+            "caretFromPoint" => {
+                // The text position under realm-viewport point (x, y).
+                let point = |i: usize| {
+                    request
+                        .args
+                        .get(i)
+                        .and_then(Json::as_f64)
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| anyhow::anyhow!("expected a point"))
+                };
+                let (x, y) = (point(0)? as f32, point(1)? as f32);
+                let scroll = self.entry(realm)?.view.borrow().inputs.scroll_y;
+                let caret = self.observe(realm, |document, snapshot| {
+                    crate::render::selection::caret_at(
+                        snapshot.display_list(document),
+                        document,
+                        x,
+                        y,
+                        scroll,
+                        &document.scroll_offsets,
+                    )
+                })?;
+                return Ok(match caret {
+                    Some((node, offset)) => json!([self.id(node), offset]),
+                    None => Json::Null,
+                });
+            }
+            "paintSelection" => {
+                // The realm's selection to highlight; no arguments: none.
+                let range = if request.args.len() == 4 {
+                    Some(crate::render::selection::TextRange {
+                        start: (self.node(request.number(0)?)?, request.number(1)?),
+                        end: (self.node(request.number(2)?)?, request.number(3)?),
+                    })
+                } else {
+                    None
+                };
+                let next = range.map(|range| (realm, range));
+                // A realm clears only its own selection.
+                let other = self.selection.is_some_and(|(owner, _)| owner != realm);
+                if (next.is_some() || !other) && self.selection != next {
+                    self.selection = next;
+                    self.revision = self.revision.saturating_add(1);
+                }
+                return Ok(Json::Null);
+            }
+            "selectedText" => {
+                let Some((owner, range)) = self.selection.filter(|(owner, _)| *owner == realm)
+                else {
+                    return Ok(json!(""));
+                };
+                let text = self.observe(owner, |document, snapshot| {
+                    crate::render::selection::selected_text(
+                        snapshot.display_list(document),
+                        document,
+                        range,
+                    )
+                })?;
+                return Ok(json!(text));
             }
             "openWindow" => {
                 // A new tab for an absolute URL. Only with transient user

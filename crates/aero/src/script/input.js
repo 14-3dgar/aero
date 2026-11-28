@@ -16,7 +16,7 @@
   // `origin`: the element last pressed, where scrolling keys start when no
   // element has focus.
   const pointerState = {hover: 0, pressed: 0, origin: 0, buttons: 0, x: 0, y: 0, mouseSuppressed: false,
-    slider: 0, sliderStart: ''};
+    slider: 0, sliderStart: '', selecting: false};
   const topDocument = () => handleOf(document);
   const trusted = (target, event) => dispatchEventInternal(target, event, true);
   const connectedElement = handle => handle !== 0 && N.isConnected(handle) && kindOf(wrap(handle)).type === 1;
@@ -102,6 +102,54 @@
       N.setSelection(target, length, length, 0);
     }
   };
+  // Selecting text with the pointer: a press puts the caret at the text
+  // under it (Shift extends the selection), a drag extends it, a double
+  // press selects a word and a triple press the block around it. Presses
+  // on form controls leave text selection to the control.
+  const caretAt = (x, y) => {
+    const hit = call('caretFromPoint', 0, x, y);
+    return hit === null ? null : [wrap(hit[0]), hit[1]];
+  };
+  const WORD = /[\p{L}\p{N}\p{M}_]/u;
+  const wordAround = (data, offset) => {
+    let start = offset, end = offset;
+    while (start > 0 && WORD.test(data[start - 1])) start--;
+    while (end < data.length && WORD.test(data[end])) end++;
+    if (start === end && end < data.length) end++;
+    return [start, end];
+  };
+  const blockAround = node => {
+    for (let element = node.parentElement; element !== null; element = element.parentElement) {
+      const display = getComputedStyle(element).display;
+      if (!display.startsWith('inline') && display !== 'contents') return element;
+    }
+    return document.body ?? document.documentElement;
+  };
+  const selectAt = (target, x, y, clicks, bits) => {
+    pointerState.selecting = false;
+    const selection = document.getSelection();
+    if (selection === null) return;
+    if (elementChain(target).some(handle => isHTML(wrap(handle), 'input', 'textarea', 'select', 'button'))) {
+      selection.removeAllRanges();
+      return;
+    }
+    const caret = caretAt(x, y);
+    if (caret === null) { selection.removeAllRanges(); return; }
+    const [node, offset] = caret;
+    if (clicks >= 3) { selection.selectAllChildren(blockAround(node)); return; }
+    if (clicks === 2) {
+      const [start, end] = wordAround(node.data, offset);
+      selection.setBaseAndExtent(node, start, node, end);
+      return;
+    }
+    if ((bits & SHIFT) !== 0 && selection.rangeCount > 0) selection.extend(node, offset);
+    else selection.collapse(node, offset);
+    pointerState.selecting = true;
+  };
+  const selectTo = (x, y) => {
+    const selection = document.getSelection(), caret = caretAt(x, y);
+    if (selection !== null && selection.rangeCount > 0 && caret !== null) selection.extend(caret[0], caret[1]);
+  };
   const clickTarget = (a, b) => {
     if (a === b) return a;
     const chain = elementChain(a);
@@ -125,6 +173,7 @@
       firePointer('pointermove', target, x, y, bits, -1);
       const allowed = pointerState.mouseSuppressed ? true : fireMouse('mousemove', target, x, y, bits, 0);
       if (pointerState.slider !== 0 && isSlider(pointerState.slider)) slideTo(pointerState.slider, x);
+      else if (pointerState.selecting && (pointerState.buttons & 1) !== 0) selectTo(x, y);
       return allowed;
     }
     const bit = buttonBit(button);
@@ -146,6 +195,8 @@
           pointerState.slider = target;
           pointerState.sliderStart = wrap(target).value;
           slideTo(target, x);
+        } else if (allowed) {
+          selectAt(target, x, y, clicks, bits);
         }
       } else if (button === 2 && allowed) {
         allowed = fireClick('contextmenu', target, x, y, bits, button, 0);
@@ -158,6 +209,7 @@
     if (!pointerState.mouseSuppressed) allowed = fireMouse('mouseup', target, x, y, bits, button, null, clicks) && allowed;
     if (last) pointerState.mouseSuppressed = false;
     if (button === 0) {
+      pointerState.selecting = false;
       const slider = pointerState.slider;
       pointerState.slider = 0;
       if (slider !== 0 && isSlider(slider) && wrap(slider).value !== pointerState.sliderStart)
@@ -431,6 +483,20 @@
         submitImplicitly(focused);
       } else {
         editKey(focused, keyValue, keyValue === 'Enter' ? null : text, bits);
+      }
+      return true;
+    }
+    // Select all and copy of the document's text.
+    if ((bits & (CONTROL | META)) !== 0 && (keyValue === 'a' || keyValue === 'c')) {
+      const selection = document.getSelection();
+      if (selection === null) return true;
+      if (keyValue === 'a') {
+        const body = document.body ?? document.documentElement;
+        if (body !== null) selection.selectAllChildren(body);
+      } else if (!selection.isCollapsed
+        && trusted(wrap(target), new Event('copy', {bubbles: true, cancelable: true, composed: true}))) {
+        const text = call('selectedText', 0);
+        if (text !== '') call('setClipboard', 0, text);
       }
       return true;
     }
