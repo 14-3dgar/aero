@@ -975,6 +975,13 @@ fn serve_with(
     limits: super::ScriptLimits,
 ) -> Result<()> {
     let engine = ScriptEngine::with_limits(limits)?;
+    if rasterizer.is_some() {
+        // A renderer process starts before its first document arrives (the
+        // browser spawns it while its window opens): compile and run the
+        // engine's own bootstrap now, so the code cache holds it when the
+        // page comes.
+        let _ = engine.execute_html(b"<!doctype html>", std::time::Duration::from_secs(5));
+    }
     while !input.fill_buf()?.is_empty() {
         let request: Request = protocol::read_message(input)?;
         if request.version != protocol::VERSION {

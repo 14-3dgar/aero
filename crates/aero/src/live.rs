@@ -26,6 +26,66 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Where a renderer sends its frames; settable after spawning, so a renderer
+/// can start before the page that will use it exists.
+type FrameSink = Arc<Mutex<Option<Box<dyn FnMut(crate::script::client::PaintedFrame) + Send>>>>;
+
+/// A renderer started ahead of its first page (see [`prespawn`]).
+struct Spare {
+    benchmark: bool,
+    client: ScriptClient,
+    sink: FrameSink,
+}
+
+static SPARE: Mutex<Option<Spare>> = Mutex::new(None);
+
+fn spawn_renderer(
+    executable: &std::path::Path,
+    benchmark: bool,
+) -> Result<(ScriptClient, FrameSink)> {
+    let env: &[(&str, &str)] = if benchmark {
+        &[("AERO_SCRIPT_LIMITS", "benchmark")]
+    } else {
+        &[]
+    };
+    let sink: FrameSink = Arc::new(Mutex::new(None));
+    let target = Arc::clone(&sink);
+    let client = ScriptClient::spawn_live(
+        executable,
+        env,
+        Box::new(move |frame| {
+            if let Ok(mut target) = target.lock()
+                && let Some(deliver) = target.as_mut()
+            {
+                deliver(frame);
+            }
+        }),
+    )?;
+    Ok((client, sink))
+}
+
+/// Starts the renderer of the first live page now, so that its process
+/// start and engine warm-up overlap the window opening (a browser makes its
+/// first renderer at startup, not when the first page is ready). The first
+/// [`LivePage`] with the same `benchmark` setting takes it.
+pub fn prespawn(executable: PathBuf, benchmark: bool) {
+    std::thread::Builder::new()
+        .name("aero-prespawn".into())
+        .spawn(move || {
+            if let Ok((client, sink)) = spawn_renderer(&executable, benchmark)
+                && let Ok(mut spare) = SPARE.lock()
+                && spare.is_none()
+            {
+                *spare = Some(Spare {
+                    benchmark,
+                    client,
+                    sink,
+                });
+            }
+        })
+        .ok();
+}
+
 /// Shortest time between two paints (one 60 Hz display frame).
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_000);
 /// How often a loading page is polled for resource completions.
@@ -488,45 +548,53 @@ impl Default for Stats {
 
 impl Driver {
     fn spawn_client(&self) -> Result<ScriptClient> {
-        let env: &[(&str, &str)] = if self.options.benchmark {
-            &[("AERO_SCRIPT_LIMITS", "benchmark")]
-        } else {
-            &[]
+        let spare = SPARE
+            .lock()
+            .ok()
+            .and_then(|mut spare| spare.take_if(|spare| spare.benchmark == self.options.benchmark))
+            .filter(|spare| !spare.client.killer().exited());
+        let (client, sink) = match spare {
+            Some(spare) => (spare.client, spare.sink),
+            None => spawn_renderer(&self.executable, self.options.benchmark)?,
         };
+        if let Ok(mut sink) = sink.lock() {
+            *sink = Some(self.frame_sink());
+        }
+        Ok(client)
+    }
+
+    /// Hands this page's frames to the window.
+    fn frame_sink(&self) -> Box<dyn FnMut(crate::script::client::PaintedFrame) + Send> {
         let shared = Arc::clone(&self.outbox.shared);
         let wake = Arc::clone(&self.outbox.wake);
         let accept_from = Arc::clone(&self.accept_from);
         let frame_epoch = Arc::clone(&self.frame_epoch);
-        ScriptClient::spawn_live(
-            &self.executable,
-            env,
-            Box::new(move |frame| {
-                if trace() {
-                    eprintln!(
-                        "live raster id={} raster_us={} items={}",
-                        frame.frame_id, frame.raster_us, frame.display_items
-                    );
-                }
-                if frame.frame_id < accept_from.load(Ordering::Acquire) {
-                    return;
-                }
-                dump_frame(frame.width, frame.height, &frame.pixels);
-                if let Ok(mut shared) = shared.lock() {
-                    shared.frame = Some(LiveFrame {
-                        epoch: frame_epoch.load(Ordering::Acquire),
-                        width: frame.width,
-                        height: frame.height,
-                        scroll_y: frame.scroll_y,
-                        content_height: frame.content_height,
-                        display_items: frame.display_items,
-                        pixels: frame.pixels,
-                        layout_us: frame.layout_us,
-                        raster_us: frame.raster_us,
-                    });
-                }
-                wake();
-            }),
-        )
+        Box::new(move |frame| {
+            if trace() {
+                eprintln!(
+                    "live raster id={} raster_us={} items={}",
+                    frame.frame_id, frame.raster_us, frame.display_items
+                );
+            }
+            if frame.frame_id < accept_from.load(Ordering::Acquire) {
+                return;
+            }
+            dump_frame(frame.width, frame.height, &frame.pixels);
+            if let Ok(mut shared) = shared.lock() {
+                shared.frame = Some(LiveFrame {
+                    epoch: frame_epoch.load(Ordering::Acquire),
+                    width: frame.width,
+                    height: frame.height,
+                    scroll_y: frame.scroll_y,
+                    content_height: frame.content_height,
+                    display_items: frame.display_items,
+                    pixels: frame.pixels,
+                    layout_us: frame.layout_us,
+                    raster_us: frame.raster_us,
+                });
+            }
+            wake();
+        })
     }
 
     fn run(&mut self, commands: &Receiver<Command>) {

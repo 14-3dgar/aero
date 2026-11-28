@@ -45,6 +45,27 @@ fn open(page: &LivePage, epoch: u64, html: &str) {
     );
 }
 
+/// A renderer started ahead of the page (aero::live::prespawn) serves it:
+/// its frames reach the page that took it.
+#[test]
+fn a_prespawned_renderer_paints_the_first_page() {
+    aero::live::prespawn(env!("CARGO_BIN_EXE_aero").into(), false);
+    // Let it start and warm up before the page exists.
+    std::thread::sleep(Duration::from_millis(1500));
+    let page = LivePage::spawn(
+        env!("CARGO_BIN_EXE_aero").into(),
+        LiveOptions::default(),
+        ThreadedResourcePool::new(),
+        Arc::new(|| {}),
+    );
+    open(
+        &page,
+        1,
+        "<!doctype html><body style='margin:0;background:rgb(0,90,0)'>",
+    );
+    wait_for(&page, 1, [0, 90, 0]).unwrap();
+}
+
 /// Navigating past the point where the renderer is replaced by a fresh one
 /// (every 20 documents) keeps painting each page.
 #[test]

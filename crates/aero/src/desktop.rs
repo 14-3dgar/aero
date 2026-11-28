@@ -3451,6 +3451,11 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
     let instance::Instance::Primary(handed) = instance else {
         return Ok(());
     };
+    // The first page's renderer starts while the window opens.
+    #[cfg(feature = "script")]
+    if scripts {
+        aero::live::prespawn(executable.clone(), benchmark);
+    }
     let (start_tabs, start_active) = match start {
         Some(start) => (vec![start], 0),
         None => {
