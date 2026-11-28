@@ -21,6 +21,7 @@ use std::{
 mod address;
 mod bookmarks;
 mod history;
+mod instance;
 mod session;
 
 const TAB_STRIP: f32 = 34.;
@@ -1142,6 +1143,23 @@ impl Browser {
             });
         }
         saved
+    }
+
+    /// Opens an address another `aero` invocation handed over: in a new
+    /// tab (a new blank one when it is empty).
+    fn open_handed(&mut self, address: &str, window: &mut Window) {
+        let directory = std::env::current_dir().unwrap_or_default();
+        let start = (!address.is_empty())
+            .then(|| start_location(address, &directory))
+            .transpose();
+        match start {
+            Ok(Some((location, root))) => self.add_tab(location, Some(root), true),
+            Ok(None) => {
+                self.add_tab(Location::Blank, None, true);
+                self.edit_address(window);
+            }
+            Err(error) => eprintln!("aero: cannot open {address}: {error:#}"),
+        }
     }
 
     /// Adds a tab at the end that loads `location` when first shown.
@@ -3296,6 +3314,24 @@ fn local_document(text: &str) -> Result<(PathBuf, String)> {
     Ok((text.into(), String::new()))
 }
 
+/// The tab location of an address given on the command line (or handed
+/// over by another invocation), and the directory its local files load
+/// from.
+fn start_location(text: &str, directory: &std::path::Path) -> Result<(Location, PathBuf)> {
+    if aero::net::is_network_url(text) {
+        return Ok((Location::Web(text.to_owned()), directory.to_path_buf()));
+    }
+    let (path, suffix) = local_document(text)?;
+    let path = path
+        .canonicalize()
+        .map_err(|error| anyhow::anyhow!("open {}: {error}", path.display()))?;
+    let root = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("document has no parent"))?
+        .to_path_buf();
+    Ok((Location::File(path, suffix), root))
+}
+
 /// Opens the browser window. `benchmark` runs scripted pages with the
 /// benchmark resource limits (local workloads such as Speedometer).
 pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()> {
@@ -3307,24 +3343,27 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
     // The tabs to open, and the shown one: the page asked for, else the
     // last session's tabs, else a new tab.
     let directory = std::env::current_dir()?;
-    let (start_tabs, start_active) = match input {
-        Some(input) => {
-            let text = input.to_string_lossy().into_owned();
-            let start = if aero::net::is_network_url(&text) {
-                (Location::Web(text), directory)
-            } else {
-                let (path, suffix) = local_document(&text)?;
-                let path = path
-                    .canonicalize()
-                    .map_err(|error| anyhow::anyhow!("open {}: {error}", path.display()))?;
-                let root = path
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("document has no parent"))?
-                    .to_path_buf();
-                (Location::File(path, suffix), root)
-            };
-            (vec![start], 0)
-        }
+    let start = input
+        .map(|input| start_location(&input.to_string_lossy(), &directory))
+        .transpose()?;
+    // A browser already running on this profile opens it instead.
+    let instance = if benchmark {
+        instance::Instance::Primary(None)
+    } else {
+        let address = match &start {
+            Some((Location::File(path, suffix), _)) => {
+                aero::subresource::file_url(path).unwrap_or_default() + suffix
+            }
+            Some((location, _)) => location.label(),
+            None => String::new(),
+        };
+        instance::claim(&address)
+    };
+    let instance::Instance::Primary(handed) = instance else {
+        return Ok(());
+    };
+    let (start_tabs, start_active) = match start {
+        Some(start) => (vec![start], 0),
         None => {
             let saved = session::Session::load();
             let tabs: Vec<(Location, PathBuf)> = saved
@@ -3363,114 +3402,132 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
         }),
     };
     let mut start = Some((factory, start_tabs, start_active));
+    let mut handed = handed;
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.), px(800.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| {
-                let (factory, start_tabs, start_active) = start.take().expect("one window");
-                let browser = cx.new(|cx| {
-                    cx.spawn(async move |this, cx| {
-                        // Events (navigations, failures) are acted on here,
-                        // not only when the window next paints: a covered or
-                        // hidden window gets no frames, and its page would
-                        // never follow a link.
-                        while woken.recv().await.is_ok() {
-                            let driven = this.update(cx, |this: &mut Browser, cx| {
-                                this.drive_tabs(cx);
-                                cx.notify();
-                            });
-                            if driven.is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                    cx.spawn(async move |this, cx| {
-                        while let Ok(dialog) = dialog_requests.recv().await {
-                            let shown = this.update(cx, |this: &mut Browser, cx| {
-                                this.next_id += 1;
-                                this.dialogs.push(PendingDialog {
-                                    id: this.next_id,
-                                    ..dialog
-                                });
-                                cx.notify();
-                            });
-                            if shown.is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                    // A page stuck in a script sends no frames: check twice a
-                    // second whether to offer stopping it.
-                    cx.spawn(async move |this, cx| {
-                        loop {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(500))
-                                .await;
-                            let alive = this.update(cx, |this: &mut Browser, cx| {
-                                let tab = this.tab();
-                                let hung = tab.failed_epoch != Some(tab.epoch)
-                                    && this.active_dialog().is_none()
-                                    && tab.page_hung();
-                                if hung != tab.hung {
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let (factory, start_tabs, start_active) = start.take().expect("one window");
+                    let browser = cx.new(|cx| {
+                        cx.spawn(async move |this, cx| {
+                            // Events (navigations, failures) are acted on here,
+                            // not only when the window next paints: a covered or
+                            // hidden window gets no frames, and its page would
+                            // never follow a link.
+                            while woken.recv().await.is_ok() {
+                                let driven = this.update(cx, |this: &mut Browser, cx| {
+                                    this.drive_tabs(cx);
                                     cx.notify();
+                                });
+                                if driven.is_err() {
+                                    break;
                                 }
-                            });
-                            if alive.is_err() {
-                                break;
+                            }
+                        })
+                        .detach();
+                        cx.spawn(async move |this, cx| {
+                            while let Ok(dialog) = dialog_requests.recv().await {
+                                let shown = this.update(cx, |this: &mut Browser, cx| {
+                                    this.next_id += 1;
+                                    this.dialogs.push(PendingDialog {
+                                        id: this.next_id,
+                                        ..dialog
+                                    });
+                                    cx.notify();
+                                });
+                                if shown.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        // A page stuck in a script sends no frames: check twice a
+                        // second whether to offer stopping it.
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(500))
+                                    .await;
+                                let alive = this.update(cx, |this: &mut Browser, cx| {
+                                    let tab = this.tab();
+                                    let hung = tab.failed_epoch != Some(tab.epoch)
+                                        && this.active_dialog().is_none()
+                                        && tab.page_hung();
+                                    if hung != tab.hung {
+                                        cx.notify();
+                                    }
+                                });
+                                if alive.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        let mut browser = Browser {
+                            tabs: Vec::new(),
+                            active: 0,
+                            closed: Vec::new(),
+                            next_id: 0,
+                            factory,
+                            retired: Vec::new(),
+                            focus: cx.focus_handle(),
+                            address_focus: cx.focus_handle(),
+                            address: None,
+                            find: None,
+                            find_focus: cx.focus_handle(),
+                            polling: false,
+                            saved_session: session::Session::default(),
+                            zooms: std::collections::HashMap::new(),
+                            shown_popup: None,
+                            popup_highlight: 0,
+                            popup_focus: cx.focus_handle(),
+                            dialogs: Vec::new(),
+                            shown_dialog: None,
+                            dialog_edit: address::LineEdit::default(),
+                            dialog_focus: cx.focus_handle(),
+                            history: history::History::profile(),
+                            bookmarks: bookmarks::Bookmarks::profile(),
+                            suggestions: Vec::new(),
+                            suggestion: None,
+                        };
+                        // Only the shown tab loads now; the others when shown.
+                        for (index, (location, root)) in start_tabs.into_iter().enumerate() {
+                            if index == start_active {
+                                browser.add_tab(location, Some(root), true);
+                            } else {
+                                browser.add_deferred_tab(location, root);
                             }
                         }
-                    })
-                    .detach();
-                    let mut browser = Browser {
-                        tabs: Vec::new(),
-                        active: 0,
-                        closed: Vec::new(),
-                        next_id: 0,
-                        factory,
-                        retired: Vec::new(),
-                        focus: cx.focus_handle(),
-                        address_focus: cx.focus_handle(),
-                        address: None,
-                        find: None,
-                        find_focus: cx.focus_handle(),
-                        polling: false,
-                        saved_session: session::Session::default(),
-                        zooms: std::collections::HashMap::new(),
-                        shown_popup: None,
-                        popup_highlight: 0,
-                        popup_focus: cx.focus_handle(),
-                        dialogs: Vec::new(),
-                        shown_dialog: None,
-                        dialog_edit: address::LineEdit::default(),
-                        dialog_focus: cx.focus_handle(),
-                        history: history::History::profile(),
-                        bookmarks: bookmarks::Bookmarks::profile(),
-                        suggestions: Vec::new(),
-                        suggestion: None,
-                    };
-                    // Only the shown tab loads now; the others when shown.
-                    for (index, (location, root)) in start_tabs.into_iter().enumerate() {
-                        if index == start_active {
-                            browser.add_tab(location, Some(root), true);
-                        } else {
-                            browser.add_deferred_tab(location, root);
-                        }
-                    }
-                    browser.saved_session = browser.session();
+                        browser.saved_session = browser.session();
+                        browser
+                    });
+                    let focus = browser.read(cx).focus.clone();
+                    window.focus(&focus);
                     browser
-                });
-                let focus = browser.read(cx).focus.clone();
-                window.focus(&focus);
-                browser
-            },
-        )
-        .expect("open Aero window");
+                },
+            )
+            .expect("open Aero window");
+        // Addresses later invocations hand over open in new tabs here.
+        if let Some(handed) = handed.take() {
+            cx.spawn(async move |cx| {
+                while let Ok(address) = handed.recv().await {
+                    let opened = window.update(cx, |browser, window, cx| {
+                        browser.open_handed(&address, window);
+                        window.activate_window();
+                        cx.notify();
+                    });
+                    if opened.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 // Not from inside the close: on X11 GPUI calls this while it
