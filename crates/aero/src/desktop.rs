@@ -101,6 +101,9 @@ struct Tab {
     /// Whether the "not responding" banner is shown.
     hung: bool,
     image: Option<Arc<RenderImage>>,
+    /// Whether `image` was part of a rendered window frame (so GPUI may
+    /// hold a texture of it).
+    image_shown: bool,
     /// Replaced frames whose GPU textures are released at the next render.
     retired: Vec<Arc<RenderImage>>,
     /// A message about the page (loading, a refused navigation).
@@ -261,6 +264,7 @@ impl TabFactory {
             failure: None,
             hung: false,
             image: None,
+            image_shown: false,
             retired: Vec::new(),
             status: String::new(),
             metrics: String::new(),
@@ -667,8 +671,13 @@ impl Tab {
         }
     }
 
+    /// Replaces the shown frame. One never rendered has no GPU texture and
+    /// goes at once: a window that is not drawing (covered, minimized) still
+    /// takes every frame of its page, which must not pile up until it draws.
     fn retire_image(&mut self) {
-        if let Some(image) = self.image.take() {
+        if let Some(image) = self.image.take()
+            && std::mem::take(&mut self.image_shown)
+        {
             self.retired.push(image);
         }
     }
@@ -3204,6 +3213,9 @@ impl Render for Browser {
         tab.hung = tab.failed_epoch != Some(tab.epoch) && !waiting && tab.page_hung();
         let loading_static = matches!(&tab.page, Page::Static(page) if page.loading_resources)
             && tab.failed_epoch != Some(tab.epoch);
+        // This frame draws the shown tab's page image (web_surface).
+        let tab = self.tab_mut();
+        tab.image_shown |= tab.image.is_some();
         let mut retired = std::mem::take(&mut self.retired);
         for tab in &mut self.tabs {
             retired.append(&mut tab.retired);
