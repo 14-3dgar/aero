@@ -100,7 +100,7 @@
     const existing = realm.protos[index];
     if (existing !== undefined) return existing;
     const {type, local} = kind, html = kind.namespace === 'http://www.w3.org/1999/xhtml';
-    const proto = type === 9 ? Document.prototype : type === 11 ? (kind.shadow ? ShadowRoot.prototype : DocumentFragment.prototype) : type === 1 ? (kind.template ? HTMLTemplateElement.prototype : kind.slot ? HTMLSlotElement.prototype : kind.script ? HTMLScriptElement.prototype : html ? htmlInterface(local).prototype : kind.namespace === 'http://www.w3.org/2000/svg' ? svgInterface(local).prototype : Element.prototype) : type === 3 ? Text.prototype : type === 8 ? Comment.prototype : type === 10 ? DocumentType.prototype : type === 7 ? ProcessingInstruction.prototype : Node.prototype;
+    const proto = type === 9 ? HTMLDocument.prototype : type === 11 ? (kind.shadow ? ShadowRoot.prototype : DocumentFragment.prototype) : type === 1 ? (kind.template ? HTMLTemplateElement.prototype : kind.slot ? HTMLSlotElement.prototype : kind.script ? HTMLScriptElement.prototype : html ? htmlInterface(local).prototype : kind.namespace === 'http://www.w3.org/2000/svg' ? svgInterface(local).prototype : Element.prototype) : type === 3 ? Text.prototype : type === 8 ? Comment.prototype : type === 10 ? DocumentType.prototype : type === 7 ? ProcessingInstruction.prototype : Node.prototype;
     realm.protos[index] = proto;
     return proto;
   };
@@ -296,6 +296,10 @@
     get body() { documentThis(this); return wrap(N.body(id(this))); }
     get head() { documentThis(this); return wrap(N.head(id(this))); }
   }
+  // Every document is an HTML document here (no XML documents).
+  class HTMLDocument extends Document {
+    constructor() { throw new TypeError('Illegal constructor'); }
+  }
   // ParentNode: append, prepend and replaceChildren convert their arguments
   // (strings become Text nodes of this node's document) into one node.
   const convertNodes = (parent, items) => {
@@ -329,7 +333,7 @@
     Object.defineProperty(Node, name, {value, enumerable: true});
     Object.defineProperty(Node.prototype, name, {value, enumerable: true});
   }
-  Object.assign(globalThis, {Node, Element, HTMLElement, HTMLTemplateElement, HTMLBodyElement, CharacterData, Text, Comment, Document, DocumentFragment, DocumentType, ProcessingInstruction});
+  Object.assign(globalThis, {Node, Element, HTMLElement, HTMLTemplateElement, HTMLBodyElement, CharacterData, Text, Comment, Document, HTMLDocument, DocumentFragment, DocumentType, ProcessingInstruction});
   const document = wrap(call('document'));
   realm.document = document;
   // A worker's realm keeps its document internally (URL, origin, loader)

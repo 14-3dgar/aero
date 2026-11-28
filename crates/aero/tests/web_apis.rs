@@ -476,6 +476,8 @@ fn platform_interfaces(engine: &ScriptEngine) {
     let result = run_log(
         engine,
         "check(Object.getPrototypeOf(CDATASection.prototype) === Text.prototype, 'CDATASection');
+         check(document instanceof HTMLDocument && Object.getPrototypeOf(HTMLDocument.prototype) === Document.prototype
+           && document.implementation.createHTMLDocument('t') instanceof HTMLDocument, 'HTMLDocument');
          check(new XMLSerializer().serializeToString(Object.assign(document.createElement('p'), {textContent: 'a<b'})) === '<p>a&lt;b</p>', 'serialize');
          check(new DOMPoint(1, 2).matrixTransform(new DOMMatrix().translate(3, 4)).x === 4, 'point');
          check(new StorageEvent('storage', {key: 'k'}).key === 'k' && new TouchEvent('touchstart').touches.length === 0, 'events');
