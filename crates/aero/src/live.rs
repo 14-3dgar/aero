@@ -689,6 +689,7 @@ impl Driver {
         });
         self.outbox.publish(|shared| {
             shared.cursor.clear();
+            shared.link.clear();
             shared.title.clear();
             shared.url.clear();
         });
