@@ -833,10 +833,14 @@
     const handle = htmlHandle(dialog, DIALOG_TAGS);
     if (!N.hasAttribute(handle, 'open')) return;
     removeAttributeOf(handle, 'open');
+    const owner = N.ownerDocument(handle);
+    if (owner !== null && N.modal(owner) === handle) N.setModal(owner, null);
     if (result !== undefined && result !== null) dialogReturnValues.set(dialog, String(result));
     postTask(DOM_MANIPULATION_SOURCE, () => fireEvent(dialog, 'close', {bubbles: false, cancelable: false}));
   };
-  // Dialogs are shown in flow: there is no top layer or inert backdrop yet.
+  // Modal dialogs match `:modal` and the UA stylesheet centers them in the
+  // viewport above the page; there is no real top layer, inertness or
+  // ::backdrop yet.
   defineInterface('HTMLDialogElement', DIALOG_TAGS, {members: {
     get open() { return N.hasAttribute(htmlHandle(this, DIALOG_TAGS), 'open'); },
     set open(value) { const handle = htmlHandle(this, DIALOG_TAGS); if (value) setAttribute(handle, 'open', ''); else removeAttributeOf(handle, 'open'); },
@@ -848,6 +852,8 @@
       if (N.hasAttribute(handle, 'open')) return;
       if (!N.isConnected(handle)) throw new DOMException('The dialog is not connected', 'InvalidStateError');
       setAttribute(handle, 'open', '');
+      const owner = N.ownerDocument(handle);
+      if (owner !== null) N.setModal(owner, handle);
       const target = N.query(handle, '[autofocus]');
       focusElement(target === null ? this : wrap(target));
     },

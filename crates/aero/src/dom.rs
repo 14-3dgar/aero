@@ -239,6 +239,8 @@ pub struct Interaction {
     pub focus_visible: bool,
     /// The element the URL fragment names.
     pub target: Option<NodeId>,
+    /// The dialog shown last with `showModal()` and still open (`:modal`).
+    pub modal: Option<NodeId>,
 }
 
 impl Default for Document {

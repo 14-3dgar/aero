@@ -1476,6 +1476,30 @@ mod tests {
     }
 
     #[test]
+    fn intrinsic_sizes_of_positioned_boxes_center_between_insets() {
+        // A closed dialog has no box; an open one is centered at its
+        // content's size (the UA dialog rules: fit-content, auto margins).
+        let d = parse(b"<style>body{margin:0} p{margin:0;width:100px;height:40px;background:#0f0}</style>\
+            <dialog id=closed><p>x</p></dialog>\
+            <div style='position:fixed;inset:0;width:fit-content;height:fit-content;margin:auto'><p>y</p></div>\
+            <dialog open style='position:fixed;inset:0;padding:0;border:0'><p>z</p></dialog>").unwrap();
+        let list = layout(&d, 400).unwrap();
+        let boxes: Vec<Rect> = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Rect { rect, color } if *color == [0, 255, 0, 255] => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        // Two shown `p`s; each container centered too.
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        for b in boxes {
+            assert_eq!((b.x, b.width), (150., 100.), "{b:?}");
+        }
+    }
+
+    #[test]
     fn out_of_flow_layers_paint_in_tree_order_among_equal_z_indexes() {
         // The overlay comes first in the tree, so the dialog (same z-index,
         // inside a relative box without one) paints above it, even though

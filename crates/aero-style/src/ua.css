@@ -9,6 +9,13 @@ footer, form, header, hr, legend, listing, main, p, plaintext, pre, search,
 xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section,
 dir, dd, dl, dt, menu, ol, ul, details, summary, fieldset, optgroup { display: block; }
 
+dialog:not([open]) { display: none; }
+dialog { position: absolute; inset-inline-start: 0; inset-inline-end: 0; width: fit-content; height: fit-content;
+  margin: auto; border: solid; padding: 1em; background-color: white; color: black; }
+/* Stands in for the top layer: above the page, centered in the viewport. */
+dialog:modal { position: fixed; overflow: auto; inset-block: 0; max-width: calc(100% - 6px - 2em);
+  max-height: calc(100% - 6px - 2em); z-index: 2147483647; }
+
 li { display: list-item; }
 summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }

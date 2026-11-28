@@ -217,6 +217,7 @@ impl DomElement<'_> {
         );
         set(ElementState::FOCUS_WITHIN, focus_within);
         set(ElementState::TARGET, ui.target == Some(self.id));
+        set(ElementState::MODAL, ui.modal == Some(self.id));
         if self.is_html() {
             let name = self.local_name();
             set(

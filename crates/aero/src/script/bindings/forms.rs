@@ -192,6 +192,25 @@ native!(set_focus_visible, false, |ctx| {
     ctx.document.interaction.focus_visible = ctx.boolean(1);
     Ok(())
 });
+// `modal(document)`: the dialog `:modal` matches, or null.
+native!(modal, false, |ctx| {
+    ctx.document_node(0)?;
+    let modal = ctx.document.interaction.modal;
+    Ok(modal.filter(|&node| ctx.document.get(node).is_some()))
+});
+// `setModal(document, dialog | null)`: the dialog `:modal` matches.
+native!(set_modal, false, |ctx| {
+    ctx.document_node(0)?;
+    let node = ctx.optional_node(1)?;
+    let previous = std::mem::replace(&mut ctx.document.interaction.modal, node);
+    if previous != node {
+        ctx.agent.touch();
+        for changed in [previous, node].into_iter().flatten() {
+            let _ = ctx.document.get_mut(changed);
+        }
+    }
+    Ok(())
+});
 // `setPointerState(document, hovered | null, active | null)`: the elements
 // `:hover` and `:active` match (with their ancestors).
 native!(set_pointer_state, false, |ctx| {

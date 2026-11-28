@@ -807,6 +807,7 @@ fn parse_pseudo_class(name: &str) -> Option<Simple> {
         "disabled" => Simple::State(ElementState::DISABLED),
         "enabled" => Simple::State(ElementState::ENABLED),
         "target" => Simple::State(ElementState::TARGET),
+        "modal" => Simple::State(ElementState::MODAL),
         "scope" => Simple::Scope,
         "read-write" | "-moz-read-write" => Simple::ReadWrite(true),
         "read-only" | "-moz-read-only" => Simple::ReadWrite(false),
@@ -824,7 +825,7 @@ fn parse_pseudo_class(name: &str) -> Option<Simple> {
         // state, so these have constant answers.
         "valid" | "user-valid" | "in-range" => Simple::Not(Vec::new()),
         "invalid" | "user-invalid" | "out-of-range" | "indeterminate" | "autofill"
-        | "-webkit-autofill" | "popover-open" | "modal" | "fullscreen" | "picture-in-picture"
+        | "-webkit-autofill" | "popover-open" | "fullscreen" | "picture-in-picture"
         | "playing" | "paused" | "default" | "blank" => Simple::Is(Vec::new()),
         _ => return None,
     })

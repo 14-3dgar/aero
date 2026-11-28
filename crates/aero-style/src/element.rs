@@ -15,6 +15,7 @@ impl ElementState {
     pub const DISABLED: Self = Self(1 << 6);
     pub const ENABLED: Self = Self(1 << 7);
     pub const TARGET: Self = Self(1 << 8);
+    pub const MODAL: Self = Self(1 << 9);
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

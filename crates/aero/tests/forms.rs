@@ -471,8 +471,13 @@ fn other_elements(engine: &ScriptEngine) {
              g.addEventListener('close', () => { log.push('close:' + g.returnValue); out(); });
              g.show();
              check(g.open, 'dialog open');
+             check(!g.matches(':modal') && getComputedStyle(g).position === 'absolute', 'show is not modal');
              g.close('done');
-             check(!g.open, 'dialog closed');
+             check(!g.open && getComputedStyle(g).display === 'none', 'dialog closed');
+             g.showModal();
+             check(g.matches(':modal') && getComputedStyle(g).position === 'fixed', 'showModal is modal');
+             g.close();
+             check(!g.matches(':modal'), 'closing ends modal');
              const t = document.getElementById('t');
              const row = t.insertRow(-1);
              row.insertCell().textContent = '2';
@@ -483,7 +488,7 @@ fn other_elements(engine: &ScriptEngine) {
              check(t.tHead === head && t.firstElementChild === head, 'createTHead');",
         ),
     );
-    assert_eq!(log, "toggle:open,close:done");
+    assert_eq!(log, "toggle:open,close:done,close:done");
 }
 
 fn rendering_reads_live_state(engine: &ScriptEngine) {

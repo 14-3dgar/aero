@@ -3137,7 +3137,19 @@ impl<'a> Layout<'a> {
         let mt = s.margin[TOP].resolve(cb.width).unwrap_or(0.);
         let mb = s.margin[BOTTOM].resolve(cb.width).unwrap_or(0.);
         let frame = frame_h(s, cb.width);
+        // `min-content`, `max-content` and `fit-content` widths act as a
+        // definite width (so auto margins center the box), measured in the
+        // space the insets leave.
+        let keyword_width = match s.width {
+            ComputedSize::Intrinsic(keyword) => {
+                let available =
+                    (cb.width - l.unwrap_or(0.) - r.unwrap_or(0.) - ml - mr - frame).max(0.);
+                Some(self.keyword_width(e, keyword, available, depth))
+            }
+            _ => None,
+        };
         let width = match (s.width.resolve(cb.width), l, r) {
+            _ if let Some(w) = keyword_width => w,
             (None, Some(l), Some(r)) => (cb.width - l - r - ml - mr - frame).max(0.),
             (None, _, _) => self.shrink_to_fit(e, cb.width - l.unwrap_or(0.) - r.unwrap_or(0.)),
             (Some(_), _, _) => horizontal_box(s, cb.width, None, false).content_width,
@@ -3146,8 +3158,12 @@ impl<'a> Layout<'a> {
             + s.border_width[BOTTOM]
             + lp(s.padding[TOP], cb.width)
             + lp(s.padding[BOTTOM], cb.width);
+        // Intrinsic heights are the content's, like `auto` without both insets.
+        let intrinsic_height = matches!(s.height, ComputedSize::Intrinsic(_));
         let height = match (s.height.resolve(cb.height), t, b) {
-            (None, Some(t), Some(b)) => Some((cb.height - t - b - mt - mb - frame_v).max(0.)),
+            (None, Some(t), Some(b)) if !intrinsic_height => {
+                Some((cb.height - t - b - mt - mb - frame_v).max(0.))
+            }
             _ => None,
         };
         let border_width = width + frame;
@@ -3160,8 +3176,9 @@ impl<'a> Layout<'a> {
             _ => 0.,
         };
         let margin_auto = |side: usize| s.margin[side].resolve(cb.width).is_none();
-        let shift_x = match (s.width.resolve(cb.width), l, r) {
-            (Some(_), Some(l), Some(r)) => auto_x(
+        let fixed_width = s.width.resolve(cb.width).is_some() || keyword_width.is_some();
+        let shift_x = match (fixed_width, l, r) {
+            (true, Some(l), Some(r)) => auto_x(
                 cb.width - l - r - ml - mr - border_width,
                 margin_auto(LEFT),
                 margin_auto(RIGHT),
@@ -3189,6 +3206,19 @@ impl<'a> Layout<'a> {
                 };
                 auto_x(
                     cb.height - t - b - mt - mb - border_height,
+                    margin_auto(TOP),
+                    margin_auto(BOTTOM),
+                )
+            }
+            (None, Some(t), Some(b)) if intrinsic_height => {
+                // Measured first: auto margins center the content's height.
+                let start = self.items.len();
+                self.abs_cb_order = Some(cb_order);
+                self.abs_tree_order = Some(d.order);
+                let measured = self.scoped(|l| l.block(e, cb.width, x, 0., sizing, depth));
+                self.items.truncate(start);
+                auto_x(
+                    cb.height - t - b - mt - mb - measured?.height,
                     margin_auto(TOP),
                     margin_auto(BOTTOM),
                 )

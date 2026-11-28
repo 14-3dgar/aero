@@ -1063,6 +1063,8 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"focused", Some(forms::focused), 1),
     (c"setFocus", Some(forms::set_focus), 2),
     (c"setFocusVisible", Some(forms::set_focus_visible), 2),
+    (c"setModal", Some(forms::set_modal), 2),
+    (c"modal", Some(forms::modal), 1),
     (c"setPointerState", Some(forms::set_pointer_state), 3),
     // Canvas 2D contexts, Path2D, gradients and patterns (script/bindings/canvas.rs).
     // WebGL contexts (script/bindings/canvas/webgl.rs).
