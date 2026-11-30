@@ -1446,9 +1446,9 @@ impl Agent {
         let entry = self.entry_mut(index)?;
         let view = Rc::clone(&entry.view);
         let view = view.borrow();
-        let snapshot = entry.observations.get(document, &view, entry.epoch)?;
+        let styles = entry.observations.styles(document, &view, entry.epoch)?;
         let [x, y] =
-            ["overflow-x", "overflow-y"].map(|property| snapshot.resolved(node, "", property));
+            ["overflow-x", "overflow-y"].map(|property| styles.resolved(node, "", property));
         let container = [&x, &y]
             .iter()
             .any(|value| matches!(value.as_str(), "hidden" | "scroll" | "auto"));
@@ -1617,6 +1617,9 @@ impl Agent {
             matches!(document.node(node).kind, NodeKind::Element(_)),
             "not an element"
         );
+        if document.owner_document(node) != Some(document.root) || !document.in_document(node) {
+            return Ok(Vec::new());
+        }
         let entry = self.entry_mut(index)?;
         let view = Rc::clone(&entry.view);
         let view = view.borrow();
@@ -1642,6 +1645,9 @@ impl Agent {
             matches!(document.node(node).kind, NodeKind::Element(_)),
             "not an element"
         );
+        if document.owner_document(node) != Some(document.root) || !document.in_document(node) {
+            return Ok(String::new());
+        }
         let entry = self.entry_mut(index)?;
         let view = Rc::clone(&entry.view);
         let view = view.borrow();
