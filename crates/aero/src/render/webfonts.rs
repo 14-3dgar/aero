@@ -5,12 +5,37 @@ use crate::subresource::Subresources;
 use aero_style::FontFamily;
 use std::collections::HashSet;
 
+/// Kept web font loading state for incremental layouts.
+#[derive(Clone)]
+pub(crate) struct WebFontsMemo {
+    sheet_epoch: u64,
+    res_gen: u64,
+    web_faces_gen: u64,
+    had_missing: bool,
+    chars_gen: u32,
+    chars: Option<DocumentChars>,
+    needed_rules: Vec<bool>,
+}
+
 /// Loads web fonts for families used by computed styles; others are never fetched.
 pub fn load_web_fonts(
     doc: &crate::dom::Document,
     styled: &StyledDocument<'_>,
     resources: &mut Subresources<'_>,
 ) {
+    load_web_fonts_kept(doc, styled, resources, 0, None);
+}
+
+/// Incremental `load_web_fonts` reusing `prior`'s character set and loaded face
+/// state when stylesheets, resources, and needed `@font-face` rules are unchanged.
+pub(crate) fn load_web_fonts_kept(
+    doc: &crate::dom::Document,
+    styled: &StyledDocument<'_>,
+    resources: &mut Subresources<'_>,
+    res_gen: u64,
+    prior: Option<&WebFontsMemo>,
+) -> WebFontsMemo {
+    let sheet_epoch = doc.sheet_epoch();
     // (family, weight, italic) combinations in use; only their best-matching faces are fetched.
     let mut raw_used: aero_style::FxHashSet<(&str, u16, bool)> = Default::default();
     for style in styled
@@ -55,6 +80,60 @@ pub fn load_web_fonts(
             );
         }
     }
+    // Characters present in the document decide which unicode-range subsets
+    // are needed (collected only when a wanted face has a range).
+    let needs_chars = wanted
+        .iter()
+        .any(|&i| !styled.font_faces[i].unicode_range.is_empty());
+    let chars = if needs_chars {
+        let mut c = if let Some(prior) = prior
+            && let Some(prev) = &prior.chars
+        {
+            let mut cloned = prev.clone();
+            cloned.update_incremental(doc, prior.chars_gen);
+            cloned
+        } else {
+            DocumentChars::collect(doc)
+        };
+        let _ = &mut c;
+        Some(c)
+    } else {
+        None
+    };
+    let needed_rules: Vec<bool> = styled
+        .font_faces
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            wanted.contains(&index)
+                && (rule.unicode_range.is_empty()
+                    || chars.as_ref().is_some_and(|chars| {
+                        rule.unicode_range
+                            .iter()
+                            .any(|&(a, b)| chars.any_in(a, b))
+                    }))
+        })
+        .collect();
+
+    let current_gen = super::text::web_faces_generation();
+    if let Some(prior) = prior
+        && prior.sheet_epoch == sheet_epoch
+        && prior.res_gen == res_gen
+        && prior.web_faces_gen == current_gen
+        && !prior.had_missing
+        && prior.needed_rules == needed_rules
+    {
+        return WebFontsMemo {
+            sheet_epoch,
+            res_gen,
+            web_faces_gen: current_gen,
+            had_missing: false,
+            chars_gen: styled.generation,
+            chars,
+            needed_rules,
+        };
+    }
+
     let supported = |format: &Option<String>| {
         format.as_deref().is_none_or(|f| {
             matches!(
@@ -73,21 +152,9 @@ pub fn load_web_fonts(
     // available source fails to decode then tries its later sources in turn.
     let mut rules = Vec::new();
     let mut first = Vec::new();
-    // Characters present in the document decide which unicode-range subsets
-    // are needed (collected only when a wanted face has a range).
-    let chars = wanted
-        .iter()
-        .any(|&i| !styled.font_faces[i].unicode_range.is_empty())
-        .then(|| DocumentChars::collect(doc));
+    let missing_before = resources.missing_len();
     for (index, rule) in styled.font_faces.iter().enumerate() {
-        if !wanted.contains(&index) {
-            continue;
-        }
-        let needed = rule.unicode_range.is_empty()
-            || chars
-                .as_ref()
-                .is_some_and(|chars| rule.unicode_range.iter().any(|&(a, b)| chars.any_in(a, b)));
-        if !needed {
+        if !needed_rules[index] {
             continue;
         }
         let urls: Vec<url::Url> = rule
@@ -126,11 +193,22 @@ pub fn load_web_fonts(
             });
         }
     }
+    let had_missing = resources.missing_len() > missing_before;
     super::text::set_web_faces(faces);
+    WebFontsMemo {
+        sheet_epoch,
+        res_gen,
+        web_faces_gen: super::text::web_faces_generation(),
+        had_missing,
+        chars_gen: styled.generation,
+        chars,
+        needed_rules,
+    }
 }
 
 /// The characters of a document's rendered text: a bitset over the Basic
 /// Multilingual Plane and a set for the rest.
+#[derive(Clone)]
 struct DocumentChars {
     bmp: Vec<u64>,
     astral: HashSet<u32>,
@@ -142,16 +220,28 @@ impl DocumentChars {
             bmp: vec![0; 0x10000 / 64],
             astral: HashSet::new(),
         };
+        chars.scan_from(doc, 0);
+        chars
+    }
+
+    fn update_incremental(&mut self, doc: &crate::dom::Document, since_gen: u32) {
+        self.scan_from(doc, since_gen);
+    }
+
+    fn scan_from(&mut self, doc: &crate::dom::Document, since_gen: u32) {
         let mut pending = vec![doc.root];
         while let Some(id) = pending.pop() {
+            if since_gen > 0 && doc.subtree_generation(id) <= since_gen {
+                continue;
+            }
             match &doc.node(id).kind {
                 crate::dom::NodeKind::Text(t) => {
                     for c in t.chars() {
                         let c = c as u32;
                         if c < 0x10000 {
-                            chars.bmp[(c / 64) as usize] |= 1 << (c % 64);
+                            self.bmp[(c / 64) as usize] |= 1 << (c % 64);
                         } else {
-                            chars.astral.insert(c);
+                            self.astral.insert(c);
                         }
                     }
                 }
@@ -169,7 +259,6 @@ impl DocumentChars {
                 child = doc.node(c).previous_sibling;
             }
         }
-        chars
     }
 
     /// Whether a character in `[start, end]` occurs.

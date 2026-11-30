@@ -1033,6 +1033,7 @@ pub use layout::{
     layout, layout_document, layout_document_with_styles, layout_styled, layout_viewport,
 };
 pub use webfonts::load_web_fonts;
+pub(crate) use webfonts::{WebFontsMemo, load_web_fonts_kept};
 
 pub fn layout_block_calls() -> usize {
     layout::BLOCK_CALLS.load(std::sync::atomic::Ordering::Relaxed)

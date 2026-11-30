@@ -289,6 +289,7 @@ pub(crate) struct KeptLayout {
     doc_images: Option<render::DocImagesMemo>,
     css_images: Option<(u64, aero_style::FxHashMap<String, std::sync::Arc<render::ImageData>>)>,
     svgs: Option<render::SvgMemo>,
+    web_fonts: Option<render::WebFontsMemo>,
     /// (document root, width, height, resource generation, web face generation).
     inputs: (crate::dom::NodeId, u32, u32, u64, u64),
 }
@@ -347,8 +348,24 @@ pub(crate) fn prepare_layout_kept<'a>(
     );
     let mut kept_svgs = None;
     let mut kept_css_images = None;
+    let mut kept_web_fonts = None;
     if let Some(styled) = &styled {
-        load_web_fonts(doc, styled, &mut resources);
+        if !styled.font_faces.is_empty() {
+            if let Some((_, res_gen)) = keep {
+                let prior_fonts = prior_kept.and_then(|k| k.web_fonts.as_ref());
+                kept_web_fonts = Some(render::load_web_fonts_kept(
+                    doc,
+                    styled,
+                    &mut resources,
+                    res_gen,
+                    prior_fonts,
+                ));
+            } else {
+                load_web_fonts(doc, styled, &mut resources);
+            }
+        } else {
+            load_web_fonts(doc, styled, &mut resources);
+        }
         if let Some((_, res_gen)) = keep
             && let Some((css_gen, prior_urls)) = prior_kept.and_then(|k| k.css_images.as_ref())
             && *css_gen == res_gen
@@ -419,6 +436,7 @@ pub(crate) fn prepare_layout_kept<'a>(
                 doc_images: kept_doc_images,
                 css_images: kept_css_images,
                 svgs: kept_svgs,
+                web_fonts: kept_web_fonts,
                 inputs: inputs(resources),
             });
         }
