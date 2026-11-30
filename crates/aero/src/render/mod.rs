@@ -1038,7 +1038,7 @@ pub fn layout_block_calls() -> usize {
 
 mod raster;
 pub mod selection;
-pub use raster::{image_rows, rasterize, rasterize_scrolled, rerasterize_rows};
+pub use raster::{image_rows, rasterize, rasterize_scrolled, rerasterize_images, rerasterize_rows};
 
 #[cfg(test)]
 mod tests {

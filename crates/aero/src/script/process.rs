@@ -698,42 +698,36 @@ fn raster_job(
             let Some((job, image)) = last.as_mut() else {
                 return Ok(());
             };
+            let newer = crate::media::newer_pictures(&job.list.images);
+            if newer.is_empty() {
+                return Ok(());
+            }
             job.frame_id = frame_id;
             job.revision = revision;
             job.layout_us = 0;
-            let newer = crate::media::newer_pictures(&job.list.images);
             let (height, scroll) = (job.viewport.height, job.viewport.scroll_y);
-            let rows = crate::render::image_rows(&job.list, height, scroll, |index| {
-                newer.iter().any(|(i, _)| *i == index)
-            });
+            let mut changed = vec![false; job.list.images.len()];
             for (index, picture) in newer {
+                changed[index] = true;
                 job.list.images[index] = picture;
             }
-            match rows {
-                Some(rows) => {
-                    for range in rows {
-                        crate::render::rerasterize_rows(
-                            &job.list,
-                            image,
-                            scroll,
-                            &job.offsets,
-                            range,
-                        );
-                    }
-                }
-                None => {
-                    *image =
-                        crate::render::rasterize_scrolled(&job.list, height, scroll, &job.offsets)?;
-                }
+            if !crate::render::rerasterize_images(
+                &job.list,
+                image,
+                scroll,
+                &job.offsets,
+                |index| changed.get(index).copied().unwrap_or(false),
+            ) {
+                *image =
+                    crate::render::rasterize_scrolled(&job.list, height, scroll, &job.offsets)?;
             }
             last.as_ref().expect("checked above")
         }
     };
     let (job, image) = job;
-    let image = image.clone();
     let raster_us = start.elapsed().as_micros() as u64;
     let (width, height) = image.dimensions();
-    let pixels = image.into_raw();
+    let pixels = image.as_raw();
     let response = Response {
         version: protocol::VERSION,
         request_id: 0,
@@ -751,7 +745,7 @@ fn raster_job(
         }),
         pixels: Vec::new(),
     };
-    output.send(&framed(&response, &pixels)?)?;
+    output.send(&framed(&response, pixels)?)?;
     Ok(())
 }
 

@@ -1306,57 +1306,114 @@ pub(super) fn sticky_shift(
 
 /// Bilinear scaling of `image` into `r`.
 fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
-    let (iw, ih) = (image.width() as f32, image.height() as f32);
-    if r.width <= 0. || r.height <= 0. || iw == 0. || ih == 0. {
+    let (iw, ih) = (image.width() as usize, image.height() as usize);
+    if r.width <= 0. || r.height <= 0. || iw == 0 || ih == 0 {
         return;
     }
     let (x0, y0, x1, y1) = pixel_bounds(r, clip);
-    let sample = |x: i64, y: i64| {
-        image
-            .get_pixel(
-                x.clamp(0, iw as i64 - 1) as u32,
-                y.clamp(0, ih as i64 - 1) as u32,
-            )
-            .0
-    };
-    for y in y0..y1.min(canvas.height) {
-        let v = ((y as f32 + 0.5 - r.y) / r.height * ih - 0.5).max(0.);
-        let (vy, fy) = (v.floor() as i64, v.fract());
-        for x in x0..x1.min(canvas.width) {
-            let u = ((x as f32 + 0.5 - r.x) / r.width * iw - 0.5).max(0.);
-            let (ux, fx) = (u.floor() as i64, u.fract());
-            let (a, b, c, d) = (
-                sample(ux, vy),
-                sample(ux + 1, vy),
-                sample(ux, vy + 1),
-                sample(ux + 1, vy + 1),
-            );
-            // Interpolate premultiplied channels so transparent pixels do not bleed color.
-            let mut px = [0f32; 4];
-            let mut alpha = 0f32;
-            for (p, w) in [
-                (a, (1. - fx) * (1. - fy)),
-                (b, fx * (1. - fy)),
-                (c, (1. - fx) * fy),
-                (d, fx * fy),
-            ] {
-                let pa = f32::from(p[3]) / 255. * w;
-                alpha += pa;
-                for i in 0..3 {
-                    px[i] += f32::from(p[i]) * pa;
-                }
+    let x1 = x1.min(canvas.width);
+    let y1 = y1.min(canvas.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let raw = image.as_raw();
+    let row_bytes = iw * 4;
+    let max_x = (iw - 1) as i64;
+    let max_y = (ih - 1) as i64;
+    let (iw_f, ih_f) = (iw as f32, ih as f32);
+    let inv_w = iw_f / r.width;
+    let inv_h = ih_f / r.height;
+
+    // Precompute horizontal sample offsets and fractions once for all rows.
+    let mut x_samples: Vec<(usize, usize, f32)> = Vec::with_capacity(x1 - x0);
+    for x in x0..x1 {
+        let u = ((x as f32 + 0.5 - r.x) * inv_w - 0.5).max(0.);
+        let ux = u.floor() as i64;
+        let fx = u - ux as f32;
+        let ux0 = ux.clamp(0, max_x) as usize * 4;
+        let ux1 = (ux + 1).clamp(0, max_x) as usize * 4;
+        x_samples.push((ux0, ux1, fx));
+    }
+
+    const INV255: f32 = 1. / 255.;
+    let width = canvas.width;
+    let layer = &mut canvas.layers.last_mut().expect("base layer").0;
+    let mut drew_any = false;
+    for y in y0..y1 {
+        let v = ((y as f32 + 0.5 - r.y) * inv_h - 0.5).max(0.);
+        let vy = v.floor() as i64;
+        let fy = v - vy as f32;
+        let vy0 = vy.clamp(0, max_y) as usize;
+        let vy1 = (vy + 1).clamp(0, max_y) as usize;
+        let row0 = &raw[vy0 * row_bytes..(vy0 + 1) * row_bytes];
+        let row1 = &raw[vy1 * row_bytes..(vy1 + 1) * row_bytes];
+        let dst_row = &mut layer[y * width + x0..y * width + x1];
+        let one_m_fy = 1. - fy;
+        for (dst, &(ux0, ux1, fx)) in dst_row.iter_mut().zip(&x_samples) {
+            let a = &row0[ux0..ux0 + 4];
+            let b = &row0[ux1..ux1 + 4];
+            let c = &row1[ux0..ux0 + 4];
+            let d = &row1[ux1..ux1 + 4];
+            let one_m_fx = 1. - fx;
+            if a[3] & b[3] & c[3] & d[3] == 255 {
+                let w00 = one_m_fx * one_m_fy * INV255;
+                let w10 = fx * one_m_fy * INV255;
+                let w01 = one_m_fx * fy * INV255;
+                let w11 = fx * fy * INV255;
+                *dst = [
+                    f32::from(a[0]) * w00
+                        + f32::from(b[0]) * w10
+                        + f32::from(c[0]) * w01
+                        + f32::from(d[0]) * w11,
+                    f32::from(a[1]) * w00
+                        + f32::from(b[1]) * w10
+                        + f32::from(c[1]) * w01
+                        + f32::from(d[1]) * w11,
+                    f32::from(a[2]) * w00
+                        + f32::from(b[2]) * w10
+                        + f32::from(c[2]) * w01
+                        + f32::from(d[2]) * w11,
+                    1.,
+                ];
+                drew_any = true;
+                continue;
             }
+            // Interpolate premultiplied channels so transparent pixels do not bleed color.
+            let pa = f32::from(a[3]) * (INV255 * one_m_fx * one_m_fy);
+            let pb = f32::from(b[3]) * (INV255 * fx * one_m_fy);
+            let pc = f32::from(c[3]) * (INV255 * one_m_fx * fy);
+            let pd = f32::from(d[3]) * (INV255 * fx * fy);
+            let alpha = (pa + pb + pc + pd).min(1.);
             if alpha <= 0. {
                 continue;
             }
-            let color = [
-                (px[0] / alpha).round().clamp(0., 255.) as u8,
-                (px[1] / alpha).round().clamp(0., 255.) as u8,
-                (px[2] / alpha).round().clamp(0., 255.) as u8,
-                255,
-            ];
-            canvas.blend(x, y, color, alpha.min(1.));
+            let r_pre = (f32::from(a[0]) * pa
+                + f32::from(b[0]) * pb
+                + f32::from(c[0]) * pc
+                + f32::from(d[0]) * pd)
+                * INV255;
+            let g_pre = (f32::from(a[1]) * pa
+                + f32::from(b[1]) * pb
+                + f32::from(c[1]) * pc
+                + f32::from(d[1]) * pd)
+                * INV255;
+            let b_pre = (f32::from(a[2]) * pa
+                + f32::from(b[2]) * pb
+                + f32::from(c[2]) * pc
+                + f32::from(d[2]) * pd)
+                * INV255;
+            let inv_a = 1. - alpha;
+            dst[0] = r_pre + dst[0] * inv_a;
+            dst[1] = g_pre + dst[1] * inv_a;
+            dst[2] = b_pre + dst[2] * inv_a;
+            dst[3] = alpha + dst[3] * inv_a;
+            drew_any = true;
         }
+    }
+    if drew_any {
+        let bounds = canvas.bounds.last_mut().expect("base layer");
+        bounds.add(x0, y0);
+        bounds.add(x1 - 1, y1 - 1);
     }
 }
 
@@ -1459,6 +1516,27 @@ fn local_origin(m: [f32; 6], clip: Rect, content: Option<Rect>, size: (f32, f32)
         axis(|c| c.0, content.x, content.x + content.width, size.0),
         axis(|c| c.1, content.y, content.y + content.height, size.1),
     )
+}
+
+/// Index immediately after the matching pop for a push at `start - 1`.
+fn skip_group(
+    items: &[DisplayItem],
+    start: usize,
+    is_push: impl Fn(&DisplayItem) -> bool,
+    is_pop: impl Fn(&DisplayItem) -> bool,
+) -> usize {
+    let mut depth = 0usize;
+    for (i, item) in items.iter().enumerate().skip(start) {
+        if is_push(item) {
+            depth += 1;
+        } else if is_pop(item) {
+            if depth == 0 {
+                return i + 1;
+            }
+            depth -= 1;
+        }
+    }
+    items.len()
 }
 
 /// The index of the `PopTransform` closing the group whose items start at
@@ -1683,12 +1761,50 @@ fn band_plan(list: &DisplayList, height: u32, max_bands: usize) -> (usize, u32) 
     (bands, if bands > 1 { pad } else { 0 })
 }
 
+/// Translation offset when `matrix` is a pure 2D translation (no scale,
+/// rotation or skew), which can be applied as a coordinate shift instead of
+/// an offscreen layer.
+fn is_translation(m: [f32; 6]) -> Option<(f32, f32)> {
+    ((m[0] - 1.).abs() < 1e-6
+        && m[1].abs() < 1e-6
+        && m[2].abs() < 1e-6
+        && (m[3] - 1.).abs() < 1e-6)
+        .then_some((m[4], m[5]))
+}
+
+/// Axis-aligned bounding box of `r` after applying affine `m`.
+fn transform_rect(m: [f32; 6], r: Rect) -> Rect {
+    let corners = [
+        (r.x, r.y),
+        (r.x + r.width, r.y),
+        (r.x, r.y + r.height),
+        (r.x + r.width, r.y + r.height),
+    ];
+    let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
+    let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (cx, cy) in corners {
+        let tx = m[0] * cx + m[2] * cy + m[4];
+        let ty = m[1] * cx + m[3] * cy + m[5];
+        x0 = x0.min(tx);
+        y0 = y0.min(ty);
+        x1 = x1.max(tx);
+        y1 = y1.max(ty);
+    }
+    Rect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.),
+        height: (y1 - y0).max(0.),
+    }
+}
+
 /// How far filters in `list` spread pixels (nested ones add up) and the
 /// largest size of a transformed group's content in its own coordinates,
 /// or None when a band cannot know what a layer reads (a spreading filter
 /// inside a transform, a transform around moving content).
 fn band_reach(list: &DisplayList) -> Option<(u32, (f32, f32))> {
-    // Open filters (their spread) and transforms (None).
+    // Open filters (their spread), non-translation transforms (None), and
+    // pure-translation transforms (Some(0)).
     let mut open: Vec<Option<u32>> = Vec::new();
     let (mut spread, mut pad, mut size) = (0u32, 0u32, (0f32, 0f32));
     for (index, item) in list.items.iter().enumerate() {
@@ -1702,7 +1818,11 @@ fn band_reach(list: &DisplayList) -> Option<(u32, (f32, f32))> {
                 pad = pad.max(spread);
                 open.push(Some(margin));
             }
-            DisplayItem::PushTransform { .. } => {
+            DisplayItem::PushTransform { matrix } => {
+                if is_translation(*matrix).is_some() {
+                    open.push(Some(0));
+                    continue;
+                }
                 let end = group_end(&list.items, index + 1);
                 let moving = list.items[index + 1..end].iter().any(|item| {
                     matches!(
@@ -1811,6 +1931,306 @@ pub fn rerasterize_rows(
     pixels[top as usize * row..bottom as usize * row].copy_from_slice(part.as_raw());
 }
 
+/// Updates the pixels of `image` (a raster of `list` at `page_scroll`) where
+/// any image selected by `changed` paints, without re-rasterizing the rest of
+/// the viewport. Returns `false` if a changed image is affected by a
+/// non-translation transform or spreading filter and needs a full raster.
+pub fn rerasterize_images(
+    list: &DisplayList,
+    image: &mut RgbaImage,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+    changed: impl Fn(usize) -> bool,
+) -> bool {
+    let (width, height) = image.dimensions();
+    if width != list.width || height == 0 {
+        return false;
+    }
+    let viewport = Rect {
+        x: 0.,
+        y: 0.,
+        width: width as f32,
+        height: height as f32,
+    };
+    let mut clips = vec![viewport];
+    let mut shifts = Shifts::new(page_scroll);
+    // For each open transform: true if non-translation (non-local), false if pure translation.
+    let mut transforms: Vec<bool> = Vec::new();
+    // For each open spreading filter: (margin, screen bounds of items painted inside).
+    let mut filters: Vec<(u32, Option<Rect>)> = Vec::new();
+    let mut filter_rects: Vec<(u32, Rect)> = Vec::new();
+    let mut non_local_depth = 0usize;
+    let mut non_local_rects: Vec<Rect> = Vec::new();
+    let mut unbounded_transform = false;
+    let mut dirty: Vec<(u32, u32, u32, u32)> = Vec::new();
+
+    let add_filter_bound = |filters: &mut [(u32, Option<Rect>)], r: Rect| {
+        if r.width <= 0. || r.height <= 0. {
+            return;
+        }
+        for (margin, bounds) in filters.iter_mut() {
+            if *margin == 0 {
+                continue;
+            }
+            *bounds = Some(match *bounds {
+                Some(b) => Rect {
+                    x: b.x.min(r.x),
+                    y: b.y.min(r.y),
+                    width: (b.x + b.width).max(r.x + r.width) - b.x.min(r.x),
+                    height: (b.y + b.height).max(r.y + r.height) - b.y.min(r.y),
+                },
+                None => r,
+            });
+        }
+    };
+
+    for (index, item) in list.items.iter().enumerate() {
+        let clip = *clips.last().expect("clip stack never empties");
+        let (scroll_x, scroll_y) = shifts.scroll();
+        let scrolled = |r: &Rect| Rect {
+            x: r.x - scroll_x,
+            y: r.y - scroll_y,
+            ..*r
+        };
+        match item {
+            DisplayItem::PushSticky { sticky, container } => {
+                shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32))
+            }
+            DisplayItem::PushFixed => shifts.push((0., page_scroll)),
+            DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
+            DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
+            DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
+            DisplayItem::PopClip => {
+                if clips.len() > 1 {
+                    clips.pop();
+                }
+            }
+            DisplayItem::PushTransform { matrix } => {
+                if let Some((tx, ty)) = is_translation(*matrix) {
+                    shifts.push((-tx, -ty));
+                    transforms.push(false);
+                } else {
+                    non_local_depth += 1;
+                    transforms.push(true);
+                    let end = group_end(&list.items, index + 1);
+                    let moving = list.items[index + 1..end].iter().any(|item| {
+                        matches!(
+                            item,
+                            DisplayItem::PushScroll { .. }
+                                | DisplayItem::PushSticky { .. }
+                                | DisplayItem::PushFixed
+                        )
+                    });
+                    if moving {
+                        unbounded_transform = true;
+                    } else if let Some(content) = group_bounds(&list.items, index + 1) {
+                        let m = to_viewport(*matrix, scroll_x, scroll_y);
+                        let bounds = clip.intersect(transform_rect(m, scrolled(&content)));
+                        if bounds.width > 0. && bounds.height > 0. {
+                            non_local_rects.push(bounds);
+                            if !filters.is_empty() {
+                                add_filter_bound(&mut filters, bounds);
+                            }
+                        }
+                    }
+                }
+            }
+            DisplayItem::PopTransform => {
+                if transforms.pop() == Some(true) {
+                    non_local_depth = non_local_depth.saturating_sub(1);
+                } else {
+                    shifts.pop();
+                }
+            }
+            DisplayItem::PushFilter { filters: ops } => {
+                let margin = filter_margin(ops) as u32;
+                filters.push((margin, None));
+                if margin > 0 {
+                    non_local_depth += 1;
+                }
+            }
+            DisplayItem::PopFilter => {
+                if let Some((margin, bounds)) = filters.pop()
+                    && margin > 0
+                {
+                    non_local_depth = non_local_depth.saturating_sub(1);
+                    if let Some(b) = bounds {
+                        let m = margin as f32;
+                        let expanded = Rect {
+                            x: b.x - m,
+                            y: b.y - m,
+                            width: b.width + 2. * m,
+                            height: b.height + 2. * m,
+                        };
+                        filter_rects.push((margin, expanded));
+                    }
+                }
+            }
+            DisplayItem::Image { rect, image: idx } if changed(*idx) => {
+                if non_local_depth > 0 {
+                    return false;
+                }
+                let r = clip.intersect(scrolled(rect));
+                if r.width > 0. && r.height > 0. {
+                    let x0 = r.x.floor().clamp(0., width as f32) as u32;
+                    let y0 = r.y.floor().clamp(0., height as f32) as u32;
+                    let x1 = (r.x + r.width).ceil().clamp(0., width as f32) as u32;
+                    let y1 = (r.y + r.height).ceil().clamp(0., height as f32) as u32;
+                    if x1 > x0 && y1 > y0 {
+                        dirty.push((x0, y0, x1, y1));
+                    }
+                }
+            }
+            _ if !filters.is_empty() && clip.width > 0. && clip.height > 0. => {
+                match item {
+                    DisplayItem::Rect { rect: r, .. }
+                    | DisplayItem::RoundedRect { rect: r, .. }
+                    | DisplayItem::Quad { rect: r, .. }
+                    | DisplayItem::RoundedBorder { outer: r, .. }
+                    | DisplayItem::MaskedColor { rect: r, .. }
+                    | DisplayItem::Image { rect: r, .. }
+                    | DisplayItem::LinearGradient { rect: r, .. } => {
+                        add_filter_bound(&mut filters, clip.intersect(scrolled(r)));
+                    }
+                    DisplayItem::BoxShadow {
+                        rect: r,
+                        offset,
+                        blur,
+                        spread,
+                        ..
+                    } => {
+                        let reach = blur.abs() * 2. + spread.abs();
+                        let s = Rect {
+                            x: r.x + offset.0 - reach,
+                            y: r.y + offset.1 - reach,
+                            width: r.width + reach * 2.,
+                            height: r.height + reach * 2.,
+                        };
+                        add_filter_bound(&mut filters, clip.intersect(scrolled(&s)));
+                    }
+                    DisplayItem::Text {
+                        x,
+                        baseline,
+                        text,
+                        size,
+                        ..
+                    } => {
+                        let r = Rect {
+                            x: *x,
+                            y: baseline - size,
+                            width: text.len() as f32 * size * 0.8 + size,
+                            height: size * 2.,
+                        };
+                        add_filter_bound(&mut filters, clip.intersect(scrolled(&r)));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if dirty.is_empty() {
+        return true;
+    }
+    // Check whether any non-translation transform overlaps a dirty rect (padded by overlapping filter spread).
+    if unbounded_transform {
+        return false;
+    }
+    let full_row = width as usize * 4;
+    let dst_pixels: &mut [u8] = image;
+    for &(x0, y0, x1, y1) in &dirty {
+        let d = Rect {
+            x: x0 as f32,
+            y: y0 as f32,
+            width: (x1 - x0) as f32,
+            height: (y1 - y0) as f32,
+        };
+        let pad: u32 = filter_rects
+            .iter()
+            .filter(|(_, r)| {
+                let i = d.intersect(*r);
+                i.width > 0. && i.height > 0.
+            })
+            .map(|(m, _)| *m)
+            .sum();
+        let px0 = x0.saturating_sub(pad);
+        let py0 = y0.saturating_sub(pad);
+        let px1 = x1.saturating_add(pad).min(width);
+        let py1 = y1.saturating_add(pad).min(height);
+        let pd = Rect {
+            x: px0 as f32,
+            y: py0 as f32,
+            width: (px1 - px0) as f32,
+            height: (py1 - py0) as f32,
+        };
+        if non_local_rects.iter().any(|r| {
+            let i = pd.intersect(*r);
+            i.width > 0. && i.height > 0.
+        }) {
+            return false;
+        }
+    }
+    for (x0, y0, x1, y1) in dirty {
+        let d = Rect {
+            x: x0 as f32,
+            y: y0 as f32,
+            width: (x1 - x0) as f32,
+            height: (y1 - y0) as f32,
+        };
+        let pad: u32 = filter_rects
+            .iter()
+            .filter(|(_, r)| {
+                let i = d.intersect(*r);
+                i.width > 0. && i.height > 0.
+            })
+            .map(|(m, _)| *m)
+            .sum();
+        let px0 = x0.saturating_sub(pad);
+        let px1 = x1.saturating_add(pad).min(width);
+        let pw = px1 - px0;
+        let skip_x = (x0 - px0) as usize * 4;
+        let copy_row = (x1 - x0) as usize * 4;
+        let rh = y1 - y0;
+        let bands = if pw * rh >= 65_536 && rh >= 64 {
+            super::cores().min((rh / 32).max(1) as usize)
+        } else {
+            1
+        };
+        let blit = |dst: &mut [u8], top: u32, skip_y: u32, rows: u32, part: &RgbaImage| {
+            let part_row = pw as usize * 4;
+            let src = part.as_raw();
+            for r in 0..rows as usize {
+                let dst_off = (top as usize + r) * full_row + x0 as usize * 4;
+                let src_off = (skip_y as usize + r) * part_row + skip_x;
+                dst[dst_off..dst_off + copy_row]
+                    .copy_from_slice(&src[src_off..src_off + copy_row]);
+            }
+        };
+        if bands <= 1 {
+            let (low, high) = padded_band(y0, rh, pad, height);
+            let part = rasterize_rect(list, height, page_scroll, offsets, px0, low, pw, high - low);
+            blit(dst_pixels, y0, y0 - low, rh, &part);
+        } else {
+            let band = rh.div_ceil(bands as u32);
+            let tops: Vec<u32> = (y0..y1).step_by(band as usize).collect();
+            let parts = super::parallel_map(&tops, |&top| {
+                let rows = band.min(y1 - top);
+                let (low, high) = padded_band(top, rows, pad, height);
+                (
+                    top,
+                    top - low,
+                    rows,
+                    rasterize_rect(list, height, page_scroll, offsets, px0, low, pw, high - low),
+                )
+            });
+            for (top, skip_y, rows, part) in parts {
+                blit(dst_pixels, top, skip_y, rows, &part);
+            }
+        }
+    }
+    true
+}
+
 /// Rasterizes the rows `[top, top + rows)` of the viewport (`height` tall).
 fn rasterize_band(
     list: &DisplayList,
@@ -1820,21 +2240,45 @@ fn rasterize_band(
     top: u32,
     rows: u32,
 ) -> RgbaImage {
-    let mut canvas = Canvas::new(list.width as usize, rows as usize);
+    rasterize_rect(list, height, page_scroll, offsets, 0, top, list.width, rows)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransformMode {
+    Layer,
+    Shift,
+    Flattened,
+}
+
+/// Rasterizes the viewport sub-rectangle `[left, left + width) × [top, top + rows)`.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_rect(
+    list: &DisplayList,
+    height: u32,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+    left: u32,
+    top: u32,
+    width: u32,
+    rows: u32,
+) -> RgbaImage {
+    let mut canvas = Canvas::new(width as usize, rows as usize);
     let band = Rect {
         x: 0.,
         y: 0.,
-        width: list.width as f32,
+        width: width as f32,
         height: rows as f32,
     };
     let mut clips = vec![band];
     let mut shifts = Shifts::new(page_scroll);
-    // Whether each open transform got its own layer (and shift and clip).
-    let mut transforms: Vec<bool> = Vec::new();
-    for (index, item) in list.items.iter().enumerate() {
+    let mut transforms: Vec<TransformMode> = Vec::new();
+    let mut index = 0usize;
+    while index < list.items.len() {
+        let item = &list.items[index];
         let clip = *clips.last().expect("clip stack never empties");
         let (scroll_x, scroll_y) = shifts.scroll();
-        // Band coordinates: the viewport's, moved up by the band's top.
+        // Region coordinates: the viewport's, moved by the region's origin.
+        let scroll_x = scroll_x + left as f32;
         let scroll_y = scroll_y + top as f32;
         let scrolled = |r: &Rect| Rect {
             x: r.x - scroll_x,
@@ -1850,7 +2294,19 @@ fn rasterize_band(
             // Layout flattens groups before returning a display list.
             DisplayItem::Group { .. } => debug_assert!(false, "unflattened display group"),
             DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
-            DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
+            DisplayItem::PushClip { rect } => {
+                let next = clip.intersect(scrolled(rect));
+                if next.width <= 0. || next.height <= 0. {
+                    index = skip_group(
+                        &list.items,
+                        index + 1,
+                        |i| matches!(i, DisplayItem::PushClip { .. }),
+                        |i| matches!(i, DisplayItem::PopClip),
+                    );
+                    continue;
+                }
+                clips.push(next);
+            }
             DisplayItem::PopClip => {
                 if clips.len() > 1 {
                     clips.pop();
@@ -1859,17 +2315,56 @@ fn rasterize_band(
             DisplayItem::Anchor { .. }
             | DisplayItem::HitRegion { .. }
             | DisplayItem::BoxFragment { .. } => {}
-            DisplayItem::PushOpacity { opacity } => canvas.push_layer(*opacity),
+            DisplayItem::PushOpacity { opacity } => {
+                if *opacity <= 0. || clip.width <= 0. || clip.height <= 0. {
+                    index = skip_group(
+                        &list.items,
+                        index + 1,
+                        |i| matches!(i, DisplayItem::PushOpacity { .. }),
+                        |i| matches!(i, DisplayItem::PopOpacity),
+                    );
+                    continue;
+                }
+                canvas.push_layer(*opacity);
+            }
             DisplayItem::PopOpacity | DisplayItem::PopFilter => canvas.pop_layer(),
-            DisplayItem::PopTransform => {
-                canvas.pop_layer();
-                if transforms.pop() == Some(true) {
+            DisplayItem::PopTransform => match transforms.pop() {
+                Some(TransformMode::Shift) => shifts.pop(),
+                Some(TransformMode::Layer) => {
+                    canvas.pop_layer();
                     shifts.pop();
                     clips.pop();
                 }
+                Some(TransformMode::Flattened) | None => canvas.pop_layer(),
+            },
+            DisplayItem::PushFilter { filters } => {
+                if clip.width <= 0. || clip.height <= 0. {
+                    index = skip_group(
+                        &list.items,
+                        index + 1,
+                        |i| matches!(i, DisplayItem::PushFilter { .. }),
+                        |i| matches!(i, DisplayItem::PopFilter),
+                    );
+                    continue;
+                }
+                canvas.push_filter(filters.clone());
             }
-            DisplayItem::PushFilter { filters } => canvas.push_filter(filters.clone()),
             DisplayItem::PushTransform { matrix } => {
+                if clip.width <= 0. || clip.height <= 0. {
+                    index = skip_group(
+                        &list.items,
+                        index + 1,
+                        |i| matches!(i, DisplayItem::PushTransform { .. }),
+                        |i| matches!(i, DisplayItem::PopTransform),
+                    );
+                    continue;
+                }
+                if let Some((tx, ty)) = is_translation(*matrix) {
+                    shifts.push((-tx, -ty));
+                    transforms.push(TransformMode::Shift);
+                    index += 1;
+                    continue;
+                }
                 // The content draws in its own coordinates, moved so the part
                 // that can show through the clip lands in the layer; the
                 // clip applies in viewport coordinates when it composites.
@@ -1888,8 +2383,10 @@ fn rasterize_band(
                 if pushed {
                     shifts.push((-ox, -oy));
                     clips.push(band);
+                    transforms.push(TransformMode::Layer);
+                } else {
+                    transforms.push(TransformMode::Flattened);
                 }
-                transforms.push(pushed);
             }
             DisplayItem::Rect { rect, color } => {
                 let r = clip.intersect(scrolled(rect));
@@ -2018,7 +2515,9 @@ fn rasterize_band(
             } => {
                 if baseline - scroll_y + size < clip.y
                     || baseline - scroll_y - size > clip.y + clip.height
+                    || x - scroll_x > clip.x + clip.width
                 {
+                    index += 1;
                     continue;
                 }
                 let (cx0, cy0) = (clip.x.round() as i32, clip.y.round() as i32);
@@ -2060,6 +2559,7 @@ fn rasterize_band(
                 }
             }
         }
+        index += 1;
     }
     canvas.into_image()
 }
@@ -2549,5 +3049,77 @@ mod tests {
             left[0] > 200 && left[2] < 50 && right[2] > 200 && right[0] < 50,
             "{left:?} {right:?}"
         );
+    }
+
+    #[test]
+    fn rerasterize_images_updates_only_changed_image_rects() {
+        let mut blue = RgbaImage::new(8, 8);
+        for p in blue.pixels_mut() {
+            *p = image::Rgba([20, 40, 220, 255]);
+        }
+        let mut green = RgbaImage::new(8, 8);
+        for p in green.pixels_mut() {
+            *p = image::Rgba([30, 210, 50, 255]);
+        }
+        let mut dl = DisplayList {
+            items: vec![
+                // A rotated transform elsewhere on the page must not block partial image updates.
+                DisplayItem::PushTransform {
+                    matrix: [0., 1., -1., 0., 180., 10.],
+                },
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 150.,
+                        y: 10.,
+                        width: 20.,
+                        height: 20.,
+                    },
+                    color: [200, 0, 0, 255],
+                },
+                DisplayItem::PopTransform,
+                // A pure-translation transform wrapping the video image.
+                DisplayItem::PushTransform {
+                    matrix: [1., 0., 0., 1., 10., 12.],
+                },
+                DisplayItem::Image {
+                    rect: Rect {
+                        x: 10.,
+                        y: 8.,
+                        width: 80.,
+                        height: 60.,
+                    },
+                    image: 0,
+                },
+                // Semi-transparent overlay control on top of the image.
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 20.,
+                        y: 50.,
+                        width: 40.,
+                        height: 10.,
+                    },
+                    color: [255, 255, 255, 128],
+                },
+                DisplayItem::PopTransform,
+            ],
+            boxes: Vec::new(),
+            content_height: 200.,
+            width: 200,
+            images: vec![std::sync::Arc::new(images::ImageData::pending(
+                8,
+                8,
+                Box::new(move || Some(blue)),
+            ))],
+        };
+        let offsets = ScrollOffsets::default();
+        let mut incremental = rasterize_scrolled(&dl, 120, 0., &offsets).unwrap();
+        dl.images[0] = std::sync::Arc::new(images::ImageData::pending(
+            8,
+            8,
+            Box::new(move || Some(green)),
+        ));
+        assert!(rerasterize_images(&dl, &mut incremental, 0., &offsets, |i| i == 0));
+        let full = rasterize_scrolled(&dl, 120, 0., &offsets).unwrap();
+        assert_eq!(incremental.as_raw(), full.as_raw());
     }
 }

@@ -155,13 +155,18 @@ fn store_sample(shared: &Shared, sample: &gst::Sample) {
     }
     // Rows may be padded: the stride is the buffer size per row.
     let stride = (data.len() / height as usize).max(row);
-    let mut pixels = Vec::with_capacity(row * height as usize);
-    for y in 0..height as usize {
-        let Some(line) = data.get(y * stride..y * stride + row) else {
-            return;
-        };
-        pixels.extend_from_slice(line);
-    }
+    let pixels = if stride == row && data.len() >= row * height as usize {
+        data[..row * height as usize].to_vec()
+    } else {
+        let mut pixels = Vec::with_capacity(row * height as usize);
+        for y in 0..height as usize {
+            let Some(line) = data.get(y * stride..y * stride + row) else {
+                return;
+            };
+            pixels.extend_from_slice(line);
+        }
+        pixels
+    };
     shared.publish(super::VideoFrame {
         width,
         height,
