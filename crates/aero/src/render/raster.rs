@@ -2041,7 +2041,7 @@ pub fn rerasterize_images(
     let mut filters: Vec<(u32, Option<Rect>)> = Vec::new();
     let mut filter_rects: Vec<(u32, Rect)> = Vec::new();
     let mut non_local_depth = 0usize;
-    let mut non_local_rects: Vec<Rect> = Vec::new();
+    let mut non_local_rects: Vec<(Rect, f32, f32)> = Vec::new();
     let mut unbounded_transform = false;
     let mut dirty: Vec<(u32, u32, u32, u32)> = Vec::new();
 
@@ -2093,24 +2093,29 @@ pub fn rerasterize_images(
                 } else {
                     non_local_depth += 1;
                     transforms.push(true);
-                    let end = group_end(&list.items, index + 1);
-                    let moving = list.items[index + 1..end].iter().any(|item| {
-                        matches!(
-                            item,
+                    if !is_singular(*matrix) {
+                        let end = group_end(&list.items, index + 1);
+                        let unbounded = list.items[index + 1..end].iter().any(|item| match item {
                             DisplayItem::PushScroll { .. }
-                                | DisplayItem::PushSticky { .. }
-                                | DisplayItem::PushFixed
-                        )
-                    });
-                    if moving {
-                        unbounded_transform = true;
-                    } else if let Some(content) = group_bounds(&list.items, index + 1) {
-                        let m = to_viewport(*matrix, scroll_x, scroll_y);
-                        let bounds = clip.intersect(transform_rect(m, scrolled(&content)));
-                        if bounds.width > 0. && bounds.height > 0. {
-                            non_local_rects.push(bounds);
-                            if !filters.is_empty() {
-                                add_filter_bound(&mut filters, bounds);
+                            | DisplayItem::PushSticky { .. }
+                            | DisplayItem::PushFixed => true,
+                            DisplayItem::PushFilter { filters } => filter_margin(filters) > 0,
+                            _ => false,
+                        });
+                        if unbounded {
+                            unbounded_transform = true;
+                        } else if let Some(content) = group_bounds(&list.items, index + 1) {
+                            let m = to_viewport(*matrix, scroll_x, scroll_y);
+                            let bounds = clip.intersect(transform_rect(m, scrolled(&content)));
+                            if bounds.width > 0. && bounds.height > 0. {
+                                non_local_rects.push((
+                                    bounds,
+                                    content.width.ceil() + 2.,
+                                    content.height.ceil() + 2.,
+                                ));
+                                if !filters.is_empty() {
+                                    add_filter_bound(&mut filters, bounds);
+                                }
                             }
                         }
                     }
@@ -2219,6 +2224,7 @@ pub fn rerasterize_images(
     }
     let full_row = width as usize * 4;
     let dst_pixels: &mut [u8] = image;
+    let mut dirty_plans: Vec<(u32, u32, u32, u32, u32, f32)> = Vec::with_capacity(dirty.len());
     for &(x0, y0, x1, y1) in &dirty {
         let d = Rect {
             x: x0 as f32,
@@ -2244,39 +2250,47 @@ pub fn rerasterize_images(
             width: (px1 - px0) as f32,
             height: (py1 - py0) as f32,
         };
-        if non_local_rects.iter().any(|r| {
-            let i = pd.intersect(*r);
-            i.width > 0. && i.height > 0.
-        }) {
+        let (mut need_w, mut need_h) = (0f32, 0f32);
+        for &(r, tw, th) in &non_local_rects {
+            let i = pd.intersect(r);
+            if i.width > 0. && i.height > 0. {
+                need_w = need_w.max(tw);
+                need_h = need_h.max(th);
+            }
+        }
+        if need_w > (px1 - px0) as f32 || need_h > (py1 - py0) as f32 {
             return false;
         }
+        dirty_plans.push((x0, y0, x1, y1, pad, need_h));
     }
-    for (x0, y0, x1, y1) in dirty {
-        let d = Rect {
-            x: x0 as f32,
-            y: y0 as f32,
-            width: (x1 - x0) as f32,
-            height: (y1 - y0) as f32,
-        };
-        let pad: u32 = filter_rects
-            .iter()
-            .filter(|(_, r)| {
-                let i = d.intersect(*r);
-                i.width > 0. && i.height > 0.
-            })
-            .map(|(m, _)| *m)
-            .sum();
+    for (x0, y0, x1, y1, pad, need_h) in dirty_plans {
         let px0 = x0.saturating_sub(pad);
         let px1 = x1.saturating_add(pad).min(width);
         let pw = px1 - px0;
         let skip_x = (x0 - px0) as usize * 4;
         let copy_row = (x1 - x0) as usize * 4;
         let rh = y1 - y0;
-        let bands = if pw * rh >= 65_536 && rh >= 64 {
+        let mut bands = if pw * rh >= 65_536 && rh >= 64 {
             super::cores().min((rh / 32).max(1) as usize)
         } else {
             1
         };
+        while bands > 1 && need_h > 0. {
+            let band = rh.div_ceil(bands as u32);
+            let smallest = (y0..y1)
+                .step_by(band as usize)
+                .map(|top| {
+                    let rows = band.min(y1 - top);
+                    let (low, high) = padded_band(top, rows, pad, height);
+                    high - low
+                })
+                .min()
+                .unwrap_or(0);
+            if need_h <= smallest as f32 {
+                break;
+            }
+            bands -= 1;
+        }
         let blit = |dst: &mut [u8], top: u32, skip_y: u32, rows: u32, part: &RgbaImage| {
             let part_row = pw as usize * 4;
             let src = part.as_raw();
@@ -2863,7 +2877,7 @@ pub fn rerasterize_diff(
         });
     };
 
-    let mut non_local_rects: Vec<Rect> = Vec::new();
+    let mut non_local_rects: Vec<(Rect, f32, f32)> = Vec::new();
     let mut filter_rects: Vec<(u32, Rect)> = Vec::new();
     let mut unbounded_transform = false;
     let mut scan =
@@ -2967,24 +2981,29 @@ pub fn rerasterize_diff(
                             }
                             non_local_depth += 1;
                             transforms.push(true);
-                            if collect_non_local {
+                            if collect_non_local && !is_singular(*matrix) {
                                 let end = group_end(&list.items, index + 1);
-                                let moving = list.items[index + 1..end].iter().any(|item| {
-                                    matches!(
-                                        item,
-                                        DisplayItem::PushScroll { .. }
-                                            | DisplayItem::PushSticky { .. }
-                                            | DisplayItem::PushFixed
-                                    )
+                                let unbounded = list.items[index + 1..end].iter().any(|item| match item {
+                                    DisplayItem::PushScroll { .. }
+                                    | DisplayItem::PushSticky { .. }
+                                    | DisplayItem::PushFixed => true,
+                                    DisplayItem::PushFilter { filters } => {
+                                        filter_margin(filters) > 0
+                                    }
+                                    _ => false,
                                 });
-                                if moving {
+                                if unbounded {
                                     unbounded_transform = true;
                                 } else if let Some(content) = group_bounds(&list.items, index + 1) {
                                     let m = to_viewport(*matrix, scroll_x, scroll_y);
                                     let bounds =
                                         clip.intersect(transform_rect(m, scrolled(&content)));
                                     if bounds.width > 0. && bounds.height > 0. {
-                                        non_local_rects.push(bounds);
+                                        non_local_rects.push((
+                                            bounds,
+                                            content.width.ceil() + 2.,
+                                            content.height.ceil() + 2.,
+                                        ));
                                         if !filters.is_empty() {
                                             add_filter_bound(&mut filters, bounds);
                                         }
@@ -3160,23 +3179,44 @@ pub fn rerasterize_diff(
         width: (px1 - px0) as f32,
         height: (py1 - py0) as f32,
     };
-    if non_local_rects.iter().any(|r| {
-        let i = pd.intersect(*r);
-        i.width > 0. && i.height > 0.
-    }) {
-        return false;
+    let (mut need_w, mut need_h) = (0f32, 0f32);
+    for &(r, tw, th) in &non_local_rects {
+        let i = pd.intersect(r);
+        if i.width > 0. && i.height > 0. {
+            need_w = need_w.max(tw);
+            need_h = need_h.max(th);
+        }
     }
     let pw = px1 - px0;
+    if need_w > pw as f32 || need_h > (py1 - py0) as f32 {
+        return false;
+    }
     let skip_x = (x0 - px0) as usize * 4;
     let copy_row = (x1 - x0) as usize * 4;
     let rh = y1 - y0;
     let full_row = width as usize * 4;
     let dst_pixels: &mut [u8] = image;
-    let bands = if pw * rh >= 65_536 && rh >= 64 {
+    let mut bands = if pw * rh >= 65_536 && rh >= 64 {
         super::cores().min((rh / 32).max(1) as usize)
     } else {
         1
     };
+    while bands > 1 && need_h > 0. {
+        let band = rh.div_ceil(bands as u32);
+        let smallest = (y0..y1)
+            .step_by(band as usize)
+            .map(|top| {
+                let rows = band.min(y1 - top);
+                let (low, high) = padded_band(top, rows, pad, height);
+                high - low
+            })
+            .min()
+            .unwrap_or(0);
+        if need_h <= smallest as f32 {
+            break;
+        }
+        bands -= 1;
+    }
     let blit = |dst: &mut [u8], top: u32, skip_y: u32, rows: u32, part: &RgbaImage| {
         let part_row = pw as usize * 4;
         let src = part.as_raw();
