@@ -442,65 +442,123 @@ fn legacy_length(value: &str) -> Option<String> {
 }
 
 /// Presentational hints (HTML Standard §15.3) for the supported attributes.
+fn is_hint_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "fill"
+            | "stroke"
+            | "stroke-width"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "width"
+            | "height"
+            | "bgcolor"
+            | "text"
+            | "color"
+            | "face"
+            | "size"
+            | "align"
+            | "cellspacing"
+            | "valign"
+            | "border"
+            | "type"
+            | "nowrap"
+    )
+}
+
+trait HintElement: Copy {
+    fn is_html_ns(&self) -> bool;
+    fn is_svg_ns(&self) -> bool;
+    fn hint_local_name(&self) -> &str;
+    fn hint_attr(&self, name: &str) -> Option<&str>;
+    fn has_relevant_attr(&self) -> bool;
+    fn hint_parent(&self) -> Option<Self>;
+}
+
+impl HintElement for DomElement<'_> {
+    fn is_html_ns(&self) -> bool {
+        self.element().name.ns == html5ever::ns!(html)
+    }
+    fn is_svg_ns(&self) -> bool {
+        self.element().name.ns == html5ever::ns!(svg)
+    }
+    fn hint_local_name(&self) -> &str {
+        self.local_name()
+    }
+    fn hint_attr(&self, name: &str) -> Option<&str> {
+        self.attr(name)
+    }
+    fn has_relevant_attr(&self) -> bool {
+        self.element()
+            .attrs
+            .iter()
+            .any(|attr| attr.name.ns.is_empty() && is_hint_attr(&attr.name.local))
+    }
+    fn hint_parent(&self) -> Option<Self> {
+        self.parent_element()
+    }
+}
+
+impl HintElement for SnapElement<'_, '_> {
+    fn is_html_ns(&self) -> bool {
+        self.node().is_html
+    }
+    fn is_svg_ns(&self) -> bool {
+        self.node().is_svg
+    }
+    fn hint_local_name(&self) -> &str {
+        self.node().local_name
+    }
+    fn hint_attr(&self, name: &str) -> Option<&str> {
+        self.attr(name)
+    }
+    fn has_relevant_attr(&self) -> bool {
+        let (start, end) = self.node().attrs;
+        self.snap.attrs[start as usize..end as usize]
+            .iter()
+            .any(|(name, _)| is_hint_attr(name))
+    }
+    fn hint_parent(&self) -> Option<Self> {
+        self.parent_element()
+    }
+}
+
 pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
+    presentational_hints_of(e)
+}
+
+fn presentational_hints_of<E: HintElement>(e: E) -> PresentationalHints {
     let mut out = Vec::new();
-    let element = e.element();
     // Most elements have none of the attributes below: skip the name tests.
     // Iframes and table cells get hints without attributes of their own.
-    let relevant = element.attrs.iter().any(|attr| {
-        attr.name.ns.is_empty()
-            && matches!(
-                &*attr.name.local,
-                "fill"
-                    | "stroke"
-                    | "stroke-width"
-                    | "fill-opacity"
-                    | "stroke-opacity"
-                    | "width"
-                    | "height"
-                    | "bgcolor"
-                    | "text"
-                    | "color"
-                    | "face"
-                    | "size"
-                    | "align"
-                    | "cellspacing"
-                    | "valign"
-                    | "border"
-                    | "type"
-                    | "nowrap"
-            )
-    });
-    if !relevant
-        && !(element.name.ns == html5ever::ns!(html)
-            && matches!(&*element.name.local, "iframe" | "td" | "th"))
-    {
+    let name = e.hint_local_name();
+    if !e.has_relevant_attr() && !(e.is_html_ns() && matches!(name, "iframe" | "td" | "th")) {
         return out;
     }
-    if element.name.ns == html5ever::ns!(svg) {
+    if e.is_svg_ns() {
         // SVG presentation attributes (SVG 2 §6.6) take part in the cascade like hints.
-        for name in [
+        for attr in [
             "fill",
             "stroke",
             "stroke-width",
             "fill-opacity",
             "stroke-opacity",
         ] {
-            if let Some(v) = e.attr(name) {
+            if let Some(v) = e.hint_attr(attr) {
                 let v = v.trim();
                 // Presentation attributes accept unitless lengths.
-                if name == "stroke-width" && v.parse::<f32>().is_ok() {
-                    hint(&mut out, name, &format!("{v}px"));
+                if attr == "stroke-width" && v.parse::<f32>().is_ok() {
+                    hint(&mut out, attr, &format!("{v}px"));
                 } else {
-                    hint(&mut out, name, v);
+                    hint(&mut out, attr, v);
                 }
             }
         }
-        if e.local_name() == "svg" {
+        if name == "svg" {
             // `width`/`height` on an outer <svg> are presentation hints (SVG 2 §8.2), so they
             // beat `aspect-ratio`. Only plain numbers, `px` and `%` map to CSS lengths.
             for attr in ["width", "height"] {
-                if let Some(v) = e.attr(attr) {
+                if let Some(v) = e.hint_attr(attr) {
                     let v = v.trim();
                     let n = v.strip_suffix("px").or(v.strip_suffix('%')).unwrap_or(v);
                     if n.parse::<f32>().is_ok_and(|n| n >= 0.) {
@@ -516,30 +574,29 @@ pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
         }
         return out;
     }
-    if !e.is_html() {
+    if !e.is_html_ns() {
         return out;
     }
-    let name = e.local_name();
     if matches!(
         name,
         "body" | "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot"
-    ) && let Some(c) = e.attr("bgcolor")
+    ) && let Some(c) = e.hint_attr("bgcolor")
     {
         hint(&mut out, "background-color", &legacy_color(c));
     }
     if name == "body"
-        && let Some(c) = e.attr("text")
+        && let Some(c) = e.hint_attr("text")
     {
         hint(&mut out, "color", &legacy_color(c));
     }
     if name == "font" {
-        if let Some(c) = e.attr("color") {
+        if let Some(c) = e.hint_attr("color") {
             hint(&mut out, "color", &legacy_color(c));
         }
-        if let Some(face) = e.attr("face") {
+        if let Some(face) = e.hint_attr("face") {
             hint(&mut out, "font-family", face);
         }
-        if let Some(size) = e.attr("size") {
+        if let Some(size) = e.hint_attr("size") {
             let s = size.trim();
             let n: i32 = s.trim_start_matches(['+', '-']).parse().unwrap_or(3);
             let n = if s.starts_with('+') {
@@ -564,7 +621,7 @@ pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
     if matches!(
         name,
         "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "caption" | "td" | "th" | "tr"
-    ) && let Some(align) = e.attr("align")
+    ) && let Some(align) = e.hint_attr("align")
     {
         let a = align.trim().to_ascii_lowercase();
         if matches!(a.as_str(), "left" | "right" | "center" | "justify") {
@@ -578,7 +635,7 @@ pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
         "img" | "table" | "td" | "th" | "hr" | "iframe" | "video" | "col"
     ) {
         for attr in ["width", "height"] {
-            if let Some(v) = e.attr(attr).and_then(legacy_length) {
+            if let Some(v) = e.hint_attr(attr).and_then(legacy_length) {
                 hint(&mut out, attr, &v);
             } else if name == "iframe" {
                 // The default object size of replaced elements (300x150),
@@ -592,31 +649,31 @@ pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
         }
     }
     if name == "table"
-        && let Some(spacing) = e.attr("cellspacing").and_then(legacy_length)
+        && let Some(spacing) = e.hint_attr("cellspacing").and_then(legacy_length)
     {
         hint(&mut out, "border-spacing", &spacing);
     }
     if matches!(name, "td" | "th") {
         // Legacy attributes on the enclosing table apply to its cells.
-        let mut ancestor = e.parent_element();
+        let mut ancestor = e.hint_parent();
         while let Some(a) = ancestor {
-            if a.local_name() == "table" {
-                if let Some(padding) = a.attr("cellpadding").and_then(legacy_length) {
+            if a.hint_local_name() == "table" {
+                if let Some(padding) = a.hint_attr("cellpadding").and_then(legacy_length) {
                     hint(&mut out, "padding", &padding);
                 }
-                if a.attr("border").is_some_and(|b| b.trim() != "0") {
+                if a.hint_attr("border").is_some_and(|b| b.trim() != "0") {
                     hint(&mut out, "border", "1px inset gray");
                 }
                 break;
             }
-            ancestor = a.parent_element();
+            ancestor = a.hint_parent();
         }
-        if e.attr("nowrap").is_some() {
+        if e.hint_attr("nowrap").is_some() {
             hint(&mut out, "white-space", "nowrap");
         }
     }
     if matches!(name, "td" | "th" | "tr" | "tbody" | "thead" | "tfoot")
-        && let Some(v) = e.attr("valign")
+        && let Some(v) = e.hint_attr("valign")
     {
         let v = v.trim().to_ascii_lowercase();
         if matches!(v.as_str(), "top" | "middle" | "bottom" | "baseline") {
@@ -624,10 +681,10 @@ pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
         }
     }
     if name == "table" {
-        if let Some(b) = e.attr("border").and_then(legacy_length) {
+        if let Some(b) = e.hint_attr("border").and_then(legacy_length) {
             hint(&mut out, "border", &format!("{b} outset gray"));
         }
-        if e.attr("align")
+        if e.hint_attr("align")
             .is_some_and(|a| a.eq_ignore_ascii_case("center"))
         {
             hint(&mut out, "margin-left", "auto");
@@ -635,7 +692,7 @@ pub fn presentational_hints(e: DomElement<'_>) -> PresentationalHints {
         }
     }
     if matches!(name, "ol" | "ul" | "li")
-        && let Some(t) = e.attr("type")
+        && let Some(t) = e.hint_attr("type")
     {
         let kind = match t.trim() {
             "1" => "decimal",
@@ -710,9 +767,10 @@ struct SnapNode<'a> {
     state: ElementState,
     document_element: bool,
     empty: bool,
+    is_html: bool,
+    is_svg: bool,
     #[cfg(feature = "script")]
     inline: Option<&'a [Declaration]>,
-    hints: PresentationalHints,
     /// `Document::touched` of the element (child list changes and edits of
     /// its character data children stamp it too, `:empty`).
     touched: u64,
@@ -950,10 +1008,15 @@ impl<'a> Snapshot<'a> {
             Default::default()
         };
         let skip = prior.filter(|_| skip);
+        let cap = if skip.is_none() {
+            prior.map_or(256, |p| p.styles.len())
+        } else {
+            256
+        };
         let mut snap = Snapshot {
-            nodes: Vec::new(),
+            nodes: Vec::with_capacity(cap),
             skipped: Vec::new(),
-            attrs: Vec::new(),
+            attrs: Vec::with_capacity(cap * 2),
         };
         // One group per tree: its top-level elements, scope, host index and shadow
         // root. The document tree comes first; hosts queue their shadow trees.
@@ -1053,12 +1116,13 @@ impl<'a> Snapshot<'a> {
                     state,
                     document_element: e.is_document_element(),
                     empty: false,
+                    is_html: element.name.ns == html5ever::ns!(html),
+                    is_svg: element.name.ns == html5ever::ns!(svg),
                     #[cfg(feature = "script")]
                     inline: element
                         .inline_style
                         .as_ref()
                         .map(|block| block.declarations.as_slice()),
-                    hints: presentational_hints(e),
                     touched,
                     before_touched: if prev == NONE {
                         0
@@ -1403,6 +1467,7 @@ fn style_snapshot<'a>(
         false,
     )
     .0
+    .0
 }
 
 /// A cascade's styles, the styles to keep for the next one, and the elements
@@ -1463,6 +1528,9 @@ pub(crate) struct StylePrior {
     /// sizes the layout after the cascade measured (the next cascade's).
     container_sizes: Arc<ContainerSizes>,
     measured: Option<Arc<ContainerSizes>>,
+    /// True if a previous `:has()` skip pass bailed out because an anchor
+    /// matched; avoids repeating wasted double-passes on broad `:has()` rules.
+    skip_has_bailed: bool,
 }
 
 /// Content-box sizes of query containers, as layout measured them.
@@ -1506,7 +1574,7 @@ fn style_snapshot_reusing<'a>(
     prior: Option<&StylePrior>,
     resized: &aero_style::FxHashSet<NodeId>,
     keep: bool,
-) -> Restyled<'a> {
+) -> (Restyled<'a>, bool) {
     // Unchanged subtrees are left out of the snapshot (not with a previous
     // tree: container query passes restyle everything they reach).
     // With `:has()`, subtrees may still be left out when `has_anchors` is
@@ -1514,11 +1582,14 @@ fn style_snapshot_reusing<'a>(
     // or preceding siblings, the skip pass falls back to a full snapshot.
     // (Not when query containers were resized: their subtrees restyle.)
     let skip = previous.is_none()
-        && (!stylist.uses_has() || stylist.has_anchors().is_some())
+        && (!stylist.uses_has()
+            || (stylist.has_anchors().is_some()
+                && !prior.is_some_and(|p| p.skip_has_bailed)))
         && resized.is_empty()
         && std::env::var_os("AERO_NO_STYLE_SKIP").is_none();
-    if skip
-        && let Some(styled) = style_snapshot_pass(
+    let mut has_bailed = false;
+    if skip {
+        match style_snapshot_pass(
             stylist,
             root,
             scopes,
@@ -1528,14 +1599,16 @@ fn style_snapshot_reusing<'a>(
             resized,
             keep,
             true,
-        )
-    {
-        return styled;
+            &mut has_bailed,
+        ) {
+            Some(styled) => return (styled, false),
+            None => {}
+        }
     }
     if skip && prior.is_some() && std::env::var_os("AERO_STYLE_TIMINGS").is_some() {
         eprintln!("style skip pass fell back");
     }
-    style_snapshot_pass(
+    let styled = style_snapshot_pass(
         stylist,
         root,
         scopes,
@@ -1545,8 +1618,10 @@ fn style_snapshot_reusing<'a>(
         resized,
         keep,
         false,
+        &mut false,
     )
-    .expect("a pass without left-out subtrees completes")
+    .expect("a pass without left-out subtrees completes");
+    (styled, has_bailed || prior.is_some_and(|p| p.skip_has_bailed))
 }
 
 /// A prior cascade's styles for `style_snapshot_pass`.
@@ -1631,6 +1706,7 @@ fn style_snapshot_pass<'a>(
     resized: &aero_style::FxHashSet<NodeId>,
     keep: bool,
     skip: bool,
+    has_bailed: &mut bool,
 ) -> Option<Restyled<'a>> {
     // Earlier siblings' attributes and state matter only to `+` and `~` (and
     // to `:has()` when skipping, so a touched element's later siblings stay in
@@ -1644,6 +1720,7 @@ fn style_snapshot_pass<'a>(
     {
         let any_has_changed = snap.mark_has_changes(prior.version, &anchors, stylist.quirks_mode);
         if skip && !snap.skipped.is_empty() && any_has_changed {
+            *has_bailed = true;
             return None;
         }
     }
@@ -1653,7 +1730,7 @@ fn style_snapshot_pass<'a>(
     let snap = snap;
     let previous = previous.map(|tree| snap.snap_tree(tree));
     let first = snap.element(0).expect("the root is snapshotted");
-    let hints = |e: SnapElement<'_, '_>| e.node().hints.clone();
+    let hints = |e: SnapElement<'_, '_>| presentational_hints_of(e);
     let sizes = |e: SnapElement<'_, '_>| container_size(e.node().node);
     let matched_alike = prior.map(|prior| snap.matched_alike(prior.version, siblings));
     let reuse = prior.map(|prior| PriorReuse {
@@ -2020,7 +2097,7 @@ pub(crate) fn style_document_kept<'a>(
         .and_then(|prior| prior.measured.clone())
         .unwrap_or_default();
     let prior_generation = prior.map(|prior| prior.generation);
-    let (tree, kept, unchanged) = style_snapshot_reusing(
+    let ((tree, kept, unchanged), skip_has_bailed) = style_snapshot_reusing(
         &mut stylist,
         root,
         &scopes,
@@ -2058,6 +2135,7 @@ pub(crate) fn style_document_kept<'a>(
         styles,
         container_sizes: container_sizes.clone(),
         measured: None,
+        skip_has_bailed,
     });
     Some((
         StyledDocument {
@@ -2647,7 +2725,7 @@ mod tests {
         let first = snap.element(0).unwrap();
         let sequential = snap.dom_tree(
             &doc,
-            stylist.style_tree(first, |e: SnapElement<'_, '_>| e.node().hints.clone()),
+            stylist.style_tree(first, |e: SnapElement<'_, '_>| presentational_hints_of(e)),
         );
         for tree in [parallel, sequential] {
             assert_eq!(tree.styles.len(), expected.styles.len());
