@@ -46,7 +46,14 @@ impl Download {
 }
 
 impl LoadedDocument {
-    pub fn from_response(mut response: crate::net::Response) -> Result<Self> {
+    pub fn from_response(response: crate::net::Response) -> Result<Self> {
+        Self::from_response_with_fetcher(response, None)
+    }
+
+    pub fn from_response_with_fetcher(
+        mut response: crate::net::Response,
+        fetcher: Option<Arc<crate::net::Fetcher>>,
+    ) -> Result<Self> {
         let header = |name: &str| {
             response
                 .headers
@@ -94,7 +101,44 @@ impl LoadedDocument {
             });
         }
         if let Some(pending) = response.pending.take() {
-            response.body = pending.read()?;
+            if matches!(viewer, None | Some(Viewer::Html))
+                && let Some(fetcher) = fetcher
+                && crate::net::is_network_url(&response.url)
+            {
+                let page_url = response.url.clone();
+                let preloads = crate::preload::Preloads::new(Arc::new({
+                    let page = page_url.clone();
+                    move |u: &str| fetcher.fetch_resource_from(u, Some(&page))
+                }));
+                let mut seen: std::collections::HashSet<String> = Default::default();
+                let mut last_scanned = 0usize;
+                let mut head_done = false;
+                response.body = pending.read_streaming(move |prefix| {
+                    if head_done || prefix.len() > 256 * 1024 {
+                        return;
+                    }
+                    let saw_head_end = prefix
+                        .windows(7)
+                        .any(|w| w.eq_ignore_ascii_case(b"</head>"));
+                    if last_scanned > 0 && !saw_head_end && prefix.len() - last_scanned < 64 * 1024
+                    {
+                        return;
+                    }
+                    last_scanned = prefix.len();
+                    if saw_head_end {
+                        head_done = true;
+                    }
+                    let discovered: Vec<String> = crate::preload::scan(prefix, &page_url)
+                        .into_iter()
+                        .filter(|u| seen.insert(u.clone()))
+                        .collect();
+                    if !discovered.is_empty() {
+                        preloads.start(discovered);
+                    }
+                })?;
+            } else {
+                response.body = pending.read()?;
+            }
         }
         ensure!(
             response.body.len() <= crate::parser::MAX_HTML_BYTES,
@@ -401,7 +445,10 @@ impl NavigationLoader {
     pub fn http(fetcher: Arc<crate::net::Fetcher>) -> Self {
         Self::new(move |url| {
             let request = crate::net::HttpRequest::decode(url);
-            LoadedDocument::from_response(fetcher.navigate(url, request.as_ref())?)
+            LoadedDocument::from_response_with_fetcher(
+                fetcher.navigate(url, request.as_ref())?,
+                Some(Arc::clone(&fetcher)),
+            )
         })
     }
     pub fn new(fetch: impl Fn(&str) -> Result<LoadedDocument> + Send + Sync + 'static) -> Self {

@@ -207,6 +207,47 @@ impl PendingBody {
         }
     }
 
+    /// Reads the body with the same size and timeout limits as [`Self::read`],
+    /// calling `on_chunk` with the accumulated prefix as chunks arrive so
+    /// callers can speculatively preload `<head>` subresources during download.
+    pub fn read_streaming(
+        self,
+        mut on_chunk: impl FnMut(&[u8]) + Send + 'static,
+    ) -> Result<Vec<u8>> {
+        let url = self.url;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("aero-body".into())
+            .spawn(move || {
+                use std::io::Read as _;
+                let mut reader = self.body.into_reader().take(MAX_RESOURCE_BYTES + 1);
+                let mut body = Vec::new();
+                let mut buf = [0u8; 32 * 1024];
+                let res = loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break Ok(body),
+                        Ok(n) => {
+                            body.extend_from_slice(&buf[..n]);
+                            if body.len() as u64 > MAX_RESOURCE_BYTES {
+                                break Err(anyhow::anyhow!(
+                                    "response body exceeds {MAX_RESOURCE_BYTES} byte limit"
+                                ));
+                            }
+                            on_chunk(&body);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => break Err(err.into()),
+                    }
+                };
+                let _ = sender.send(res);
+            })
+            .context("starting a streaming body reader")?;
+        match receiver.recv_timeout(REQUEST_TIMEOUT) {
+            Ok(body) => body.with_context(|| format!("reading {url}")),
+            Err(_) => bail!("reading {url}: timed out"),
+        }
+    }
+
     /// The body as a reader with no size or time limit (a download).
     pub fn into_reader(self) -> impl std::io::Read + Send + 'static {
         self.body.into_reader()
