@@ -853,13 +853,13 @@ impl<'a> Snapshot<'a> {
         let mut visited_sibling = vec![false; n];
         let any_sibling_has = anchors.iter().any(|a| a.looks_at_siblings);
         let mut changed = vec![false; n];
-        // Per element: the anchors whose reach starts there.
-        let mut reaches: Vec<Vec<u32>> = vec![Vec::new(); n];
+        // Per element: the anchors whose reach starts there (sparse; usually empty).
+        let mut reaches: aero_style::FxHashMap<u32, Vec<u32>> = Default::default();
         let check = |i: usize,
                      only_siblings: bool,
                      snap: &Snapshot<'a>,
                      changed: &mut Vec<bool>,
-                     reaches: &mut Vec<Vec<u32>>| {
+                     reaches: &mut aero_style::FxHashMap<u32, Vec<u32>>| {
             let Some(element) = snap.element(i as u32) else {
                 return;
             };
@@ -873,11 +873,11 @@ impl<'a> Snapshot<'a> {
                 changed[i] = true;
                 match anchor.reach {
                     HasReach::Anchor => {}
-                    HasReach::Descendants => reaches[i].push(a as u32),
+                    HasReach::Descendants => reaches.entry(i as u32).or_default().push(a as u32),
                     HasReach::Following => {
                         let mut next = i as u32;
                         while next != NONE {
-                            reaches[next as usize].push(a as u32);
+                            reaches.entry(next).or_default().push(a as u32);
                             next = snap.nodes[next as usize].next;
                         }
                     }
@@ -911,7 +911,7 @@ impl<'a> Snapshot<'a> {
         }
         // The anchors reaching each element: its own and its parent's (parents
         // come before their children in each tree's preorder).
-        if reaches.iter().any(|r| !r.is_empty()) {
+        if !reaches.is_empty() {
             let mut groups: Vec<Vec<u32>> = Vec::new();
             let mut active: Vec<u32> = vec![NONE; n];
             for i in 0..n {
@@ -921,7 +921,7 @@ impl<'a> Snapshot<'a> {
                 } else {
                     NONE
                 };
-                let own = std::mem::take(&mut reaches[i]);
+                let own = reaches.remove(&(i as u32)).unwrap_or_default();
                 let group = match (inherited != NONE, own.is_empty()) {
                     (_, true) => inherited,
                     (false, false) => {
