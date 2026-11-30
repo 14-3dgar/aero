@@ -191,12 +191,14 @@ impl ObservationCache {
             && self.container_rules != Some(document.root)
         {
             let inputs = &view.inputs;
+            let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
             let styled = protocol::prepare_styles(
                 document,
                 inputs.width,
                 inputs.height,
                 view.resource_url(),
                 &inputs.resources,
+                previous,
             )?;
             #[cfg(test)]
             {

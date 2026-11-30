@@ -251,14 +251,17 @@ pub(crate) fn prepare_styles<'a>(
     height: u32,
     url: Option<&str>,
     approved: &[Resource],
+    previous: Option<&KeptLayout>,
 ) -> Result<Option<crate::style::StyledDocument<'a>>> {
     let device = observation_device(width, height)?;
     let mut resources = crate::subresource::Subresources::new(url, approved);
-    Ok(crate::style::style_document_with(
-        doc,
-        device,
-        &mut resources,
-    ))
+    let prior = previous
+        .filter(|kept| kept.inputs.0 == doc.root)
+        .and_then(|kept| kept.styles.as_ref());
+    Ok(
+        crate::style::style_document_kept(doc, device, &mut resources, prior, false)
+            .map(|(styled, _)| styled),
+    )
 }
 
 /// Borrow approved bytes for an observation instead of cloning the resource
