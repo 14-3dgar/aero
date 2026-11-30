@@ -2478,6 +2478,658 @@ pub fn scroll_image(
     true
 }
 
+/// Whether two display items paint identically (ignoring non-painting items
+/// like `HitRegion`, `Anchor`, and `BoxFragment`).
+fn item_paint_eq(old: &DisplayList, a: &DisplayItem, new: &DisplayList, b: &DisplayItem) -> bool {
+    use DisplayItem as D;
+    let img_eq = |i: usize, j: usize| match (old.images.get(i), new.images.get(j)) {
+        (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    };
+    let rect_eq = |r1: &Rect, r2: &Rect| {
+        r1.x.to_bits() == r2.x.to_bits()
+            && r1.y.to_bits() == r2.y.to_bits()
+            && r1.width.to_bits() == r2.width.to_bits()
+            && r1.height.to_bits() == r2.height.to_bits()
+    };
+    let radii_eq = |a: &[(f32, f32); 4], b: &[(f32, f32); 4]| {
+        a.iter()
+            .zip(b)
+            .all(|(x, y)| x.0.to_bits() == y.0.to_bits() && x.1.to_bits() == y.1.to_bits())
+    };
+    match (a, b) {
+        (
+            D::HitRegion { .. } | D::Anchor { .. } | D::BoxFragment { .. },
+            D::HitRegion { .. } | D::Anchor { .. } | D::BoxFragment { .. },
+        ) => true,
+        (D::Rect { rect: r1, color: c1 }, D::Rect { rect: r2, color: c2 }) => {
+            c1 == c2 && rect_eq(r1, r2)
+        }
+        (
+            D::RoundedRect {
+                rect: r1,
+                radii: ra1,
+                color: c1,
+            },
+            D::RoundedRect {
+                rect: r2,
+                radii: ra2,
+                color: c2,
+            },
+        ) => c1 == c2 && rect_eq(r1, r2) && radii_eq(ra1, ra2),
+        (
+            D::Text {
+                x: x1,
+                baseline: b1,
+                text: t1,
+                size: s1,
+                face: f1,
+                color: c1,
+                letter_spacing: l1,
+                ..
+            },
+            D::Text {
+                x: x2,
+                baseline: b2,
+                text: t2,
+                size: s2,
+                face: f2,
+                color: c2,
+                letter_spacing: l2,
+                ..
+            },
+        ) => {
+            c1 == c2
+                && x1.to_bits() == x2.to_bits()
+                && b1.to_bits() == b2.to_bits()
+                && s1.to_bits() == s2.to_bits()
+                && l1.to_bits() == l2.to_bits()
+                && f1 == f2
+                && (std::sync::Arc::ptr_eq(t1, t2) || t1 == t2)
+        }
+        (D::Image { rect: r1, image: i1 }, D::Image { rect: r2, image: i2 }) => {
+            rect_eq(r1, r2) && img_eq(*i1, *i2)
+        }
+        (
+            D::BackgroundImage {
+                rect: r1,
+                radii: ra1,
+                image: i1,
+                origin: o1,
+                tile: t1,
+                repeat: rep1,
+            },
+            D::BackgroundImage {
+                rect: r2,
+                radii: ra2,
+                image: i2,
+                origin: o2,
+                tile: t2,
+                repeat: rep2,
+            },
+        ) => {
+            rep1 == rep2
+                && rect_eq(r1, r2)
+                && radii_eq(ra1, ra2)
+                && o1.0.to_bits() == o2.0.to_bits()
+                && o1.1.to_bits() == o2.1.to_bits()
+                && t1.0.to_bits() == t2.0.to_bits()
+                && t1.1.to_bits() == t2.1.to_bits()
+                && img_eq(*i1, *i2)
+        }
+        (
+            D::MaskedColor {
+                rect: r1,
+                image: i1,
+                origin: o1,
+                tile: t1,
+                repeat: rep1,
+                color: c1,
+            },
+            D::MaskedColor {
+                rect: r2,
+                image: i2,
+                origin: o2,
+                tile: t2,
+                repeat: rep2,
+                color: c2,
+            },
+        ) => {
+            c1 == c2
+                && rep1 == rep2
+                && rect_eq(r1, r2)
+                && o1.0.to_bits() == o2.0.to_bits()
+                && o1.1.to_bits() == o2.1.to_bits()
+                && t1.0.to_bits() == t2.0.to_bits()
+                && t1.1.to_bits() == t2.1.to_bits()
+                && img_eq(*i1, *i2)
+        }
+        (D::PushClip { rect: r1 }, D::PushClip { rect: r2 }) => rect_eq(r1, r2),
+        (D::PopClip, D::PopClip)
+        | (D::PopOpacity, D::PopOpacity)
+        | (D::PopTransform, D::PopTransform)
+        | (D::PopFilter, D::PopFilter)
+        | (D::PopSticky, D::PopSticky)
+        | (D::PushFixed, D::PushFixed)
+        | (D::PopScroll, D::PopScroll) => true,
+        (D::PushOpacity { opacity: o1 }, D::PushOpacity { opacity: o2 }) => {
+            o1.to_bits() == o2.to_bits()
+        }
+        (D::PushTransform { matrix: m1 }, D::PushTransform { matrix: m2 }) => {
+            m1.iter().zip(m2).all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        (D::PushScroll { node: n1 }, D::PushScroll { node: n2 }) => n1 == n2,
+        (
+            D::RoundedBorder {
+                outer: o1,
+                outer_radii: or1,
+                inner: i1,
+                inner_radii: ir1,
+                color: c1,
+            },
+            D::RoundedBorder {
+                outer: o2,
+                outer_radii: or2,
+                inner: i2,
+                inner_radii: ir2,
+                color: c2,
+            },
+        ) => {
+            c1 == c2
+                && rect_eq(o1, o2)
+                && rect_eq(i1, i2)
+                && radii_eq(or1, or2)
+                && radii_eq(ir1, ir2)
+        }
+        (
+            D::Quad {
+                rect: r1,
+                points: p1,
+                color: c1,
+            },
+            D::Quad {
+                rect: r2,
+                points: p2,
+                color: c2,
+            },
+        ) => {
+            c1 == c2
+                && rect_eq(r1, r2)
+                && p1
+                    .iter()
+                    .zip(p2)
+                    .all(|(x, y)| x.0.to_bits() == y.0.to_bits() && x.1.to_bits() == y.1.to_bits())
+        }
+        (
+            D::BoxShadow {
+                rect: r1,
+                radii: ra1,
+                offset: o1,
+                blur: b1,
+                spread: s1,
+                color: c1,
+                inset: i1,
+            },
+            D::BoxShadow {
+                rect: r2,
+                radii: ra2,
+                offset: o2,
+                blur: b2,
+                spread: s2,
+                color: c2,
+                inset: i2,
+            },
+        ) => {
+            c1 == c2
+                && i1 == i2
+                && rect_eq(r1, r2)
+                && radii_eq(ra1, ra2)
+                && o1.0.to_bits() == o2.0.to_bits()
+                && o1.1.to_bits() == o2.1.to_bits()
+                && b1.to_bits() == b2.to_bits()
+                && s1.to_bits() == s2.to_bits()
+        }
+        (
+            D::LinearGradient {
+                rect: r1,
+                radii: ra1,
+                direction: d1,
+                stops: s1,
+                repeating: rep1,
+            },
+            D::LinearGradient {
+                rect: r2,
+                radii: ra2,
+                direction: d2,
+                stops: s2,
+                repeating: rep2,
+            },
+        ) => {
+            rep1 == rep2
+                && rect_eq(r1, r2)
+                && radii_eq(ra1, ra2)
+                && d1.0.to_bits() == d2.0.to_bits()
+                && d1.1.to_bits() == d2.1.to_bits()
+                && s1.len() == s2.len()
+                && s1
+                    .iter()
+                    .zip(s2)
+                    .all(|(x, y)| x.0.to_bits() == y.0.to_bits() && x.1 == y.1)
+        }
+        _ => false,
+    }
+}
+
+/// Updates `image` (a raster of `old` at `page_scroll` and `offsets`) to match
+/// `new` by re-rasterizing only the bounding box of display items that changed
+/// between `old` and `new`. Returns `false` if a full raster is needed.
+pub fn rerasterize_diff(
+    old: &DisplayList,
+    new: &DisplayList,
+    image: &mut RgbaImage,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+) -> bool {
+    let (width, height) = image.dimensions();
+    if width != new.width || old.width != new.width || height == 0 {
+        return false;
+    }
+    let old_len = old.items.len();
+    let new_len = new.items.len();
+    let min_len = old_len.min(new_len);
+    let mut prefix = 0usize;
+    while prefix < min_len && item_paint_eq(old, &old.items[prefix], new, &new.items[prefix]) {
+        prefix += 1;
+    }
+    if prefix == old_len && prefix == new_len {
+        return true;
+    }
+    let max_suffix = min_len - prefix;
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && item_paint_eq(
+            old,
+            &old.items[old_len - 1 - suffix],
+            new,
+            &new.items[new_len - 1 - suffix],
+        )
+    {
+        suffix += 1;
+    }
+    let old_end = old_len - suffix;
+    let new_end = new_len - suffix;
+
+    let viewport = Rect {
+        x: 0.,
+        y: 0.,
+        width: width as f32,
+        height: height as f32,
+    };
+    let mut dirty: Option<Rect> = None;
+    let union_rect = |acc: &mut Option<Rect>, r: Rect| {
+        if r.width <= 0. || r.height <= 0. {
+            return;
+        }
+        *acc = Some(match *acc {
+            Some(b) => Rect {
+                x: b.x.min(r.x),
+                y: b.y.min(r.y),
+                width: (b.x + b.width).max(r.x + r.width) - b.x.min(r.x),
+                height: (b.y + b.height).max(r.y + r.height) - b.y.min(r.y),
+            },
+            None => r,
+        });
+    };
+
+    let mut non_local_rects: Vec<Rect> = Vec::new();
+    let mut filter_rects: Vec<(u32, Rect)> = Vec::new();
+    let mut unbounded_transform = false;
+    let mut scan =
+        |list: &DisplayList, range: std::ops::Range<usize>, collect_non_local: bool| -> bool {
+            let mut clips = vec![viewport];
+            let mut shifts = Shifts::new(page_scroll);
+            let mut transforms: Vec<bool> = Vec::new();
+            let mut filters: Vec<(u32, Option<Rect>)> = Vec::new();
+            let mut non_local_depth = 0usize;
+            let mut range_clip_delta = 0i32;
+            let mut range_shift_delta = 0i32;
+            let mut range_layer_delta = 0i32;
+            let add_filter_bound = |filters: &mut [(u32, Option<Rect>)], r: Rect| {
+                if r.width <= 0. || r.height <= 0. {
+                    return;
+                }
+                for (margin, bounds) in filters.iter_mut() {
+                    if *margin == 0 {
+                        continue;
+                    }
+                    union_rect(bounds, r);
+                }
+            };
+            for (index, item) in list.items.iter().enumerate() {
+                let in_range = range.contains(&index);
+                let clip = *clips.last().expect("clip stack never empties");
+                let (scroll_x, scroll_y) = shifts.scroll();
+                let scrolled = |r: &Rect| Rect {
+                    x: r.x - scroll_x,
+                    y: r.y - scroll_y,
+                    ..*r
+                };
+                match item {
+                    DisplayItem::PushSticky { sticky, container } => {
+                        shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32));
+                        if in_range {
+                            range_shift_delta += 1;
+                        }
+                    }
+                    DisplayItem::PushFixed => {
+                        shifts.push((0., page_scroll));
+                        if in_range {
+                            range_shift_delta += 1;
+                        }
+                    }
+                    DisplayItem::PushScroll { node } => {
+                        shifts.push_scroll(*node, offsets);
+                        if in_range {
+                            range_shift_delta += 1;
+                        }
+                    }
+                    DisplayItem::PopSticky | DisplayItem::PopScroll => {
+                        shifts.pop();
+                        if in_range {
+                            range_shift_delta -= 1;
+                            if range_shift_delta < 0 {
+                                return false;
+                            }
+                        }
+                    }
+                    DisplayItem::PushClip { rect } => {
+                        clips.push(clip.intersect(scrolled(rect)));
+                        if in_range {
+                            range_clip_delta += 1;
+                        }
+                    }
+                    DisplayItem::PopClip => {
+                        if clips.len() > 1 {
+                            clips.pop();
+                        }
+                        if in_range {
+                            range_clip_delta -= 1;
+                            if range_clip_delta < 0 {
+                                return false;
+                            }
+                        }
+                    }
+                    DisplayItem::PushOpacity { .. } => {
+                        if in_range {
+                            range_layer_delta += 1;
+                        }
+                    }
+                    DisplayItem::PopOpacity => {
+                        if in_range {
+                            range_layer_delta -= 1;
+                            if range_layer_delta < 0 {
+                                return false;
+                            }
+                        }
+                    }
+                    DisplayItem::PushTransform { matrix } => {
+                        if let Some((tx, ty)) = is_translation(*matrix) {
+                            shifts.push((-tx, -ty));
+                            transforms.push(false);
+                            if in_range {
+                                range_shift_delta += 1;
+                            }
+                        } else {
+                            if in_range {
+                                return false;
+                            }
+                            non_local_depth += 1;
+                            transforms.push(true);
+                            if collect_non_local {
+                                let end = group_end(&list.items, index + 1);
+                                let moving = list.items[index + 1..end].iter().any(|item| {
+                                    matches!(
+                                        item,
+                                        DisplayItem::PushScroll { .. }
+                                            | DisplayItem::PushSticky { .. }
+                                            | DisplayItem::PushFixed
+                                    )
+                                });
+                                if moving {
+                                    unbounded_transform = true;
+                                } else if let Some(content) = group_bounds(&list.items, index + 1) {
+                                    let m = to_viewport(*matrix, scroll_x, scroll_y);
+                                    let bounds =
+                                        clip.intersect(transform_rect(m, scrolled(&content)));
+                                    if bounds.width > 0. && bounds.height > 0. {
+                                        non_local_rects.push(bounds);
+                                        if !filters.is_empty() {
+                                            add_filter_bound(&mut filters, bounds);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DisplayItem::PopTransform => {
+                        if transforms.pop() == Some(true) {
+                            if in_range {
+                                return false;
+                            }
+                            non_local_depth = non_local_depth.saturating_sub(1);
+                        } else {
+                            shifts.pop();
+                            if in_range {
+                                range_shift_delta -= 1;
+                                if range_shift_delta < 0 {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    DisplayItem::PushFilter { filters: ops } => {
+                        let margin = filter_margin(ops) as u32;
+                        if in_range {
+                            if margin > 0 {
+                                return false;
+                            }
+                            range_layer_delta += 1;
+                        }
+                        filters.push((margin, None));
+                        if margin > 0 {
+                            non_local_depth += 1;
+                        }
+                    }
+                    DisplayItem::PopFilter => {
+                        if let Some((margin, bounds)) = filters.pop() {
+                            if in_range {
+                                if margin > 0 {
+                                    return false;
+                                }
+                                range_layer_delta -= 1;
+                                if range_layer_delta < 0 {
+                                    return false;
+                                }
+                            }
+                            if margin > 0 {
+                                non_local_depth = non_local_depth.saturating_sub(1);
+                                if collect_non_local
+                                    && let Some(b) = bounds
+                                {
+                                    let m = margin as f32;
+                                    filter_rects.push((
+                                        margin,
+                                        Rect {
+                                            x: b.x - m,
+                                            y: b.y - m,
+                                            width: b.width + 2. * m,
+                                            height: b.height + 2. * m,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    DisplayItem::HitRegion { .. }
+                    | DisplayItem::Anchor { .. }
+                    | DisplayItem::BoxFragment { .. } => {}
+                    _ => {
+                        if in_range && non_local_depth > 0 {
+                            return false;
+                        }
+                        if !in_range && (!collect_non_local || filters.is_empty()) {
+                            continue;
+                        }
+                        if clip.width <= 0. || clip.height <= 0. {
+                            continue;
+                        }
+                        let bounds = match item {
+                            DisplayItem::Rect { rect: r, .. }
+                            | DisplayItem::RoundedRect { rect: r, .. }
+                            | DisplayItem::Quad { rect: r, .. }
+                            | DisplayItem::RoundedBorder { outer: r, .. }
+                            | DisplayItem::MaskedColor { rect: r, .. }
+                            | DisplayItem::BackgroundImage { rect: r, .. }
+                            | DisplayItem::Image { rect: r, .. }
+                            | DisplayItem::LinearGradient { rect: r, .. } => {
+                                Some(clip.intersect(scrolled(r)))
+                            }
+                            DisplayItem::BoxShadow {
+                                rect: r,
+                                offset,
+                                blur,
+                                spread,
+                                ..
+                            } => {
+                                let reach = blur.abs() * 2. + spread.abs();
+                                let s = Rect {
+                                    x: r.x + offset.0 - reach,
+                                    y: r.y + offset.1 - reach,
+                                    width: r.width + reach * 2.,
+                                    height: r.height + reach * 2.,
+                                };
+                                Some(clip.intersect(scrolled(&s)))
+                            }
+                            DisplayItem::Text {
+                                x,
+                                baseline,
+                                text,
+                                size,
+                                ..
+                            } => {
+                                let r = Rect {
+                                    x: *x,
+                                    y: baseline - size,
+                                    width: text.len() as f32 * size * 0.8 + size,
+                                    height: size * 2.,
+                                };
+                                Some(clip.intersect(scrolled(&r)))
+                            }
+                            _ => None,
+                        };
+                        if let Some(b) = bounds {
+                            if in_range {
+                                union_rect(&mut dirty, b);
+                            }
+                            if collect_non_local && !filters.is_empty() {
+                                add_filter_bound(&mut filters, b);
+                            }
+                        }
+                    }
+                }
+            }
+            range_clip_delta == 0 && range_shift_delta == 0 && range_layer_delta == 0
+        };
+
+    if !scan(old, prefix..old_end, false) || !scan(new, prefix..new_end, true) {
+        return false;
+    }
+    let Some(d) = dirty else {
+        return true;
+    };
+    let x0 = d.x.floor().clamp(0., width as f32) as u32;
+    let y0 = d.y.floor().clamp(0., height as f32) as u32;
+    let x1 = (d.x + d.width).ceil().clamp(0., width as f32) as u32;
+    let y1 = (d.y + d.height).ceil().clamp(0., height as f32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return true;
+    }
+    if (x1 - x0) as u64 * (y1 - y0) as u64 >= (width as u64 * height as u64) * 2 / 3 {
+        return false;
+    }
+    if unbounded_transform {
+        return false;
+    }
+    let pad: u32 = filter_rects
+        .iter()
+        .filter(|(_, r)| {
+            let i = d.intersect(*r);
+            i.width > 0. && i.height > 0.
+        })
+        .map(|(m, _)| *m)
+        .sum();
+    let px0 = x0.saturating_sub(pad);
+    let py0 = y0.saturating_sub(pad);
+    let px1 = x1.saturating_add(pad).min(width);
+    let py1 = y1.saturating_add(pad).min(height);
+    let pd = Rect {
+        x: px0 as f32,
+        y: py0 as f32,
+        width: (px1 - px0) as f32,
+        height: (py1 - py0) as f32,
+    };
+    if non_local_rects.iter().any(|r| {
+        let i = pd.intersect(*r);
+        i.width > 0. && i.height > 0.
+    }) {
+        return false;
+    }
+    let pw = px1 - px0;
+    let skip_x = (x0 - px0) as usize * 4;
+    let copy_row = (x1 - x0) as usize * 4;
+    let rh = y1 - y0;
+    let full_row = width as usize * 4;
+    let dst_pixels: &mut [u8] = image;
+    let bands = if pw * rh >= 65_536 && rh >= 64 {
+        super::cores().min((rh / 32).max(1) as usize)
+    } else {
+        1
+    };
+    let blit = |dst: &mut [u8], top: u32, skip_y: u32, rows: u32, part: &RgbaImage| {
+        let part_row = pw as usize * 4;
+        let src = part.as_raw();
+        for r in 0..rows as usize {
+            let dst_off = (top as usize + r) * full_row + x0 as usize * 4;
+            let src_off = (skip_y as usize + r) * part_row + skip_x;
+            dst[dst_off..dst_off + copy_row]
+                .copy_from_slice(&src[src_off..src_off + copy_row]);
+        }
+    };
+    if bands <= 1 {
+        let (low, high) = padded_band(y0, rh, pad, height);
+        let part = rasterize_rect(new, height, page_scroll, offsets, px0, low, pw, high - low);
+        blit(dst_pixels, y0, y0 - low, rh, &part);
+    } else {
+        let band = rh.div_ceil(bands as u32);
+        let tops: Vec<u32> = (y0..y1).step_by(band as usize).collect();
+        let parts = super::parallel_map(&tops, |&top| {
+            let rows = band.min(y1 - top);
+            let (low, high) = padded_band(top, rows, pad, height);
+            (
+                top,
+                top - low,
+                rows,
+                rasterize_rect(new, height, page_scroll, offsets, px0, low, pw, high - low),
+            )
+        });
+        for (top, skip_y, rows, part) in parts {
+            blit(dst_pixels, top, skip_y, rows, &part);
+        }
+    }
+    true
+}
+
 /// Rasterizes the rows `[top, top + rows)` of the viewport (`height` tall).
 fn rasterize_band(
     list: &DisplayList,
@@ -3430,5 +4082,78 @@ mod tests {
         assert!(scroll_image(&dl, &mut img, 40., 15., &offsets));
         let full_up = rasterize_scrolled(&dl, 160, 15., &offsets).unwrap();
         assert_eq!(img.as_raw(), full_up.as_raw());
+    }
+
+    #[test]
+    fn rerasterize_diff_updates_only_changed_items() {
+        let old = DisplayList {
+            items: vec![
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 200.,
+                        height: 160.,
+                    },
+                    color: [240, 240, 240, 255],
+                },
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 20.,
+                        y: 20.,
+                        width: 40.,
+                        height: 24.,
+                    },
+                    color: [180, 180, 180, 255],
+                },
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 120.,
+                        y: 100.,
+                        width: 50.,
+                        height: 30.,
+                    },
+                    color: [60, 90, 200, 255],
+                },
+            ],
+            boxes: Vec::new(),
+            content_height: 160.,
+            width: 200,
+            images: Vec::new(),
+        };
+        let mut new = DisplayList {
+            items: old.items.clone(),
+            boxes: Vec::new(),
+            content_height: old.content_height,
+            width: old.width,
+            images: old.images.clone(),
+        };
+        // Hover highlight on the button + a popup menu appearing.
+        new.items[1] = DisplayItem::Rect {
+            rect: Rect {
+                x: 20.,
+                y: 20.,
+                width: 40.,
+                height: 24.,
+            },
+            color: [100, 150, 250, 255],
+        };
+        new.items.insert(
+            2,
+            DisplayItem::Rect {
+                rect: Rect {
+                    x: 20.,
+                    y: 44.,
+                    width: 60.,
+                    height: 50.,
+                },
+                color: [255, 255, 255, 255],
+            },
+        );
+        let offsets = ScrollOffsets::default();
+        let mut img = rasterize_scrolled(&old, 160, 0., &offsets).unwrap();
+        assert!(rerasterize_diff(&old, &new, &mut img, 0., &offsets));
+        let full = rasterize_scrolled(&new, 160, 0., &offsets).unwrap();
+        assert_eq!(img.as_raw(), full.as_raw());
     }
 }

@@ -716,13 +716,35 @@ fn raster_job(
     let start = std::time::Instant::now();
     let job = match job {
         Job::Full(job) => {
-            let image = crate::render::rasterize_scrolled(
-                &job.list,
-                job.viewport.height,
-                job.viewport.scroll_y,
-                &job.offsets,
-            )?;
-            *last = Some((job, image));
+            let updated = if let Some((old, image)) = last.as_mut()
+                && old.viewport.width == job.viewport.width
+                && old.viewport.height == job.viewport.height
+                && old.viewport.scroll_y.to_bits() == job.viewport.scroll_y.to_bits()
+                && old.offsets == job.offsets
+            {
+                crate::render::rerasterize_diff(
+                    &old.list,
+                    &job.list,
+                    image,
+                    job.viewport.scroll_y,
+                    &job.offsets,
+                )
+            } else {
+                false
+            };
+            if updated {
+                if let Some((old, _)) = last.as_mut() {
+                    *old = job;
+                }
+            } else {
+                let image = crate::render::rasterize_scrolled(
+                    &job.list,
+                    job.viewport.height,
+                    job.viewport.scroll_y,
+                    &job.offsets,
+                )?;
+                *last = Some((job, image));
+            }
             last.as_ref().expect("just stored")
         }
         Job::Pictures { frame_id, revision } => {
