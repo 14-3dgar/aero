@@ -96,6 +96,7 @@ impl Document {
         let images = &mut self.script_state.detached_images;
         if !images.contains(&node) {
             images.push(node);
+            self.touch_images();
         }
     }
 
@@ -106,9 +107,13 @@ impl Document {
 
     /// Stops loading a disconnected img element (its load settled).
     pub(crate) fn forget_detached_image(&mut self, node: NodeId) {
+        let before = self.script_state.detached_images.len();
         self.script_state
             .detached_images
             .retain(|&image| image != node);
+        if self.script_state.detached_images.len() != before {
+            self.touch_images();
+        }
     }
 
     /// Records a `src` or `srcdoc` change of an iframe element.

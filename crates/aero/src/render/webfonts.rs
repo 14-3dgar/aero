@@ -12,22 +12,23 @@ pub fn load_web_fonts(
     resources: &mut Subresources<'_>,
 ) {
     // (family, weight, italic) combinations in use; only their best-matching faces are fetched.
-    let mut used: HashSet<(String, u16, bool)> = HashSet::new();
+    let mut raw_used: aero_style::FxHashSet<(&str, u16, bool)> = Default::default();
     for style in styled
         .tree
         .styles
         .values()
         .chain(styled.tree.pseudo_styles.values())
     {
+        let italic = style.font_style != aero_style::FontStyle::Normal;
         for family in style.font_family.iter() {
             if let FontFamily::Named(name) = family {
-                used.insert((
-                    name.to_ascii_lowercase(),
-                    style.font_weight,
-                    style.font_style != aero_style::FontStyle::Normal,
-                ));
+                raw_used.insert((name.as_ref(), style.font_weight, italic));
             }
         }
+    }
+    let mut used: HashSet<(String, u16, bool)> = HashSet::with_capacity(raw_used.len());
+    for (name, weight, italic) in raw_used {
+        used.insert((name.to_ascii_lowercase(), weight, italic));
     }
     let score = |rule: &aero_style::stylesheet::FontFaceRule, weight: u16, italic: bool| -> u32 {
         let distance = if weight < rule.weight.0 {

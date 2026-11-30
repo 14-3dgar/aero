@@ -187,6 +187,14 @@ impl ImageCache {
         self.by_node.get(&node)
     }
 
+    pub(crate) fn seed_urls(&mut self, urls: &HashMap<String, Arc<ImageData>>) {
+        self.by_url.clone_from(urls);
+    }
+
+    pub(crate) fn clone_urls(&self) -> HashMap<String, Arc<ImageData>> {
+        self.by_url.clone()
+    }
+
     pub fn css(&self, url: &str) -> Option<&Arc<ImageData>> {
         self.by_url.get(url)
     }
@@ -206,6 +214,12 @@ pub fn load_css_images(
     let mut urls: Vec<String> = Vec::new();
     let mut bytes = Vec::new();
     for style in styles {
+        if style.background_image.is_empty()
+            && style.mask_image.is_empty()
+            && style.list_style_image.is_none()
+        {
+            continue;
+        }
         for image in style
             .background_image
             .iter()
@@ -359,6 +373,57 @@ fn load_all_cached(inputs: &[&[u8]]) -> Vec<Option<Arc<ImageData>>> {
     });
     decode_in_background(fresh);
     results
+}
+
+/// Kept document image lookup results for incremental layouts.
+pub(crate) struct DocImagesMemo {
+    image_epoch: u64,
+    viewport_width: u32,
+    had_missing: bool,
+    by_node: HashMap<NodeId, Arc<ImageData>>,
+    broken: Vec<NodeId>,
+}
+
+/// `load_document_images_for` reusing `prior` when image-bearing DOM nodes and
+/// relevant resources have not changed.
+pub(crate) fn load_document_images_kept(
+    doc: &Document,
+    resources: &mut Subresources<'_>,
+    viewport_width: f32,
+    prior: Option<&DocImagesMemo>,
+    keep: bool,
+) -> (ImageCache, Option<DocImagesMemo>) {
+    let image_epoch = doc.image_epoch();
+    let width_bits = viewport_width.to_bits();
+    if keep
+        && let Some(prior) = prior
+        && prior.image_epoch == image_epoch
+        && prior.viewport_width == width_bits
+        && !prior.had_missing
+    {
+        let mut cache = ImageCache::default();
+        cache.by_node.clone_from(&prior.by_node);
+        cache.broken.clone_from(&prior.broken);
+        let memo = DocImagesMemo {
+            image_epoch,
+            viewport_width: width_bits,
+            had_missing: prior.had_missing,
+            by_node: prior.by_node.clone(),
+            broken: prior.broken.clone(),
+        };
+        return (cache, Some(memo));
+    }
+    let missing_before = resources.missing_len();
+    let cache = load_document_images_for(doc, resources, viewport_width);
+    let had_missing = resources.missing_len() > missing_before;
+    let memo = keep.then(|| DocImagesMemo {
+        image_epoch,
+        viewport_width: width_bits,
+        had_missing,
+        by_node: cache.by_node.clone(),
+        broken: cache.broken.clone(),
+    });
+    (cache, memo)
 }
 
 /// Loads document images for a 1280px-wide viewport; see [`load_document_images_for`].
@@ -887,6 +952,10 @@ pub(crate) struct SvgMemo {
     version: u64,
     /// The render generation of the cascade the memo was built after.
     generation: u32,
+    /// Document `svg_epoch` when `svg_nodes` was collected.
+    svg_epoch: u64,
+    /// All connected inline `<svg>` elements in the document.
+    svg_nodes: Vec<NodeId>,
     /// Every inline SVG got an entry (sprite users never do).
     complete: bool,
     entries: HashMap<NodeId, (SubtreeStyles, SvgImage)>,
@@ -903,9 +972,15 @@ pub(crate) fn load_inline_svgs_kept(
     prior: Option<&SvgMemo>,
 ) -> SvgMemo {
     use crate::dom::NodeKind;
+    let svg_epoch = doc.svg_epoch();
+    let reuse_nodes = prior.filter(|p| p.svg_epoch == svg_epoch);
     let mut memo = SvgMemo {
         version: doc.version(),
         generation: styled.generation,
+        svg_epoch,
+        svg_nodes: reuse_nodes
+            .map(|p| p.svg_nodes.clone())
+            .unwrap_or_default(),
         complete: true,
         entries: HashMap::default(),
     };
@@ -916,19 +991,26 @@ pub(crate) fn load_inline_svgs_kept(
     let pruned =
         prior.filter(|prior| prior.complete && styled.prior_generation == Some(prior.generation));
     let mut by_id: Option<HashMap<String, NodeId>> = None;
-    let mut pending = vec![doc.root];
+    let mut pending = match reuse_nodes {
+        Some(p) => p.svg_nodes.clone(),
+        None => vec![doc.root],
+    };
     while let Some(id) = pending.pop() {
         if pruned.is_some() && styled.unchanged.contains(id) {
             continue;
         }
-        if let Some(root) = doc.shadow_root(id) {
+        if reuse_nodes.is_none()
+            && let Some(root) = doc.shadow_root(id)
+        {
             pending.push(root);
         }
         let Some(e) = DomElement::new(doc, id) else {
-            let mut child = doc.node(id).last_child;
-            while let Some(c) = child {
-                pending.push(c);
-                child = doc.node(c).previous_sibling;
+            if reuse_nodes.is_none() {
+                let mut child = doc.node(id).last_child;
+                while let Some(c) = child {
+                    pending.push(c);
+                    child = doc.node(c).previous_sibling;
+                }
             }
             continue;
         };
@@ -937,15 +1019,18 @@ pub(crate) fn load_inline_svgs_kept(
         };
         if &*element.name.ns == SVG_NS {
             if &*element.name.local == "svg" {
+                if reuse_nodes.is_none() {
+                    memo.svg_nodes.push(id);
+                }
                 // Sprite references (`<use href="#icon">`) to elements outside this subtree.
                 let mut defs = String::new();
                 let mut stack = vec![id];
-                let mut inside = aero_style::FxHashSet::default();
+                let mut inside_nodes: Vec<NodeId> = Vec::new();
                 let mut wanted = Vec::new();
                 let mut touched = 0;
                 let mut styles: Vec<&Arc<aero_style::ComputedStyle>> = Vec::new();
                 while let Some(n) = stack.pop() {
-                    inside.insert(n);
+                    inside_nodes.push(n);
                     touched = touched.max(doc.touched(n));
                     if let Some(el) = DomElement::new(doc, n) {
                         if let Some(style) = styled.tree.styles.get(&el) {
@@ -992,6 +1077,7 @@ pub(crate) fn load_inline_svgs_kept(
                 }
                 let wanted_none = wanted.is_empty();
                 if !wanted.is_empty() {
+                    let inside: aero_style::FxHashSet<NodeId> = inside_nodes.into_iter().collect();
                     let index = by_id.get_or_insert_with(|| ids(doc));
                     for target in wanted {
                         if let Some(&node) = index.get(&target)
@@ -1075,6 +1161,9 @@ pub(crate) fn load_inline_svgs_kept(
     if let Some(prior) = pruned {
         for (&id, entry) in &prior.entries {
             if styled.unchanged.contains(id) && doc.get(id).is_some() {
+                if reuse_nodes.is_none() {
+                    memo.svg_nodes.push(id);
+                }
                 cache.svgs.insert(id, entry.1.clone());
                 memo.entries.insert(id, entry.clone());
             }

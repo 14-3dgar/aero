@@ -1023,7 +1023,9 @@ pub use images::{
     ImageCache, ImageLoad, decode as decode_image, image_load, load_css_images,
     load_document_images, load_document_images_for, load_inline_svgs,
 };
-pub(crate) use images::{ImageData, SvgMemo, load_inline_svgs_kept};
+pub(crate) use images::{
+    DocImagesMemo, ImageData, SvgMemo, load_document_images_kept, load_inline_svgs_kept,
+};
 mod geometry;
 pub use geometry::{BoxFragment, BoxMetrics, BoxPseudo};
 pub(crate) use layout::{LayoutMemo, layout_document_memo};

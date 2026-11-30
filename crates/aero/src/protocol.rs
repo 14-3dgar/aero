@@ -283,6 +283,8 @@ pub(crate) struct KeptLayout {
     memo: Option<std::sync::Arc<render::LayoutMemo>>,
     /// The cascade's styles (`None` when they may not be reused).
     styles: Option<crate::style::StylePrior>,
+    doc_images: Option<render::DocImagesMemo>,
+    css_images: Option<(u64, aero_style::FxHashMap<String, std::sync::Arc<render::ImageData>>)>,
     svgs: Option<render::SvgMemo>,
     /// (document root, width, height, resource generation, web face generation).
     inputs: (crate::dom::NodeId, u32, u32, u64, u64),
@@ -330,15 +332,31 @@ pub(crate) fn prepare_layout_kept<'a>(
     let container_rules = styled
         .as_ref()
         .is_some_and(|styled| styled.has_container_rules);
-    let mut images = render::load_document_images_for(doc, &mut resources, width as f32);
+    let prior_kept = keep
+        .and_then(|(kept, _)| kept)
+        .filter(|kept| kept.inputs.0 == doc.root);
+    let (mut images, kept_doc_images) = render::load_document_images_kept(
+        doc,
+        &mut resources,
+        width as f32,
+        prior_kept.and_then(|kept| kept.doc_images.as_ref()),
+        keep.is_some(),
+    );
     let mut kept_svgs = None;
+    let mut kept_css_images = None;
     if let Some(styled) = &styled {
         load_web_fonts(doc, styled, &mut resources);
+        if let Some((_, res_gen)) = keep
+            && let Some((css_gen, prior_urls)) = prior_kept.and_then(|k| k.css_images.as_ref())
+            && *css_gen == res_gen
+        {
+            images.seed_urls(prior_urls);
+        }
         render::load_css_images(&mut images, styled, &mut resources);
-        let prior = keep
-            .and_then(|(kept, _)| kept)
-            .filter(|kept| kept.inputs.0 == doc.root)
-            .and_then(|kept| kept.svgs.as_ref());
+        if let Some((_, res_gen)) = keep {
+            kept_css_images = Some((res_gen, images.clone_urls()));
+        }
+        let prior = prior_kept.and_then(|kept| kept.svgs.as_ref());
         kept_svgs = Some(render::load_inline_svgs_kept(
             &mut images,
             doc,
@@ -395,6 +413,8 @@ pub(crate) fn prepare_layout_kept<'a>(
             next_kept = Some(KeptLayout {
                 memo: memo.map(std::sync::Arc::new),
                 styles: kept_styles,
+                doc_images: kept_doc_images,
+                css_images: kept_css_images,
                 svgs: kept_svgs,
                 inputs: inputs(resources),
             });

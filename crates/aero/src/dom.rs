@@ -134,6 +134,11 @@ pub struct Document {
     /// Document version of the latest stylesheet, `<base>` or shadow-root
     /// change that can alter the document's `Stylist`.
     sheet_epoch: u64,
+    /// Document version of the latest `<img>`, `<video>`, `<picture>`, `<source>`,
+    /// `<base>`, or detached-image change.
+    image_epoch: u64,
+    /// Document version of the latest `<svg>` tree or shadow-root change.
+    svg_epoch: u64,
     pub root: NodeId,
     pub quirks: html5ever::interface::QuirksMode,
     pub parse_errors: Vec<String>,
@@ -1058,6 +1063,8 @@ impl Document {
             version: 0,
             flat_epoch: 0,
             sheet_epoch: 0,
+            image_epoch: 0,
+            svg_epoch: 0,
             root: NodeId {
                 document: id,
                 index: 0,
@@ -1298,15 +1305,16 @@ impl Document {
         slot.touched = version;
         // Character data belongs to its parent's state (`:empty`, text runs):
         // stamp the parent too, so readers need not fold over children.
-        let (is_sheet, parent) = match &slot.node {
+        let (is_sheet, is_image, parent) = match &slot.node {
             Some(node) => match &node.kind {
                 NodeKind::Element(e) => (
                     matches!(&*e.name.local, "style" | "link" | "base"),
+                    matches!(&*e.name.local, "img" | "video" | "picture" | "source" | "base"),
                     None,
                 ),
-                _ => (false, node.parent),
+                _ => (false, false, node.parent),
             },
-            None => (false, None),
+            None => (false, false, None),
         };
         let mut sheet_changed = is_sheet || self.shadow_data(id).is_some();
         if let Some(parent) = parent
@@ -1325,6 +1333,9 @@ impl Document {
         }
         if sheet_changed {
             self.sheet_epoch = version;
+        }
+        if is_image {
+            self.image_epoch = version;
         }
         self.mark_descendant_change(id);
         self.slots[index].node.as_mut()
@@ -1405,44 +1416,79 @@ impl Document {
         self.sheet_epoch
     }
 
+    /// See `image_epoch`.
+    pub fn image_epoch(&self) -> u64 {
+        self.image_epoch
+    }
+
+    /// See `svg_epoch`.
+    pub fn svg_epoch(&self) -> u64 {
+        self.svg_epoch
+    }
+
     #[cfg(feature = "script")]
     pub(crate) fn touch_sheets(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.sheet_epoch = self.version;
     }
 
-    fn is_sheet_node(&self, id: NodeId) -> bool {
-        if self.shadow_root(id).is_some() || self.shadow_data(id).is_some() {
-            return true;
-        }
-        matches!(
-            self.get(id).map(|n| &n.kind),
-            Some(NodeKind::Element(e)) if matches!(&*e.name.local, "style" | "link" | "base")
-        )
+    #[cfg(feature = "script")]
+    pub(crate) fn touch_images(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.image_epoch = self.version;
     }
 
-    fn subtree_has_sheet(&self, root: NodeId) -> bool {
-        if self.is_sheet_node(root) {
-            return true;
-        }
-        let Some(first) = self.get(root).and_then(|n| n.first_child) else {
-            return false;
-        };
-        let mut stack = vec![first];
-        while let Some(id) = stack.pop() {
-            if self.is_sheet_node(id) {
-                return true;
+    /// Classifies `id` as (sheet-affecting, image-affecting, svg-affecting).
+    fn node_epoch_flags(&self, id: NodeId) -> (bool, bool, bool) {
+        let shadow = self.shadow_root(id).is_some() || self.shadow_data(id).is_some();
+        match self.get(id).map(|n| &n.kind) {
+            Some(NodeKind::Element(e)) => {
+                let local = &*e.name.local;
+                let sheet = shadow || matches!(local, "style" | "link" | "base");
+                let image = shadow || matches!(local, "img" | "video" | "picture" | "source" | "base");
+                let svg = shadow || local == "svg";
+                (sheet, image, svg)
             }
-            if let Some(node) = self.get(id) {
-                if let Some(next) = node.next_sibling {
-                    stack.push(next);
+            _ => (shadow, shadow, shadow),
+        }
+    }
+
+    /// Stamps `sheet_epoch`, `image_epoch`, and `svg_epoch` if `root`'s subtree
+    /// contains any matching elements or shadow roots.
+    fn bump_subtree_epochs(&mut self, root: NodeId) {
+        let (mut sheet, mut image, mut svg) = self.node_epoch_flags(root);
+        if !(sheet && image && svg)
+            && let Some(first) = self.get(root).and_then(|n| n.first_child)
+        {
+            let mut stack = vec![first];
+            while let Some(id) = stack.pop() {
+                let (s, i, v) = self.node_epoch_flags(id);
+                sheet |= s;
+                image |= i;
+                svg |= v;
+                if sheet && image && svg {
+                    break;
                 }
-                if let Some(child) = node.first_child {
-                    stack.push(child);
+                if let Some(node) = self.get(id) {
+                    if let Some(next) = node.next_sibling {
+                        stack.push(next);
+                    }
+                    if let Some(child) = node.first_child {
+                        stack.push(child);
+                    }
                 }
             }
         }
-        false
+        let version = self.version;
+        if sheet {
+            self.sheet_epoch = version;
+        }
+        if image {
+            self.image_epoch = version;
+        }
+        if svg {
+            self.svg_epoch = version;
+        }
     }
 
     /// Records a flat-tree or style change that no node access shows.
@@ -1450,6 +1496,8 @@ impl Document {
         self.version = self.version.wrapping_add(1);
         self.flat_epoch = self.version;
         self.sheet_epoch = self.version;
+        self.image_epoch = self.version;
+        self.svg_epoch = self.version;
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -1569,9 +1617,7 @@ impl Document {
             self.detached.push(id);
         }
         if let Some(parent) = parent {
-            if self.subtree_has_sheet(id) {
-                self.sheet_epoch = self.version;
-            }
+            self.bump_subtree_epochs(id);
             // Every child list change stamps the parent (`touched`), wherever
             // in the list it happened.
             self.node_mut(parent);
@@ -1641,9 +1687,7 @@ impl Document {
             self.node_mut(parent).last_child = Some(child);
         }
         self.node_mut(parent);
-        if self.subtree_has_sheet(child) {
-            self.sheet_epoch = self.version;
-        }
+        self.bump_subtree_epochs(child);
         self.slot_children_changed(parent, child);
         self.adopt_inserted(parent, child);
         self.form_tree_changed(parent, child, true);
@@ -1690,8 +1734,15 @@ impl Document {
             self.node_mut(parent).first_child = Some(child);
         }
         self.node_mut(parent).last_child = Some(child);
-        if self.is_sheet_node(child) {
+        let (sheet, image, svg) = self.node_epoch_flags(child);
+        if sheet {
             self.sheet_epoch = self.version;
+        }
+        if image {
+            self.image_epoch = self.version;
+        }
+        if svg {
+            self.svg_epoch = self.version;
         }
         if !self.owners.is_empty()
             && let Some(owner) = self.owners.get(&parent).copied()
