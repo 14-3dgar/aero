@@ -36,7 +36,7 @@ impl Key {
     fn new(document: &Document, view: &ViewState, epoch: u64) -> Self {
         Self {
             document: document.root,
-            version: document.version(),
+            version: document.connected_version(),
             interaction: document.interaction,
             defined: document.script_state.defined.len(),
             epoch,
@@ -1336,5 +1336,35 @@ mod tests {
             (2, 1),
             "no second cascade without layout"
         );
+    }
+
+    #[test]
+    fn detached_mutations_do_not_invalidate_observations() {
+        let mut document =
+            crate::parser::parse(b"<!doctype html><div id=box style='width:50px'></div>").unwrap();
+        let node = document.get_element_by_id("box").unwrap();
+        let view = ViewState::new(Default::default()).unwrap();
+        let mut cache = ObservationCache::default();
+        let _ = cache.get(&document, &view, 0).unwrap();
+        assert_eq!(cache.builds, 1);
+        // Building and mutating a detached subtree must not force a fresh layout.
+        let detached = document.create_element(html5ever::QualName::new(
+            None,
+            html5ever::ns!(html),
+            "div".into(),
+        ));
+        let child = document.create_element(html5ever::QualName::new(
+            None,
+            html5ever::ns!(html),
+            "span".into(),
+        ));
+        document.set_attribute(detached, "class", "off-dom").unwrap();
+        document.append(detached, child).unwrap();
+        let _ = cache.get(&document, &view, 0).unwrap();
+        assert_eq!(cache.builds, 1);
+        // Appending it into the connected tree must invalidate the cache.
+        document.append(node, detached).unwrap();
+        let _ = cache.get(&document, &view, 0).unwrap();
+        assert_eq!(cache.builds, 2);
     }
 }

@@ -127,6 +127,10 @@ pub struct Document {
     /// Bumped on every mutable node access (tree links, attributes, data), so
     /// an unchanged value proves cached tree reads are still current.
     version: u64,
+    /// Document version of the latest mutation reaching `self.root` (or a
+    /// flat-tree / sheet / detached-image change). Detached-only mutations do
+    /// not bump this, so layout observations of the connected tree stay valid.
+    connected_version: u64,
     /// The version of the last change to the flat tree or style inputs that
     /// does not go through a node (shadow attachment, manual slot assignment,
     /// sheet edits): layout results kept across versions are all stale then.
@@ -1061,6 +1065,7 @@ impl Document {
             id,
             slots: Vec::new(),
             version: 0,
+            connected_version: 0,
             flat_epoch: 0,
             sheet_epoch: 0,
             image_epoch: 0,
@@ -1170,6 +1175,11 @@ impl Document {
     /// Changes whenever any node may have changed (see `version`).
     pub fn version(&self) -> u64 {
         self.version
+    }
+    /// Changes whenever a mutation reaches the connected document tree (or
+    /// flat-tree / sheet / detached-image state).
+    pub fn connected_version(&self) -> u64 {
+        self.connected_version
     }
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
@@ -1349,6 +1359,9 @@ impl Document {
     fn mark_descendant_change(&mut self, mut id: NodeId) {
         let generation = *self.render_gen.get_mut();
         loop {
+            if id == self.root {
+                self.connected_version = self.version;
+            }
             let Some(slot) = self
                 .slots
                 .get_mut(id.index as usize)
@@ -1430,12 +1443,14 @@ impl Document {
     pub(crate) fn touch_sheets(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.sheet_epoch = self.version;
+        self.connected_version = self.version;
     }
 
     #[cfg(feature = "script")]
     pub(crate) fn touch_images(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.image_epoch = self.version;
+        self.connected_version = self.version;
     }
 
     /// Classifies `id` as (sheet-affecting, image-affecting, svg-affecting).
@@ -1498,6 +1513,7 @@ impl Document {
         self.sheet_epoch = self.version;
         self.image_epoch = self.version;
         self.svg_epoch = self.version;
+        self.connected_version = self.version;
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
