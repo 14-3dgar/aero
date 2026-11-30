@@ -216,6 +216,9 @@ pub struct HasAnchor {
     pub selector: Selector,
     pub reach: HasReach,
     pub subject: Selector,
+    /// True if the `:has()` argument uses a sibling combinator (`+` or `~`),
+    /// so changes to following siblings (not just descendants) can affect it.
+    pub looks_at_siblings: bool,
 }
 
 /// A selector of one compound of `simples`.
@@ -232,11 +235,12 @@ fn compound_selector(simples: Vec<Simple>) -> Selector {
 }
 
 impl HasAnchor {
-    fn new(simples: Vec<Simple>, reach: HasReach) -> Self {
+    fn new(simples: Vec<Simple>, reach: HasReach, looks_at_siblings: bool) -> Self {
         HasAnchor {
             selector: compound_selector(simples),
             reach,
             subject: compound_selector(Vec::new()),
+            looks_at_siblings,
         }
     }
 
@@ -323,7 +327,12 @@ impl Selector {
             };
             for simple in &compound.simples {
                 match simple {
-                    Simple::Has(_) => out.push(HasAnchor::new(stripped(), reach)),
+                    Simple::Has(list) => {
+                        let looks_at_siblings = list.iter().any(|(c, _)| {
+                            matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling)
+                        });
+                        out.push(HasAnchor::new(stripped(), reach, looks_at_siblings));
+                    }
                     Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
                         for inner in list.iter().filter(|s| s.uses_has()) {
                             let mut anchors = Vec::new();
@@ -336,7 +345,7 @@ impl Selector {
                                     // matters only where the rest of both match.
                                     let mut simples = stripped();
                                     simples.extend(anchor.simples().iter().cloned());
-                                    HasAnchor::new(simples, reach)
+                                    HasAnchor::new(simples, reach, anchor.looks_at_siblings)
                                 } else {
                                     HasAnchor {
                                         reach: anchor.reach.max(reach),

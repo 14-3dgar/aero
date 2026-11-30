@@ -785,17 +785,20 @@ impl<'a> Snapshot<'a> {
     /// are its inclusive ancestors and their preceding siblings; those that
     /// match an anchor compound restyle themselves and, within the rule's
     /// reach, the elements that match its subject compound.
-    fn mark_has_changes(&mut self, version: u64, anchors: &[HasAnchor], quirks: bool) {
+    fn mark_has_changes(&mut self, version: u64, anchors: &[HasAnchor], quirks: bool) -> bool {
         let n = self.nodes.len();
         let cx = aero_style::selector::MatchContext {
             quirks,
             scope: None,
         };
-        let mut visited = vec![false; n];
+        let mut visited_ancestor = vec![false; n];
+        let mut visited_sibling = vec![false; n];
+        let any_sibling_has = anchors.iter().any(|a| a.looks_at_siblings);
         let mut changed = vec![false; n];
         // Per element: the anchors whose reach starts there.
         let mut reaches: Vec<Vec<u32>> = vec![Vec::new(); n];
         let check = |i: usize,
+                     only_siblings: bool,
                      snap: &Snapshot<'a>,
                      changed: &mut Vec<bool>,
                      reaches: &mut Vec<Vec<u32>>| {
@@ -803,6 +806,9 @@ impl<'a> Snapshot<'a> {
                 return;
             };
             for (a, anchor) in anchors.iter().enumerate() {
+                if only_siblings && !anchor.looks_at_siblings {
+                    continue;
+                }
                 if !anchor.selector.matches(element, &cx) {
                     continue;
                 }
@@ -828,14 +834,19 @@ impl<'a> Snapshot<'a> {
             // preceding siblings) comes before this element, so the climb
             // stops where an earlier one went on.
             let mut a = i as u32;
-            while a != NONE && !visited[a as usize] {
-                visited[a as usize] = true;
-                check(a as usize, self, &mut changed, &mut reaches);
-                let mut prev = self.nodes[a as usize].prev;
-                while prev != NONE && !visited[prev as usize] {
-                    visited[prev as usize] = true;
-                    check(prev as usize, self, &mut changed, &mut reaches);
-                    prev = self.nodes[prev as usize].prev;
+            while a != NONE && !visited_ancestor[a as usize] {
+                visited_ancestor[a as usize] = true;
+                check(a as usize, false, self, &mut changed, &mut reaches);
+                if any_sibling_has {
+                    let mut prev = self.nodes[a as usize].prev;
+                    while prev != NONE
+                        && !visited_ancestor[prev as usize]
+                        && !visited_sibling[prev as usize]
+                    {
+                        visited_sibling[prev as usize] = true;
+                        check(prev as usize, true, self, &mut changed, &mut reaches);
+                        prev = self.nodes[prev as usize].prev;
+                    }
                 }
                 a = self.nodes[a as usize].parent;
             }
@@ -883,9 +894,12 @@ impl<'a> Snapshot<'a> {
                 }
             }
         }
+        let mut any_changed = false;
         for (node, changed) in self.nodes.iter_mut().zip(changed) {
             node.has_changed = changed;
+            any_changed |= changed;
         }
+        any_changed
     }
 
     /// Snapshots the element subtree of `root` in tree order (`root` is index 0),
@@ -1495,11 +1509,12 @@ fn style_snapshot_reusing<'a>(
 ) -> Restyled<'a> {
     // Unchanged subtrees are left out of the snapshot (not with a previous
     // tree: container query passes restyle everything they reach).
-    // (Not with `:has()` either: an unchanged subtree's root may match
-    // differently after a change among its later siblings.)
-    // (Nor when query containers were resized: their subtrees restyle.)
+    // With `:has()`, subtrees may still be left out when `has_anchors` is
+    // available; if any `:has()` anchor matches a changed element's ancestors
+    // or preceding siblings, the skip pass falls back to a full snapshot.
+    // (Not when query containers were resized: their subtrees restyle.)
     let skip = previous.is_none()
-        && !stylist.uses_has()
+        && (!stylist.uses_has() || stylist.has_anchors().is_some())
         && resized.is_empty()
         && std::env::var_os("AERO_NO_STYLE_SKIP").is_none();
     if skip
@@ -1617,16 +1632,20 @@ fn style_snapshot_pass<'a>(
     keep: bool,
     skip: bool,
 ) -> Option<Restyled<'a>> {
-    // Earlier siblings' attributes and state matter only to `+` and `~`;
-    // their insertion and removal stamp the parent, which restyles it and so
-    // all of its children.
-    let siblings = prior.is_some() && stylist.uses_sibling_combinators();
+    // Earlier siblings' attributes and state matter only to `+` and `~` (and
+    // to `:has()` when skipping, so a touched element's later siblings stay in
+    // the snapshot for `:has(+ ...)` / `:has(~ ...)` evaluation).
+    let siblings = prior.is_some()
+        && (stylist.uses_sibling_combinators() || (skip && stylist.uses_has()));
     let mut snap = Snapshot::new(root, scopes, prior, skip, siblings);
     if let Some(prior) = prior
         && stylist.uses_has()
         && let Some(anchors) = stylist.has_anchors()
     {
-        snap.mark_has_changes(prior.version, &anchors, stylist.quirks_mode);
+        let any_has_changed = snap.mark_has_changes(prior.version, &anchors, stylist.quirks_mode);
+        if skip && !snap.skipped.is_empty() && any_has_changed {
+            return None;
+        }
     }
     if !resized.is_empty() {
         snap.mark_resized(resized);
@@ -3242,6 +3261,55 @@ mod tests {
         assert_eq!(
             s3.tree.styles[&DomElement::new(&doc, box_el).unwrap()].color,
             aero_style::Rgba::new(128, 0, 128, 255)
+        );
+    }
+
+    #[test]
+    fn has_rules_skip_unchanged_subtrees_and_restyle_on_anchor_change() {
+        let mut doc = crate::parser::parse(
+            br#"<!doctype html><style>.card:has(.active) { color: red; } .btn.on { color: blue; }</style>
+             <div id='unchanged'><span><em>static</em></span></div>
+             <div id='card' class='card'><div id='inner'>x</div></div>
+             <div id='btn' class='btn'>b</div>"#,
+        )
+        .unwrap();
+        let unchanged_el = doc.get_element_by_id("unchanged").unwrap();
+        let card_el = doc.get_element_by_id("card").unwrap();
+        let inner_el = doc.get_element_by_id("inner").unwrap();
+        let btn_el = doc.get_element_by_id("btn").unwrap();
+        let device = Device::default();
+
+        let (_s0, p0) =
+            style_document_kept(&doc, device, &mut Subresources::none(), None, true).unwrap();
+        let prior0 = p0.unwrap();
+
+        // Mutating #btn (unrelated to .card:has(.active)) skips #unchanged and #card subtrees.
+        doc.set_attribute(btn_el, "class", "btn on").unwrap();
+        let (s1, p1) =
+            style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior0), true)
+                .unwrap();
+        let prior1 = p1.unwrap();
+        assert!(
+            s1.unchanged.contains(unchanged_el),
+            "unchanged subtree should be skipped even when document uses :has()"
+        );
+        assert!(
+            s1.unchanged.contains(card_el),
+            "unrelated .card subtree should be skipped"
+        );
+        assert_eq!(
+            s1.tree.styles[&DomElement::new(&doc, btn_el).unwrap()].color,
+            aero_style::Rgba::new(0, 0, 255, 255)
+        );
+
+        // Mutating #inner inside .card triggers the :has() anchor and restyles #card.
+        doc.set_attribute(inner_el, "class", "active").unwrap();
+        let (s2, _) =
+            style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior1), true)
+                .unwrap();
+        assert_eq!(
+            s2.tree.styles[&DomElement::new(&doc, card_el).unwrap()].color,
+            aero_style::Rgba::new(255, 0, 0, 255)
         );
     }
 }
