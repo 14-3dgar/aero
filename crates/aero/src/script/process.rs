@@ -575,8 +575,15 @@ enum Job {
     /// Rasterize a laid-out frame.
     Full(RasterJob),
     /// Only video pictures changed since the last frame: swap them into its
-    /// display list and rasterize the rows they cover.
+    /// display list and rasterize the rects they cover.
     Pictures { frame_id: u64, revision: u64 },
+    /// Only the page scroll offset changed (plus possibly video pictures):
+    /// shift the cached framebuffer and rasterize only exposed/pinned rows.
+    Scroll {
+        frame_id: u64,
+        revision: u64,
+        scroll_y: f32,
+    },
 }
 
 #[derive(Default)]
@@ -659,7 +666,31 @@ impl Rasterizer {
     fn submit(&self, job: Job) {
         let (lock, ready) = &*self.slot;
         if let Ok(mut slot) = lock.lock() {
-            slot.job = Some(job);
+            match (&mut slot.job, job) {
+                // Don't discard an unstarted Full layout when a picture or scroll update arrives.
+                (Some(Job::Full(full)), Job::Pictures { frame_id, revision }) => {
+                    full.frame_id = frame_id;
+                    full.revision = revision;
+                }
+                (
+                    Some(Job::Full(full)),
+                    Job::Scroll {
+                        frame_id,
+                        revision,
+                        scroll_y,
+                    },
+                ) => {
+                    full.frame_id = frame_id;
+                    full.revision = revision;
+                    full.viewport.scroll_y = scroll_y * full.scale;
+                }
+                // Keep a pending Scroll when a picture update arrives; Scroll applies newer pictures too.
+                (Some(Job::Scroll { frame_id: f, revision: r, .. }), Job::Pictures { frame_id, revision }) => {
+                    *f = frame_id;
+                    *r = revision;
+                }
+                (slot_job, job) => *slot_job = Some(job),
+            }
             ready.notify_one();
         }
     }
@@ -720,6 +751,65 @@ fn raster_job(
             ) {
                 *image =
                     crate::render::rasterize_scrolled(&job.list, height, scroll, &job.offsets)?;
+            }
+            last.as_ref().expect("checked above")
+        }
+        Job::Scroll {
+            frame_id,
+            revision,
+            scroll_y,
+        } => {
+            let Some((job, image)) = last.as_mut() else {
+                return Ok(());
+            };
+            let old_scroll = job.viewport.scroll_y;
+            let new_scroll = scroll_y * job.scale;
+            job.frame_id = frame_id;
+            job.revision = revision;
+            job.layout_us = 0;
+            job.viewport.scroll_y = new_scroll;
+            let newer = crate::media::newer_pictures(&job.list.images);
+            let mut changed = if newer.is_empty() {
+                Vec::new()
+            } else {
+                let mut c = vec![false; job.list.images.len()];
+                for (index, picture) in newer {
+                    c[index] = true;
+                    job.list.images[index] = picture;
+                }
+                c
+            };
+            let height = job.viewport.height;
+            let scrolled_ok = crate::render::scroll_image(
+                &job.list,
+                image,
+                old_scroll,
+                new_scroll,
+                &job.offsets,
+            );
+            if !scrolled_ok {
+                *image = crate::render::rasterize_scrolled(
+                    &job.list,
+                    height,
+                    new_scroll,
+                    &job.offsets,
+                )?;
+            } else if !changed.is_empty() {
+                let changed_ref = std::mem::take(&mut changed);
+                if !crate::render::rerasterize_images(
+                    &job.list,
+                    image,
+                    new_scroll,
+                    &job.offsets,
+                    |index| changed_ref.get(index).copied().unwrap_or(false),
+                ) {
+                    *image = crate::render::rasterize_scrolled(
+                        &job.list,
+                        height,
+                        new_scroll,
+                        &job.offsets,
+                    )?;
+                }
             }
             last.as_ref().expect("checked above")
         }
@@ -800,35 +890,59 @@ fn paint(
         viewport.scroll_y.to_bits(),
         scale.to_bits(),
     );
-    // Only video pictures changed since the last frame: no layout, the
-    // raster thread updates the rows they cover.
+    // Only video pictures or page scroll changed since the last frame: no
+    // layout or display-list clone needed.
     if let Some(rasterizer) = rasterizer.filter(|_| frame_id != 0)
         && let Some(last) = LAST_PAINT.with(Cell::get)
         && last.revision == super::host::revision()
-        && last.viewport == key
-        && last.pictures != crate::media::generation()
+        && last.viewport.0 == viewport.width
+        && last.viewport.1 == viewport.height
+        && last.viewport.3 == scale.to_bits()
     {
-        let pictures = crate::media::generation();
-        LAST_PAINT.with(|cell| cell.set(Some(LastPaint { pictures, ..last })));
-        let revision = super::host::paint_revision();
-        rasterizer.submit(Job::Pictures { frame_id, revision });
-        let reply = Reply::Painted {
-            revision,
-            loading: super::host::is_loading(),
-            console: super::console::take(),
-            width: last.width,
-            height: viewport.height,
-            scroll_y: viewport.scroll_y,
-            content_height: last.content_height,
-            display_items: last.display_items,
-            missing: Vec::new(),
-            bytes: 0,
-            layout_us: 0,
-            raster_us: 0,
-            title: super::host::title(),
-            url: super::host::document_url(),
-        };
-        return Ok((reply, Vec::new()));
+        let scroll_changed = last.viewport.2 != viewport.scroll_y.to_bits();
+        let pictures_changed = last.pictures != crate::media::generation();
+        if scroll_changed || pictures_changed {
+            if scroll_changed {
+                super::host::update_viewport(viewport)?;
+            }
+            let pictures = crate::media::generation();
+            let host_rev = super::host::revision();
+            LAST_PAINT.with(|cell| {
+                cell.set(Some(LastPaint {
+                    revision: host_rev,
+                    pictures,
+                    viewport: key,
+                    ..last
+                }))
+            });
+            let revision = super::host::paint_revision();
+            if scroll_changed {
+                rasterizer.submit(Job::Scroll {
+                    frame_id,
+                    revision,
+                    scroll_y: viewport.scroll_y,
+                });
+            } else {
+                rasterizer.submit(Job::Pictures { frame_id, revision });
+            }
+            let reply = Reply::Painted {
+                revision,
+                loading: super::host::is_loading(),
+                console: super::console::take(),
+                width: last.width,
+                height: viewport.height,
+                scroll_y: viewport.scroll_y,
+                content_height: last.content_height,
+                display_items: last.display_items,
+                missing: Vec::new(),
+                bytes: 0,
+                layout_us: 0,
+                raster_us: 0,
+                title: super::host::title(),
+                url: super::host::document_url(),
+            };
+            return Ok((reply, Vec::new()));
+        }
     }
     let start = std::time::Instant::now();
     super::host::update_viewport(viewport)?;

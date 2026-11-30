@@ -2231,6 +2231,253 @@ pub fn rerasterize_images(
     true
 }
 
+/// Shifts `image` (a raster of `list` at `old_scroll`) to `new_scroll` by
+/// moving the already-rasterized rows and re-rasterizing only the newly
+/// exposed strip plus any fixed/sticky bands. Returns `false` if a full
+/// raster is needed (non-integer scroll delta, large scroll, or incompatible
+/// transforms).
+pub fn scroll_image(
+    list: &DisplayList,
+    image: &mut RgbaImage,
+    old_scroll: f32,
+    new_scroll: f32,
+    offsets: &ScrollOffsets,
+) -> bool {
+    let (width, height) = image.dimensions();
+    if width != list.width || height == 0 || !old_scroll.is_finite() || !new_scroll.is_finite() {
+        return false;
+    }
+    let delta = new_scroll - old_scroll;
+    let dy = delta.round() as i32;
+    if (delta - dy as f32).abs() > 1e-3 {
+        return false;
+    }
+    if dy == 0 {
+        return true;
+    }
+    let abs_dy = dy.unsigned_abs();
+    if abs_dy >= height {
+        return false;
+    }
+    let Some((pad, (wide, tall))) = band_reach(list) else {
+        return false;
+    };
+    if wide > width as f32 || tall > height as f32 {
+        return false;
+    }
+    let viewport = Rect {
+        x: 0.,
+        y: 0.,
+        width: width as f32,
+        height: height as f32,
+    };
+    // Collect row ranges affected by fixed or sticky content at either scroll
+    // position (their old pixels were shifted with the page, and their new
+    // position needs fresh pixels).
+    let mut dirty: Vec<(u32, u32)> = Vec::new();
+    let add_band = |dirty: &mut Vec<(u32, u32)>, top: u32, bottom: u32| {
+        let t = top.saturating_sub(pad);
+        let b = bottom.saturating_add(pad).min(height);
+        if b > t {
+            dirty.push((t, b));
+        }
+    };
+    if dy > 0 {
+        add_band(&mut dirty, height - abs_dy, height);
+    } else {
+        add_band(&mut dirty, 0, abs_dy);
+    }
+    // Check for fixed/sticky groups and record their vertical spans at both scrolls.
+    let mut collect_fixed_sticky = |page_scroll: f32, shift_by: i32| {
+        let mut clips = vec![viewport];
+        let mut shifts = Shifts::new(page_scroll);
+        let mut pinned_depth = 0usize;
+        let mut transforms: Vec<bool> = Vec::new();
+        for item in &list.items {
+            let clip = *clips.last().expect("clip stack never empties");
+            let (scroll_x, scroll_y) = shifts.scroll();
+            let scrolled = |r: &Rect| Rect {
+                x: r.x - scroll_x,
+                y: r.y - scroll_y,
+                ..*r
+            };
+            match item {
+                DisplayItem::PushSticky { sticky, container } => {
+                    shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32));
+                    pinned_depth += 1;
+                }
+                DisplayItem::PushFixed => {
+                    shifts.push((0., page_scroll));
+                    pinned_depth += 1;
+                }
+                DisplayItem::PopSticky => {
+                    shifts.pop();
+                    pinned_depth = pinned_depth.saturating_sub(1);
+                }
+                DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
+                DisplayItem::PopScroll => shifts.pop(),
+                DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
+                DisplayItem::PopClip => {
+                    if clips.len() > 1 {
+                        clips.pop();
+                    }
+                }
+                DisplayItem::PushTransform { matrix } => {
+                    if let Some((tx, ty)) = is_translation(*matrix) {
+                        shifts.push((-tx, -ty));
+                        transforms.push(false);
+                    } else {
+                        transforms.push(true);
+                    }
+                }
+                DisplayItem::PopTransform => {
+                    if transforms.pop() == Some(false) {
+                        shifts.pop();
+                    }
+                }
+                _ if pinned_depth > 0 => {
+                    let r = match item {
+                        DisplayItem::Rect { rect: r, .. }
+                        | DisplayItem::RoundedRect { rect: r, .. }
+                        | DisplayItem::Quad { rect: r, .. }
+                        | DisplayItem::RoundedBorder { outer: r, .. }
+                        | DisplayItem::MaskedColor { rect: r, .. }
+                        | DisplayItem::BackgroundImage { rect: r, .. }
+                        | DisplayItem::Image { rect: r, .. }
+                        | DisplayItem::LinearGradient { rect: r, .. } => {
+                            Some(clip.intersect(scrolled(r)))
+                        }
+                        DisplayItem::BoxShadow {
+                            rect: r,
+                            offset,
+                            blur,
+                            spread,
+                            ..
+                        } => {
+                            let reach = blur.abs() * 2. + spread.abs();
+                            let s = Rect {
+                                x: r.x + offset.0 - reach,
+                                y: r.y + offset.1 - reach,
+                                width: r.width + reach * 2.,
+                                height: r.height + reach * 2.,
+                            };
+                            Some(clip.intersect(scrolled(&s)))
+                        }
+                        DisplayItem::Text {
+                            x,
+                            baseline,
+                            text,
+                            size,
+                            ..
+                        } => {
+                            let r = Rect {
+                                x: *x,
+                                y: baseline - size,
+                                width: text.len() as f32 * size * 0.8 + size,
+                                height: size * 2.,
+                            };
+                            Some(clip.intersect(scrolled(&r)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(r) = r
+                        && r.width > 0.
+                        && r.height > 0.
+                    {
+                        let t = (r.y.floor() as i32 + shift_by).clamp(0, height as i32) as u32;
+                        let b =
+                            ((r.y + r.height).ceil() as i32 + shift_by).clamp(0, height as i32)
+                                as u32;
+                        if b > t {
+                            add_band(&mut dirty, t, b);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    // Old fixed/sticky pixels moved by -dy when we shift the framebuffer, so
+    // both their shifted position and their new position need fresh pixels.
+    collect_fixed_sticky(old_scroll, -dy);
+    collect_fixed_sticky(new_scroll, 0);
+
+    // Merge overlapping dirty row ranges.
+    dirty.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (t, b) in dirty {
+        if let Some(last) = merged.last_mut()
+            && t <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((t, b));
+        }
+    }
+    let dirty_rows: u32 = merged.iter().map(|(t, b)| b - t).sum();
+    if dirty_rows >= height * 3 / 4 {
+        return false;
+    }
+    // Check that every dirty band's padded canvas fits the largest transformed group.
+    if tall > 2. {
+        for &(t, b) in &merged {
+            let (low, high) = padded_band(t, b - t, pad, height);
+            if ((high - low) as f32) < tall {
+                return false;
+            }
+        }
+    }
+
+    // Shift existing pixels vertically by -dy rows.
+    let row_bytes = width as usize * 4;
+    let pixels: &mut [u8] = image;
+    let shift = abs_dy as usize * row_bytes;
+    let total = height as usize * row_bytes;
+    if dy > 0 {
+        pixels.copy_within(shift..total, 0);
+    } else {
+        pixels.copy_within(0..total - shift, shift);
+    }
+
+    // Re-rasterize only the dirty row bands at `new_scroll`.
+    for (t, b) in merged {
+        let rows = b - t;
+        let bands = if rows >= 96 && tall <= 2. {
+            super::cores().min((rows / 48).max(1) as usize)
+        } else {
+            1
+        };
+        if bands <= 1 {
+            let (low, high) = padded_band(t, rows, pad, height);
+            let part = rasterize_band(list, height, new_scroll, offsets, low, high - low);
+            let skip = (t - low) as usize * row_bytes;
+            let len = rows as usize * row_bytes;
+            pixels[t as usize * row_bytes..b as usize * row_bytes]
+                .copy_from_slice(&part.as_raw()[skip..skip + len]);
+        } else {
+            let band = rows.div_ceil(bands as u32);
+            let tops: Vec<u32> = (t..b).step_by(band as usize).collect();
+            let parts = super::parallel_map(&tops, |&top| {
+                let count = band.min(b - top);
+                let (low, high) = padded_band(top, count, pad, height);
+                (
+                    top,
+                    top - low,
+                    count,
+                    rasterize_band(list, height, new_scroll, offsets, low, high - low),
+                )
+            });
+            for (top, skip_y, count, part) in parts {
+                let skip = skip_y as usize * row_bytes;
+                let len = count as usize * row_bytes;
+                pixels[top as usize * row_bytes..(top + count) as usize * row_bytes]
+                    .copy_from_slice(&part.as_raw()[skip..skip + len]);
+            }
+        }
+    }
+    true
+}
+
 /// Rasterizes the rows `[top, top + rows)` of the viewport (`height` tall).
 fn rasterize_band(
     list: &DisplayList,
@@ -3121,5 +3368,67 @@ mod tests {
         assert!(rerasterize_images(&dl, &mut incremental, 0., &offsets, |i| i == 0));
         let full = rasterize_scrolled(&dl, 120, 0., &offsets).unwrap();
         assert_eq!(incremental.as_raw(), full.as_raw());
+    }
+
+    #[test]
+    fn scroll_image_matches_full_raster_with_fixed_header() {
+        let dl = DisplayList {
+            items: vec![
+                // Scrolling content blocks.
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 10.,
+                        y: 40.,
+                        width: 180.,
+                        height: 60.,
+                    },
+                    color: [220, 60, 60, 255],
+                },
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 10.,
+                        y: 120.,
+                        width: 180.,
+                        height: 80.,
+                    },
+                    color: [60, 180, 90, 255],
+                },
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 10.,
+                        y: 220.,
+                        width: 180.,
+                        height: 80.,
+                    },
+                    color: [60, 90, 220, 255],
+                },
+                // Fixed top header bar.
+                DisplayItem::PushFixed,
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 200.,
+                        height: 24.,
+                    },
+                    color: [30, 30, 30, 230],
+                },
+                DisplayItem::PopSticky,
+            ],
+            boxes: Vec::new(),
+            content_height: 400.,
+            width: 200,
+            images: Vec::new(),
+        };
+        let offsets = ScrollOffsets::default();
+        let mut img = rasterize_scrolled(&dl, 160, 0., &offsets).unwrap();
+        // Scroll down by 40px.
+        assert!(scroll_image(&dl, &mut img, 0., 40., &offsets));
+        let full_down = rasterize_scrolled(&dl, 160, 40., &offsets).unwrap();
+        assert_eq!(img.as_raw(), full_down.as_raw());
+        // Scroll back up by 25px.
+        assert!(scroll_image(&dl, &mut img, 40., 15., &offsets));
+        let full_up = rasterize_scrolled(&dl, 160, 15., &offsets).unwrap();
+        assert_eq!(img.as_raw(), full_up.as_raw());
     }
 }
