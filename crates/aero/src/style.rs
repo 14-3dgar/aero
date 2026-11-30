@@ -842,29 +842,45 @@ impl<'a> Snapshot<'a> {
         }
         // The anchors reaching each element: its own and its parent's (parents
         // come before their children in each tree's preorder).
-        let mut active: Vec<Option<Arc<Vec<u32>>>> = vec![None; n];
-        for i in 0..n {
-            let parent = self.nodes[i].parent;
-            let inherited = (parent != NONE)
-                .then(|| active[parent as usize].clone())
-                .flatten();
-            let own = std::mem::take(&mut reaches[i]);
-            active[i] = match (inherited, own.is_empty()) {
-                (inherited, true) => inherited,
-                (None, false) => Some(Arc::new(own)),
-                (Some(inherited), false) => {
-                    let mut all = (*inherited).clone();
-                    all.extend(own.into_iter().filter(|a| !inherited.contains(a)));
-                    Some(Arc::new(all))
+        if reaches.iter().any(|r| !r.is_empty()) {
+            let mut groups: Vec<Vec<u32>> = Vec::new();
+            let mut active: Vec<u32> = vec![NONE; n];
+            for i in 0..n {
+                let parent = self.nodes[i].parent;
+                let inherited = if parent != NONE {
+                    active[parent as usize]
+                } else {
+                    NONE
+                };
+                let own = std::mem::take(&mut reaches[i]);
+                let group = match (inherited != NONE, own.is_empty()) {
+                    (_, true) => inherited,
+                    (false, false) => {
+                        let id = groups.len() as u32;
+                        groups.push(own);
+                        id
+                    }
+                    (true, false) => {
+                        let mut all = groups[inherited as usize].clone();
+                        for a in own {
+                            if !all.contains(&a) {
+                                all.push(a);
+                            }
+                        }
+                        let id = groups.len() as u32;
+                        groups.push(all);
+                        id
+                    }
+                };
+                active[i] = group;
+                if !changed[i]
+                    && group != NONE
+                    && let Some(element) = self.element(i as u32)
+                {
+                    changed[i] = groups[group as usize]
+                        .iter()
+                        .any(|&a| anchors[a as usize].subject.matches(element, &cx));
                 }
-            };
-            if !changed[i]
-                && let Some(active) = &active[i]
-                && let Some(element) = self.element(i as u32)
-            {
-                changed[i] = active
-                    .iter()
-                    .any(|&a| anchors[a as usize].subject.matches(element, &cx));
             }
         }
         for (node, changed) in self.nodes.iter_mut().zip(changed) {
@@ -3177,7 +3193,8 @@ mod tests {
         let inp = doc.get_element_by_id("inp").unwrap();
         let other = doc.get_element_by_id("other").unwrap();
         let device = Device::default();
-        let (s0, p0) = style_document_kept(&doc, device, &mut Subresources::none(), None, true).unwrap();
+        let (_s0, p0) =
+            style_document_kept(&doc, device, &mut Subresources::none(), None, true).unwrap();
         let prior0 = p0.unwrap();
 
         // Hovering #btn restyles #btn and #btn:hover + #sib.

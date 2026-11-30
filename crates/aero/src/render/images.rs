@@ -1022,6 +1022,42 @@ pub(crate) fn load_inline_svgs_kept(
                 if reuse_nodes.is_none() {
                     memo.svg_nodes.push(id);
                 }
+                // Fast path: if this SVG was previously cached (so it had no `<use>`
+                // sprite references) and no node in its subtree was mutated since
+                // `prior.generation`, verify its element styles without allocating.
+                if !verify
+                    && let Some(prior) = prior
+                    && doc.subtree_generation(id) <= prior.generation
+                    && let Some((kept_styles, image)) = prior.entries.get(&id)
+                {
+                    let mut walk = vec![id];
+                    let mut k = 0usize;
+                    let mut matched = true;
+                    while let Some(n) = walk.pop() {
+                        if let Some(el) = DomElement::new(doc, n)
+                            && let Some(style) = styled.tree.styles.get(&el)
+                        {
+                            match kept_styles.get(k) {
+                                Some(a) if Arc::ptr_eq(a, style) || **a == **style => k += 1,
+                                _ => {
+                                    matched = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let mut child = doc.node(n).first_child;
+                        while let Some(c) = child {
+                            walk.push(c);
+                            child = doc.node(c).next_sibling;
+                        }
+                    }
+                    if matched && k == kept_styles.len() {
+                        cache.svgs.insert(id, image.clone());
+                        memo.entries
+                            .insert(id, (kept_styles.clone(), image.clone()));
+                        continue;
+                    }
+                }
                 // Sprite references (`<use href="#icon">`) to elements outside this subtree.
                 let mut defs = String::new();
                 let mut stack = vec![id];
