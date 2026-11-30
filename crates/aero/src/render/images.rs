@@ -379,13 +379,14 @@ fn load_all_cached(inputs: &[&[u8]]) -> Vec<Option<Arc<ImageData>>> {
 pub(crate) struct DocImagesMemo {
     image_epoch: u64,
     viewport_width: u32,
-    had_missing: bool,
+    /// Image-bearing nodes whose resolved URL was not yet in `resources`.
+    missing: Vec<(NodeId, url::Url)>,
     by_node: HashMap<NodeId, Arc<ImageData>>,
     broken: Vec<NodeId>,
 }
 
 /// `load_document_images_for` reusing `prior` when image-bearing DOM nodes and
-/// relevant resources have not changed.
+/// viewport width have not changed; only previously missing URLs are re-checked.
 pub(crate) fn load_document_images_kept(
     doc: &Document,
     resources: &mut Subresources<'_>,
@@ -399,27 +400,57 @@ pub(crate) fn load_document_images_kept(
         && let Some(prior) = prior
         && prior.image_epoch == image_epoch
         && prior.viewport_width == width_bits
-        && !prior.had_missing
     {
         let mut cache = ImageCache::default();
         cache.by_node.clone_from(&prior.by_node);
         cache.broken.clone_from(&prior.broken);
+        let mut next_missing: Vec<(NodeId, url::Url)> = Vec::new();
+        if !prior.missing.is_empty() {
+            let mut uses: Vec<(NodeId, usize)> = Vec::new();
+            let mut urls: HashMap<String, usize> = HashMap::default();
+            let mut bytes = Vec::new();
+            for (id, url) in &prior.missing {
+                let key = url.to_string();
+                let index = match urls.get(&key) {
+                    Some(&index) => Some(index),
+                    None => resources.get(url).map(|data| {
+                        bytes.push(data);
+                        urls.insert(key, bytes.len() - 1);
+                        bytes.len() - 1
+                    }),
+                };
+                match index {
+                    Some(index) => uses.push((*id, index)),
+                    None => next_missing.push((*id, url.clone())),
+                }
+            }
+            if !uses.is_empty() {
+                let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
+                let decoded = load_all_cached(&inputs);
+                for (id, index) in uses {
+                    match &decoded[index] {
+                        Some(image) => {
+                            cache.by_node.insert(id, image.clone());
+                        }
+                        None => cache.broken.push(id),
+                    }
+                }
+            }
+        }
         let memo = DocImagesMemo {
             image_epoch,
             viewport_width: width_bits,
-            had_missing: prior.had_missing,
-            by_node: prior.by_node.clone(),
-            broken: prior.broken.clone(),
+            missing: next_missing,
+            by_node: cache.by_node.clone(),
+            broken: cache.broken.clone(),
         };
         return (cache, Some(memo));
     }
-    let missing_before = resources.missing_len();
-    let cache = load_document_images_for(doc, resources, viewport_width);
-    let had_missing = resources.missing_len() > missing_before;
+    let (cache, missing) = load_document_images_with_missing(doc, resources, viewport_width);
     let memo = keep.then(|| DocImagesMemo {
         image_epoch,
         viewport_width: width_bits,
-        had_missing,
+        missing,
         by_node: cache.by_node.clone(),
         broken: cache.broken.clone(),
     });
@@ -438,12 +469,21 @@ pub fn load_document_images_for(
     resources: &mut Subresources<'_>,
     viewport_width: f32,
 ) -> ImageCache {
+    load_document_images_with_missing(doc, resources, viewport_width).0
+}
+
+fn load_document_images_with_missing(
+    doc: &Document,
+    resources: &mut Subresources<'_>,
+    viewport_width: f32,
+) -> (ImageCache, Vec<(NodeId, url::Url)>) {
     let device = aero_style::Device {
         viewport_width,
         ..aero_style::Device::default()
     };
     // Find every image first, then decode them together.
     let mut uses: Vec<(NodeId, usize)> = Vec::new();
+    let mut missing: Vec<(NodeId, url::Url)> = Vec::new();
     let mut urls: HashMap<String, usize> = HashMap::default();
     let mut bytes = Vec::new();
     let mut visit = |id: NodeId| {
@@ -467,8 +507,9 @@ pub fn load_document_images_for(
                     bytes.len() - 1
                 }),
             };
-            if let Some(index) = index {
-                uses.push((id, index));
+            match index {
+                Some(index) => uses.push((id, index)),
+                None => missing.push((id, url)),
             }
         }
     };
@@ -501,7 +542,7 @@ pub fn load_document_images_for(
             None => cache.broken.push(id),
         }
     }
-    cache
+    (cache, missing)
 }
 
 /// How an `<img>`'s load stands, for script (`complete`, `naturalWidth`, load
