@@ -1522,6 +1522,15 @@ impl Document {
     fn node_mut(&mut self, id: NodeId) -> &mut Node {
         self.get_mut(id).expect("valid owned node")
     }
+    /// Mutates tree-link pointers on a sibling node without stamping its own
+    /// `touched` or `desc_gen` (the parent and inserted node are already stamped).
+    fn node_link_mut(&mut self, id: NodeId) -> &mut Node {
+        self.slots
+            .get_mut(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .and_then(|s| s.node.as_mut())
+            .expect("valid owned node")
+    }
 
     fn ancestors(&self, node: NodeId) -> Vec<NodeId> {
         let mut ancestors = Vec::new();
@@ -1621,7 +1630,7 @@ impl Document {
             self.node_mut(parent).first_child = next;
         }
         if let Some(next) = next {
-            self.node_mut(next).previous_sibling = prev;
+            self.node_link_mut(next).previous_sibling = prev;
         } else if let Some(parent) = parent {
             self.node_mut(parent).last_child = prev;
         }
@@ -1693,12 +1702,12 @@ impl Document {
         node.previous_sibling = prev;
         node.next_sibling = before;
         if let Some(prev) = prev {
-            self.node_mut(prev).next_sibling = Some(child);
+            self.node_link_mut(prev).next_sibling = Some(child);
         } else {
             self.node_mut(parent).first_child = Some(child);
         }
         if let Some(next) = before {
-            self.node_mut(next).previous_sibling = Some(child);
+            self.node_link_mut(next).previous_sibling = Some(child);
         } else {
             self.node_mut(parent).last_child = Some(child);
         }
@@ -1745,7 +1754,7 @@ impl Document {
         node.previous_sibling = prev;
         node.next_sibling = None;
         if let Some(prev) = prev {
-            self.node_mut(prev).next_sibling = Some(child);
+            self.node_link_mut(prev).next_sibling = Some(child);
         } else {
             self.node_mut(parent).first_child = Some(child);
         }
