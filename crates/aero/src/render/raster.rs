@@ -1871,7 +1871,7 @@ fn band_reach(
                     continue;
                 }
                 if let Some((tx, ty)) = is_translation(*matrix) {
-                    shifts.push((-tx, -ty));
+                    shifts.push((tx, ty));
                     transform_shifts.push(true);
                     open.push(Some(0));
                     index += 1;
@@ -2088,7 +2088,7 @@ pub fn rerasterize_images(
             }
             DisplayItem::PushTransform { matrix } => {
                 if let Some((tx, ty)) = is_translation(*matrix) {
-                    shifts.push((-tx, -ty));
+                    shifts.push((tx, ty));
                     transforms.push(false);
                 } else {
                     non_local_depth += 1;
@@ -2419,7 +2419,7 @@ pub fn scroll_image(
                 }
                 DisplayItem::PushTransform { matrix } => {
                     if let Some((tx, ty)) = is_translation(*matrix) {
-                        shifts.push((-tx, -ty));
+                        shifts.push((tx, ty));
                         transforms.push(false);
                     } else {
                         transforms.push(true);
@@ -2970,7 +2970,7 @@ pub fn rerasterize_diff(
                     }
                     DisplayItem::PushTransform { matrix } => {
                         if let Some((tx, ty)) = is_translation(*matrix) {
-                            shifts.push((-tx, -ty));
+                            shifts.push((tx, ty));
                             transforms.push(false);
                             if in_range {
                                 range_shift_delta += 1;
@@ -3380,7 +3380,7 @@ fn rasterize_rect(
                     continue;
                 }
                 if let Some((tx, ty)) = is_translation(*matrix) {
-                    shifts.push((-tx, -ty));
+                    shifts.push((tx, ty));
                     transforms.push(TransformMode::Shift);
                     index += 1;
                     continue;
@@ -4294,5 +4294,62 @@ mod tests {
         assert!(rerasterize_diff(&old, &new, &mut img, 0., &offsets));
         let full = rasterize_scrolled(&new, 160, 0., &offsets).unwrap();
         assert_eq!(img.as_raw(), full.as_raw());
+    }
+
+    #[test]
+    fn pure_translation_transforms_shift_in_positive_direction() {
+        let old = DisplayList {
+            items: vec![
+                // Outer negative translation (e.g. `transform: translate(-50%, -50%)`)
+                // wrapping an inner positive translation (e.g. `embed()` content box).
+                DisplayItem::PushTransform {
+                    matrix: [1., 0., 0., 1., -40., -30.],
+                },
+                DisplayItem::PushTransform {
+                    matrix: [1., 0., 0., 1., 100., 60.],
+                },
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 5.,
+                        y: 5.,
+                        width: 20.,
+                        height: 10.,
+                    },
+                    color: [220, 40, 60, 255],
+                },
+                DisplayItem::PopTransform,
+                DisplayItem::PopTransform,
+            ],
+            boxes: Vec::new(),
+            content_height: 120.,
+            width: 160,
+            images: Vec::new(),
+        };
+        let offsets = ScrollOffsets::default();
+        let mut img = rasterize_scrolled(&old, 120, 0., &offsets).unwrap();
+        // Net translation is (+60, +30), so (5..25, 5..15) lands at (65..85, 35..45).
+        assert_eq!(img.get_pixel(70, 40).0, [220, 40, 60, 255]);
+        assert_eq!(img.get_pixel(10, 10).0, [255, 255, 255, 255]);
+
+        let mut new = DisplayList {
+            items: old.items.clone(),
+            boxes: Vec::new(),
+            content_height: old.content_height,
+            width: old.width,
+            images: Vec::new(),
+        };
+        new.items[2] = DisplayItem::Rect {
+            rect: Rect {
+                x: 5.,
+                y: 5.,
+                width: 20.,
+                height: 10.,
+            },
+            color: [30, 180, 90, 255],
+        };
+        assert!(rerasterize_diff(&old, &new, &mut img, 0., &offsets));
+        let full = rasterize_scrolled(&new, 120, 0., &offsets).unwrap();
+        assert_eq!(img.as_raw(), full.as_raw());
+        assert_eq!(img.get_pixel(70, 40).0, [30, 180, 90, 255]);
     }
 }
