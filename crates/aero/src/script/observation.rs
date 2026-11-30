@@ -68,8 +68,11 @@ pub(super) struct ObservationCache {
 }
 
 pub(super) struct Snapshot {
-    boxes: HashMap<Owner, Vec<BoxFragment>>,
-    styles: StyleMap,
+    raw_boxes: std::sync::Mutex<Vec<BoxFragment>>,
+    boxes: std::sync::OnceLock<HashMap<Owner, Vec<BoxFragment>>>,
+    /// Populated only when `kept.style_prior()` cannot answer lookups (e.g.
+    /// `AERO_NO_MEMO`, `::marker` pseudo-styles, or container query restyles).
+    styles: Option<StyleMap>,
     /// The cascade had `@container` rules (see `ObservationCache`).
     container_rules: bool,
     /// The layout's items (without box metrics), whose kept groups are
@@ -84,9 +87,24 @@ pub(super) struct Snapshot {
     missing: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum StyleLookup<'a> {
+    Map(&'a StyleMap),
+    Prior(&'a crate::style::StylePrior),
+}
+
+impl<'a> StyleLookup<'a> {
+    fn get(&self, owner: Owner) -> Option<&'a Arc<ComputedStyle>> {
+        match *self {
+            Self::Map(map) => map.get(&owner),
+            Self::Prior(prior) => prior.style_for(owner.0, owner.1),
+        }
+    }
+}
+
 /// Computed styles of a document, from a full snapshot or a style-only
 /// cascade; only reads that need no box metrics.
-pub(super) struct Styles<'a>(&'a StyleMap);
+pub(super) struct Styles<'a>(StyleLookup<'a>);
 
 /// The CSSOM View client and scroll areas of an element (`client*`,
 /// `scrollWidth/Height`), in CSS pixels.
@@ -216,11 +234,14 @@ impl ObservationCache {
         }
         if self.styles.as_ref().is_some_and(|(k, _)| *k == key) {
             let (_, styles) = self.styles.as_ref().expect("matching styles");
-            return Ok(Styles(styles));
+            return Ok(Styles(StyleLookup::Map(styles)));
         }
         self.snapshot(document, view, key)?;
         Ok(Styles(
-            &self.snapshot.as_ref().expect("matching observation").styles,
+            self.snapshot
+                .as_ref()
+                .expect("matching observation")
+                .style_lookup(),
         ))
     }
 }
@@ -401,25 +422,32 @@ impl Snapshot {
         )?;
         let container_rules = prepared.container_rules;
         let missing = std::mem::take(&mut prepared.missing_resources);
-        let styles = style_map(prepared.styled.take());
-        if previous.is_some() && std::env::var_os("AERO_VERIFY_MEMO").is_some() {
+        let verify = previous.is_some() && std::env::var_os("AERO_VERIFY_MEMO").is_some();
+        let has_marker = prepared.styled.as_ref().is_some_and(|s| {
+            s.tree
+                .pseudo_styles
+                .keys()
+                .any(|(_, p)| *p == aero_style::PseudoElement::Marker)
+        });
+        let can_use_prior = !verify
+            && !has_marker
+            && !prepared.restyled_containers
+            && kept.as_ref().and_then(|k| k.style_prior()).is_some();
+        let styles = if can_use_prior {
+            None
+        } else {
+            Some(style_map(prepared.styled.take()))
+        };
+        if verify {
             let mut flat = crate::render::flatten_kept_list(document, &prepared.display_list);
             flat.boxes = std::mem::take(&mut prepared.display_list.boxes);
-            verify_memo(document, view, &flat, &styles);
+            verify_memo(document, view, &flat, styles.as_ref().expect("built for verify"));
             prepared.display_list.boxes = flat.boxes;
         }
-        let mut boxes: HashMap<Owner, Vec<BoxFragment>> = HashMap::with_capacity_and_hasher(
-            prepared.display_list.boxes.len(),
-            Default::default(),
-        );
-        for fragment in std::mem::take(&mut prepared.display_list.boxes) {
-            boxes
-                .entry((fragment.metrics.node, fragment.metrics.pseudo))
-                .or_default()
-                .push(fragment);
-        }
+        let raw_boxes = std::mem::take(&mut prepared.display_list.boxes);
         Ok(Self {
-            boxes,
+            raw_boxes: std::sync::Mutex::new(raw_boxes),
+            boxes: std::sync::OnceLock::new(),
             styles,
             container_rules,
             display_list: prepared.display_list,
@@ -427,6 +455,37 @@ impl Snapshot {
             kept,
             missing,
         })
+    }
+
+    fn boxes(&self) -> &HashMap<Owner, Vec<BoxFragment>> {
+        self.boxes.get_or_init(|| {
+            let raw = std::mem::take(
+                &mut *self
+                    .raw_boxes
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()),
+            );
+            let mut boxes: HashMap<Owner, Vec<BoxFragment>> =
+                HashMap::with_capacity_and_hasher(raw.len(), Default::default());
+            for fragment in raw {
+                boxes
+                    .entry((fragment.metrics.node, fragment.metrics.pseudo))
+                    .or_default()
+                    .push(fragment);
+            }
+            boxes
+        })
+    }
+
+    fn style_lookup(&self) -> StyleLookup<'_> {
+        if let Some(map) = &self.styles {
+            StyleLookup::Map(map)
+        } else if let Some(prior) = self.kept.as_ref().and_then(|k| k.style_prior()) {
+            StyleLookup::Prior(prior)
+        } else {
+            static EMPTY: std::sync::OnceLock<StyleMap> = std::sync::OnceLock::new();
+            StyleLookup::Map(EMPTY.get_or_init(StyleMap::default))
+        }
     }
 
     /// Subresources the layout needed but the view did not supply.
@@ -437,7 +496,7 @@ impl Snapshot {
     /// The content box size of an element's first box fragment (an iframe's
     /// viewport), if it has one.
     pub fn content_size(&self, node: NodeId) -> Option<(f32, f32)> {
-        let fragment = self.boxes.get(&(node, None))?.first()?;
+        let fragment = self.boxes().get(&(node, None))?.first()?;
         Some(fragment.metrics.content_size)
     }
 
@@ -445,7 +504,7 @@ impl Snapshot {
     /// coordinates (where an iframe paints its document).
     pub fn content_box(&self, node: NodeId) -> Option<Rect> {
         Some(
-            self.boxes
+            self.boxes()
                 .get(&(node, None))?
                 .first()?
                 .metrics
@@ -510,8 +569,8 @@ impl Snapshot {
                 ..Default::default()
             };
         }
-        let Some(first) = self
-            .boxes
+        let boxes = self.boxes();
+        let Some(first) = boxes
             .get(&(node, None))
             .and_then(|boxes| boxes.first())
         else {
@@ -538,7 +597,7 @@ impl Snapshot {
         let (mut extent_x, mut extent_y) = (x + width, y + height);
         let mut pending: Vec<NodeId> = document.children(node).collect();
         while let Some(id) = pending.pop() {
-            for fragment in self.boxes.get(&(id, None)).into_iter().flatten() {
+            for fragment in boxes.get(&(id, None)).into_iter().flatten() {
                 let rect = fragment.metrics.border_box;
                 extent_x = extent_x.max(rect.x + rect.width + metrics.padding[1]);
                 extent_y = extent_y.max(rect.y + rect.height + metrics.padding[2]);
@@ -569,7 +628,7 @@ impl Snapshot {
         const INSET: f32 = 2.;
         const MIN_LENGTH: f32 = 20.;
         let Some(first) = self
-            .boxes
+            .boxes()
             .get(&(node, None))
             .and_then(|boxes| boxes.first())
         else {
@@ -628,7 +687,7 @@ impl Snapshot {
         offsets: &crate::render::ScrollOffsets,
         height: f32,
     ) -> Vec<Rect> {
-        self.boxes
+        self.boxes()
             .get(&(node, None))
             .into_iter()
             .flatten()
@@ -638,11 +697,12 @@ impl Snapshot {
 
     #[cfg(test)]
     pub fn names(&self, node: NodeId, pseudo: &str) -> Vec<String> {
-        names(&self.styles, node, pseudo)
+        names(self.style_lookup(), node, pseudo)
     }
 
     pub fn resolved(&self, node: NodeId, pseudo: &str, property: &str) -> String {
-        resolved(&self.styles, Some(&self.boxes), node, pseudo, property)
+        let boxes = (!layout_independent(property)).then(|| self.boxes());
+        resolved(self.style_lookup(), boxes, node, pseudo, property)
     }
 }
 
@@ -659,8 +719,8 @@ fn owner(node: NodeId, pseudo: &str) -> Option<Owner> {
     ))
 }
 
-fn names(styles: &StyleMap, node: NodeId, pseudo: &str) -> Vec<String> {
-    let Some(style) = owner(node, pseudo).and_then(|owner| styles.get(&owner)) else {
+fn names(styles: StyleLookup<'_>, node: NodeId, pseudo: &str) -> Vec<String> {
+    let Some(style) = owner(node, pseudo).and_then(|owner| styles.get(owner)) else {
         return Vec::new();
     };
     let mut names = supported_longhands().to_vec();
@@ -676,7 +736,7 @@ fn names(styles: &StyleMap, node: NodeId, pseudo: &str) -> Vec<String> {
 /// The resolved value of `property`; `boxes` gives the used box metrics,
 /// absent only for `layout_independent` properties.
 fn resolved(
-    styles: &StyleMap,
+    styles: StyleLookup<'_>,
     boxes: Option<&HashMap<Owner, Vec<BoxFragment>>>,
     node: NodeId,
     pseudo: &str,
@@ -685,7 +745,7 @@ fn resolved(
     let Some(owner) = owner(node, pseudo) else {
         return String::new();
     };
-    let Some(style) = styles.get(&owner) else {
+    let Some(style) = styles.get(owner) else {
         return String::new();
     };
     if property.starts_with("--") {
@@ -767,8 +827,8 @@ impl Snapshot {
     /// as one required line break, `<p>` as two, tabs between table cells and
     /// newlines between rows; hidden and undisplayed content is skipped.
     pub fn inner_text(&self, document: &Document, node: NodeId) -> Option<String> {
-        let style = self.styles.get(&(node, None))?;
-        if style.display == Display::None || !self.boxes.contains_key(&(node, None)) {
+        let style = self.style_lookup().get((node, None))?;
+        if style.display == Display::None || !self.boxes().contains_key(&(node, None)) {
             return None;
         }
         let mut items = Vec::new();
@@ -828,7 +888,7 @@ impl Snapshot {
                     ));
                 }
                 NodeKind::Element(element) => {
-                    let Some(child_style) = self.styles.get(&(child, None)) else {
+                    let Some(child_style) = self.style_lookup().get((child, None)) else {
                         continue;
                     };
                     if child_style.display == Display::None {
@@ -877,8 +937,8 @@ impl Snapshot {
                             document.node(id).next_sibling
                         })
                         .any(|id| {
-                            self.styles
-                                .get(&(id, None))
+                            self.style_lookup()
+                                .get((id, None))
                                 .is_some_and(|s| s.display == wanted)
                         })
                     };
@@ -899,7 +959,8 @@ impl Snapshot {
     /// initial containing block when that is null or the body) and size, all
     /// ignoring transforms. None when the element has no box.
     pub fn offset(&self, document: &Document, node: NodeId) -> Option<(Option<NodeId>, Rect)> {
-        let fragments = self.boxes.get(&(node, None))?;
+        let boxes = self.boxes();
+        let fragments = boxes.get(&(node, None))?;
         let first = fragments.first()?.metrics.border_box;
         let (mut right, mut bottom) = (first.x + first.width, first.y + first.height);
         for fragment in fragments {
@@ -911,14 +972,15 @@ impl Snapshot {
             matches!(&document.node(id).kind, NodeKind::Element(e)
                 if &*e.name.ns == "http://www.w3.org/1999/xhtml" && names.contains(&&*e.name.local))
         };
-        let style = self.styles.get(&(node, None));
+        let styles = self.style_lookup();
+        let style = styles.get((node, None));
         let fixed = style.is_some_and(|s| s.position == Position::Fixed);
         let mut parent = None;
         if !fixed && !html_name(node, &["body", "html"]) {
             let positioned = style.is_some_and(|s| s.position != Position::Static);
             let mut ancestor = document.node(node).parent;
             while let Some(id) = ancestor {
-                if let Some(ancestor_style) = self.styles.get(&(id, None))
+                if let Some(ancestor_style) = styles.get((id, None))
                     && (ancestor_style.position != Position::Static
                         || html_name(id, &["body"])
                         || (!positioned && html_name(id, &["td", "th", "table"])))
@@ -931,7 +993,7 @@ impl Snapshot {
         }
         let origin = parent
             .filter(|&id| !html_name(id, &["body"]))
-            .and_then(|id| self.boxes.get(&(id, None))?.first())
+            .and_then(|id| boxes.get(&(id, None))?.first())
             .map_or((0., 0.), |fragment| {
                 let metrics = &fragment.metrics;
                 (

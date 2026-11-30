@@ -186,6 +186,9 @@ pub(crate) struct PreparedLayout<'a> {
     /// (`styled`, restyled with container sizes) depend on layout.
     #[cfg_attr(not(feature = "script"), allow(dead_code))]
     pub container_rules: bool,
+    /// True when layout restyled elements for changed query container sizes.
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub restyled_containers: bool,
 }
 
 pub(crate) fn prepare_document_layout<'a>(
@@ -292,6 +295,13 @@ pub(crate) struct KeptLayout {
     web_fonts: Option<render::WebFontsMemo>,
     /// (document root, width, height, resource generation, web face generation).
     inputs: (crate::dom::NodeId, u32, u32, u64, u64),
+}
+
+#[cfg(feature = "script")]
+impl KeptLayout {
+    pub(crate) fn style_prior(&self) -> Option<&crate::style::StylePrior> {
+        self.styles.as_ref()
+    }
 }
 
 /// `prepare_layout` that, given `keep` (the previous kept layout, if any, and
@@ -403,12 +413,14 @@ pub(crate) fn prepare_layout_kept<'a>(
                 layout_us: 0,
                 discovery_skipped: true,
                 container_rules,
+                restyled_containers: false,
             },
             None,
         ));
     }
 
     let mut next_kept = None;
+    let mut restyled_containers = false;
     let mut display_list = if let Some(current) = &styled {
         let faces = render::text::web_faces_generation();
         let inputs = |resources| (doc.root, width, height, resources, faces);
@@ -441,6 +453,7 @@ pub(crate) fn prepare_layout_kept<'a>(
             });
         }
         if let Some(restyled) = restyled {
+            restyled_containers = true;
             styled = Some(restyled);
         }
         list
@@ -487,6 +500,7 @@ pub(crate) fn prepare_layout_kept<'a>(
             layout_us,
             discovery_skipped: false,
             container_rules,
+            restyled_containers,
         },
         next_kept,
     ))

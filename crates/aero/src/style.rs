@@ -1560,6 +1560,26 @@ impl StylePrior {
     pub(crate) fn set_measured(&mut self, sizes: Arc<ContainerSizes>) {
         self.measured = Some(sizes);
     }
+
+    /// O(1) lookup of an element's (or `::before`/`::after`) computed style by arena index.
+    #[cfg(feature = "script")]
+    pub(crate) fn style_for(
+        &self,
+        node: NodeId,
+        pseudo: Option<crate::render::BoxPseudo>,
+    ) -> Option<&Arc<aero_style::ComputedStyle>> {
+        let kept = self
+            .styles
+            .get(node.arena_index())?
+            .as_ref()
+            .filter(|k| k.node == node)?;
+        match pseudo {
+            None => Some(&kept.style),
+            Some(crate::render::BoxPseudo::Before) => kept.pseudos[0].as_ref(),
+            Some(crate::render::BoxPseudo::After) => kept.pseudos[1].as_ref(),
+            Some(crate::render::BoxPseudo::Marker | crate::render::BoxPseudo::Other) => None,
+        }
+    }
 }
 
 /// `style_snapshot` that takes element styles from `prior` where they still
