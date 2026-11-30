@@ -111,8 +111,14 @@ fn codecs_supported(mime: &str) -> Option<bool> {
 // `mediaCanPlay(type, mse)`: "probably", "maybe" or "" (canPlayType;
 // MediaSource.isTypeSupported takes any non-empty answer).
 native!(media_can_play, false, realm, |ctx| {
+    thread_local! {
+        static CACHE: RefCell<HashMap<(String, bool), &'static str>> = RefCell::default();
+    }
     let mime = ctx.string(0)?;
     let mse = ctx.boolean(1);
+    if let Some(answer) = CACHE.with(|c| c.borrow().get(&(mime.clone(), mse)).copied()) {
+        return Ok(answer.to_owned());
+    }
     let essence = mime
         .split(';')
         .next()
@@ -141,14 +147,22 @@ native!(media_can_play, false, realm, |ctx| {
                 | "video/quicktime"
         )
     };
-    if !known || !player::available() {
-        return Ok(String::new());
-    }
-    Ok(match codecs_supported(&mime) {
-        Some(true) => "probably".to_owned(),
-        Some(false) => String::new(),
-        None => "maybe".to_owned(),
-    })
+    let answer: &'static str = if !known || !player::available() {
+        ""
+    } else {
+        match codecs_supported(&mime) {
+            Some(true) => "probably",
+            Some(false) => "",
+            None => "maybe",
+        }
+    };
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() < 256 {
+            c.insert((mime, mse), answer);
+        }
+    });
+    Ok(answer.to_owned())
 });
 
 // `mediaPlayerUrl(video, url)`: a player for a media URL; its id.
