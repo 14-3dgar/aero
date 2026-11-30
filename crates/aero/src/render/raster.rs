@@ -1761,6 +1761,12 @@ fn band_plan(list: &DisplayList, height: u32, max_bands: usize) -> (usize, u32) 
     (bands, if bands > 1 { pad } else { 0 })
 }
 
+/// True when `matrix` is singular (zero area, e.g. `scaleX(0)` or `scale(0)`),
+/// so its group paints no pixels and can be culled.
+fn is_singular(m: [f32; 6]) -> bool {
+    (m[0] * m[3] - m[1] * m[2]).abs() < 1e-6
+}
+
 /// Translation offset when `matrix` is a pure 2D translation (no scale,
 /// rotation or skew), which can be applied as a coordinate shift instead of
 /// an offscreen layer.
@@ -1807,7 +1813,9 @@ fn band_reach(list: &DisplayList) -> Option<(u32, (f32, f32))> {
     // pure-translation transforms (Some(0)).
     let mut open: Vec<Option<u32>> = Vec::new();
     let (mut spread, mut pad, mut size) = (0u32, 0u32, (0f32, 0f32));
-    for (index, item) in list.items.iter().enumerate() {
+    let mut index = 0usize;
+    while index < list.items.len() {
+        let item = &list.items[index];
         match item {
             DisplayItem::PushFilter { filters } => {
                 let margin = filter_margin(filters) as u32;
@@ -1819,8 +1827,13 @@ fn band_reach(list: &DisplayList) -> Option<(u32, (f32, f32))> {
                 open.push(Some(margin));
             }
             DisplayItem::PushTransform { matrix } => {
+                if is_singular(*matrix) {
+                    index = group_end(&list.items, index + 1) + 1;
+                    continue;
+                }
                 if is_translation(*matrix).is_some() {
                     open.push(Some(0));
+                    index += 1;
                     continue;
                 }
                 let end = group_end(&list.items, index + 1);
@@ -1847,6 +1860,7 @@ fn band_reach(list: &DisplayList) -> Option<(u32, (f32, f32))> {
             }
             _ => {}
         }
+        index += 1;
     }
     // Rounding when the layer is placed: a pixel either way.
     Some((pad, (size.0.ceil() + 2., size.1.ceil() + 2.)))
@@ -3249,7 +3263,7 @@ fn rasterize_rect(
                 canvas.push_filter(filters.clone());
             }
             DisplayItem::PushTransform { matrix } => {
-                if clip.width <= 0. || clip.height <= 0. {
+                if clip.width <= 0. || clip.height <= 0. || is_singular(*matrix) {
                     index = skip_group(
                         &list.items,
                         index + 1,
@@ -3268,7 +3282,25 @@ fn rasterize_rect(
                 // that can show through the clip lands in the layer; the
                 // clip applies in viewport coordinates when it composites.
                 let m = to_viewport(*matrix, scroll_x, scroll_y);
+                let end = group_end(&list.items, index + 1);
                 let content = group_bounds(&list.items, index + 1).map(|r| scrolled(&r));
+                let has_unbounded = list.items[index + 1..end].iter().any(|item| match item {
+                    DisplayItem::PushScroll { .. }
+                    | DisplayItem::PushSticky { .. }
+                    | DisplayItem::PushFixed => true,
+                    DisplayItem::PushFilter { filters } => filter_margin(filters) > 0,
+                    _ => false,
+                });
+                if !has_unbounded {
+                    let visible = content.is_some_and(|c| {
+                        let b = clip.intersect(transform_rect(m, c));
+                        b.width > 0. && b.height > 0.
+                    });
+                    if !visible {
+                        index = (end + 1).min(list.items.len());
+                        continue;
+                    }
+                }
                 let (ox, oy) = local_origin(m, clip, content, (band.width, band.height));
                 let moved = [
                     m[0],
