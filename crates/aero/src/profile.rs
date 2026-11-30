@@ -23,6 +23,11 @@ pub fn cookie_jar() -> crate::net::CookieJar {
     }
 }
 
+/// The disk HTTP cache directory of the profile.
+pub fn http_cache_dir() -> Option<PathBuf> {
+    directory().map(|dir| dir.join("http-cache"))
+}
+
 /// The Web Storage of the profile.
 pub fn web_storage() -> std::sync::Arc<crate::storage::WebStorage> {
     match directory() {

@@ -255,6 +255,10 @@ impl Fetcher {
     }
 
     pub fn with_cookies(cookies: Arc<CookieJar>) -> Self {
+        Self::with_profile(cookies, None)
+    }
+
+    pub fn with_profile(cookies: Arc<CookieJar>, cache_dir: Option<std::path::PathBuf>) -> Self {
         Self {
             agent: Self::config().build().into(),
             fresh: Self::config()
@@ -263,7 +267,10 @@ impl Fetcher {
                 .build()
                 .into(),
             cookies,
-            cache: http_cache::HttpCache::default(),
+            cache: match cache_dir {
+                Some(dir) => http_cache::HttpCache::persistent(dir),
+                None => http_cache::HttpCache::default(),
+            },
         }
     }
 

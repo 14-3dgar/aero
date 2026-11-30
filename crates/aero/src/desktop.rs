@@ -3486,9 +3486,10 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
             }
         }
     };
-    let fetcher = Arc::new(aero::net::Fetcher::with_cookies(Arc::new(
-        aero::profile::cookie_jar(),
-    )));
+    let fetcher = Arc::new(aero::net::Fetcher::with_profile(
+        Arc::new(aero::profile::cookie_jar()),
+        aero::profile::http_cache_dir(),
+    ));
     let storage = aero::profile::web_storage();
     let resource_pool = aero::resources::ThreadedResourcePool::new();
     // Live pages wake the window when they have a frame or an event; one

@@ -10,9 +10,14 @@
 //! reuses its body. `Vary` is honoured by comparing the request headers it
 //! names. Entries are bounded in size and count, least recently used first
 //! out.
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Minimum freshness lifetime for persisting an entry to the disk cache.
+const MIN_DISK_LIFETIME: Duration = Duration::from_secs(60);
 
 /// Largest response body kept.
 const MAX_ENTRY_BYTES: usize = 8 << 20;
@@ -72,6 +77,103 @@ struct State {
 #[derive(Default)]
 pub(super) struct HttpCache {
     state: Mutex<State>,
+    dir: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DiskMeta {
+    url: String,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    mime_type: Option<String>,
+    charset: Option<String>,
+    vary: Vec<(String, Option<String>)>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    stored_unix_secs: u64,
+    initial_age_secs: u64,
+    lifetime_secs: u64,
+}
+
+fn disk_stem(dir: &Path, url_key: &str) -> PathBuf {
+    let digest = Sha256::digest(url_key.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    dir.join(hex)
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn save_to_disk(dir: &Path, url_key: &str, entry: &Entry) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let stem = disk_stem(dir, url_key);
+    let body_path = stem.with_extension("body");
+    let meta_path = stem.with_extension("json");
+    let meta = DiskMeta {
+        url: url_key.to_owned(),
+        status_text: entry.stored.status_text.clone(),
+        headers: entry.stored.headers.clone(),
+        mime_type: entry.stored.mime_type.clone(),
+        charset: entry.stored.charset.clone(),
+        vary: entry.vary.clone(),
+        etag: entry.etag.clone(),
+        last_modified: entry.last_modified.clone(),
+        stored_unix_secs: now_unix_secs(),
+        initial_age_secs: entry.initial_age.as_secs(),
+        lifetime_secs: entry.lifetime.as_secs(),
+    };
+    let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
+        return;
+    };
+    write_atomic(&body_path, &entry.stored.body);
+    write_atomic(&meta_path, &meta_bytes);
+}
+
+fn load_from_disk(dir: &Path, url_key: &str, clock: u64) -> Option<Entry> {
+    let stem = disk_stem(dir, url_key);
+    let meta_bytes = std::fs::read(stem.with_extension("json")).ok()?;
+    let meta: DiskMeta = serde_json::from_slice(&meta_bytes).ok()?;
+    if meta.url != url_key {
+        return None;
+    }
+    let body = std::fs::read(stem.with_extension("body")).ok()?;
+    if body.len() > MAX_ENTRY_BYTES {
+        return None;
+    }
+    let elapsed = now_unix_secs().saturating_sub(meta.stored_unix_secs);
+    let initial_age = Duration::from_secs(meta.initial_age_secs.saturating_add(elapsed));
+    Some(Entry {
+        stored: Stored {
+            status_text: meta.status_text,
+            headers: meta.headers,
+            mime_type: meta.mime_type,
+            charset: meta.charset,
+            body: std::sync::Arc::new(body),
+        },
+        vary: meta.vary,
+        received: Instant::now(),
+        initial_age,
+        lifetime: Duration::from_secs(meta.lifetime_secs),
+        etag: meta.etag,
+        last_modified: meta.last_modified,
+        used: clock,
+    })
 }
 
 /// The cache key of a URL: without its fragment.
@@ -123,17 +225,47 @@ pub(super) fn bypasses(request_headers: &[(String, String)]) -> bool {
 }
 
 impl HttpCache {
+    pub(super) fn persistent(dir: PathBuf) -> Self {
+        Self {
+            state: Mutex::default(),
+            dir: Some(dir),
+        }
+    }
+
     /// The cache's answer for a GET of `url` whose sent headers are `sent`.
     pub(super) fn lookup(&self, url: &url::Url, sent: &[(String, String)]) -> Lookup {
+        let k = key(url);
+        let clock = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.clock += 1;
+            let clock = state.clock;
+            if let Some(entry) = state.entries.get_mut(&k) {
+                return Self::check_entry(entry, sent, clock);
+            }
+            clock
+        };
+        let Some(dir) = &self.dir else {
+            return Lookup::Miss;
+        };
+        let Some(entry) = load_from_disk(dir, &k, clock) else {
+            return Lookup::Miss;
+        };
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        state.clock += 1;
-        let clock = state.clock;
-        let Some(entry) = state.entries.get_mut(&key(url)) else {
-            return Lookup::Miss;
-        };
+        state.bytes += entry.stored.body.len();
+        if let Some(old) = state.entries.insert(k.clone(), entry) {
+            state.bytes -= old.stored.body.len();
+        }
+        let entry = state.entries.get_mut(&k).expect("just inserted");
+        Self::check_entry(entry, sent, clock)
+    }
+
+    fn check_entry(entry: &mut Entry, sent: &[(String, String)], clock: u64) -> Lookup {
         let matches = entry
             .vary
             .iter()
@@ -233,6 +365,8 @@ impl HttpCache {
             .unwrap_or_else(|poison| poison.into_inner());
         state.clock += 1;
         let used = state.clock;
+        let k = key(url);
+        let persist = self.dir.as_ref().filter(|_| lifetime >= MIN_DISK_LIFETIME);
         let entry = Entry {
             stored,
             vary,
@@ -243,8 +377,11 @@ impl HttpCache {
             last_modified,
             used,
         };
+        if let Some(dir) = persist {
+            save_to_disk(dir, &k, &entry);
+        }
         state.bytes += bytes;
-        if let Some(old) = state.entries.insert(key(url), entry) {
+        if let Some(old) = state.entries.insert(k, entry) {
             state.bytes -= old.stored.body.len();
         }
         while state.bytes > MAX_TOTAL_BYTES || state.entries.len() > MAX_ENTRIES {
