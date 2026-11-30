@@ -266,6 +266,7 @@ impl Document {
             Some(host) => {
                 self.get_mut(root);
                 self.get_mut(host);
+                self.touch_sheets();
             }
             None => self.touch_flat_tree(),
         }

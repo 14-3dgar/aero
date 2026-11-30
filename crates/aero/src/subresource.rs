@@ -74,6 +74,10 @@ impl<'r> Subresources<'r> {
         }
     }
 
+    pub(crate) fn missing_len(&self) -> usize {
+        self.missing.len()
+    }
+
     #[cfg(feature = "script")]
     pub(crate) fn take_missing(&mut self) -> Vec<String> {
         std::mem::take(&mut self.missing)

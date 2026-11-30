@@ -131,6 +131,9 @@ pub struct Document {
     /// does not go through a node (shadow attachment, manual slot assignment,
     /// sheet edits): layout results kept across versions are all stale then.
     flat_epoch: u64,
+    /// Document version of the latest stylesheet, `<base>` or shadow-root
+    /// change that can alter the document's `Stylist`.
+    sheet_epoch: u64,
     pub root: NodeId,
     pub quirks: html5ever::interface::QuirksMode,
     pub parse_errors: Vec<String>,
@@ -1054,6 +1057,7 @@ impl Document {
             slots: Vec::new(),
             version: 0,
             flat_epoch: 0,
+            sheet_epoch: 0,
             root: NodeId {
                 document: id,
                 index: 0,
@@ -1294,15 +1298,33 @@ impl Document {
         slot.touched = version;
         // Character data belongs to its parent's state (`:empty`, text runs):
         // stamp the parent too, so readers need not fold over children.
-        let parent = match &slot.node {
-            Some(node) if !matches!(node.kind, NodeKind::Element(_)) => node.parent,
-            _ => None,
+        let (is_sheet, parent) = match &slot.node {
+            Some(node) => match &node.kind {
+                NodeKind::Element(e) => (
+                    matches!(&*e.name.local, "style" | "link" | "base"),
+                    None,
+                ),
+                _ => (false, node.parent),
+            },
+            None => (false, None),
         };
+        let mut sheet_changed = is_sheet || self.shadow_data(id).is_some();
         if let Some(parent) = parent
             && let Some(slot) = self.slots.get_mut(parent.index as usize)
             && slot.generation == parent.generation
         {
             slot.touched = version;
+            if let Some(Node {
+                kind: NodeKind::Element(e),
+                ..
+            }) = &slot.node
+                && &*e.name.local == "style"
+            {
+                sheet_changed = true;
+            }
+        }
+        if sheet_changed {
+            self.sheet_epoch = version;
         }
         self.mark_descendant_change(id);
         self.slots[index].node.as_mut()
@@ -1378,10 +1400,56 @@ impl Document {
         self.flat_epoch
     }
 
+    /// See `sheet_epoch`.
+    pub fn sheet_epoch(&self) -> u64 {
+        self.sheet_epoch
+    }
+
+    #[cfg(feature = "script")]
+    pub(crate) fn touch_sheets(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.sheet_epoch = self.version;
+    }
+
+    fn is_sheet_node(&self, id: NodeId) -> bool {
+        if self.shadow_root(id).is_some() || self.shadow_data(id).is_some() {
+            return true;
+        }
+        matches!(
+            self.get(id).map(|n| &n.kind),
+            Some(NodeKind::Element(e)) if matches!(&*e.name.local, "style" | "link" | "base")
+        )
+    }
+
+    fn subtree_has_sheet(&self, root: NodeId) -> bool {
+        if self.is_sheet_node(root) {
+            return true;
+        }
+        let Some(first) = self.get(root).and_then(|n| n.first_child) else {
+            return false;
+        };
+        let mut stack = vec![first];
+        while let Some(id) = stack.pop() {
+            if self.is_sheet_node(id) {
+                return true;
+            }
+            if let Some(node) = self.get(id) {
+                if let Some(next) = node.next_sibling {
+                    stack.push(next);
+                }
+                if let Some(child) = node.first_child {
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+
     /// Records a flat-tree or style change that no node access shows.
     pub(crate) fn touch_flat_tree(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.flat_epoch = self.version;
+        self.sheet_epoch = self.version;
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -1501,6 +1569,9 @@ impl Document {
             self.detached.push(id);
         }
         if let Some(parent) = parent {
+            if self.subtree_has_sheet(id) {
+                self.sheet_epoch = self.version;
+            }
             // Every child list change stamps the parent (`touched`), wherever
             // in the list it happened.
             self.node_mut(parent);
@@ -1570,6 +1641,9 @@ impl Document {
             self.node_mut(parent).last_child = Some(child);
         }
         self.node_mut(parent);
+        if self.subtree_has_sheet(child) {
+            self.sheet_epoch = self.version;
+        }
         self.slot_children_changed(parent, child);
         self.adopt_inserted(parent, child);
         self.form_tree_changed(parent, child, true);
@@ -1616,6 +1690,9 @@ impl Document {
             self.node_mut(parent).first_child = Some(child);
         }
         self.node_mut(parent).last_child = Some(child);
+        if self.is_sheet_node(child) {
+            self.sheet_epoch = self.version;
+        }
         if !self.owners.is_empty()
             && let Some(owner) = self.owners.get(&parent).copied()
         {

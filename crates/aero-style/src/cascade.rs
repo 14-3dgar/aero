@@ -938,6 +938,7 @@ thread_local! {
 }
 
 /// Holds stylesheets and a device, and computes styles for element trees.
+#[derive(Clone)]
 pub struct Stylist {
     sheets: Vec<(Origin, Arc<Stylesheet>)>,
     /// The tree scope of each sheet (see [`Element::tree_scope`]).

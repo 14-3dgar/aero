@@ -1374,6 +1374,13 @@ pub(crate) struct StylePrior {
     generation: u32,
     device: Device,
     quirks: bool,
+    /// Cached built stylist for reuse when stylesheets and shadow roots are unchanged.
+    stylist: Stylist,
+    sheet_epoch: u64,
+    flat_epoch: u64,
+    base_href: Option<String>,
+    sheet_diagnostics: Vec<String>,
+    had_missing_sheets: bool,
     /// Holding the sheets keeps their addresses from being reused.
     sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)>,
     /// The tree scope of each sheet, and of each shadow root: the same sheets
@@ -1872,17 +1879,51 @@ pub(crate) fn style_document_kept<'a>(
 ) -> Option<(StyledDocument<'a>, Option<StylePrior>)> {
     let root = document_element(doc)?;
     let generation = doc.begin_render();
-    if let Some(href) = find_base_href(doc) {
-        resources.set_base(&href);
-    }
-    let (mut stylist, sheet_diagnostics, scopes) = author_stylist(doc, device, resources);
+    let quirks = doc.quirks == html5ever::interface::QuirksMode::Quirks;
+    let sheet_epoch = doc.sheet_epoch();
+    let flat_epoch = doc.flat_epoch();
+    let reused_stylist = prior.filter(|prior| {
+        prior.device == device
+            && prior.quirks == quirks
+            && prior.sheet_epoch == sheet_epoch
+            && prior.flat_epoch == flat_epoch
+            && !prior.had_missing_sheets
+    });
+    let (mut stylist, sheet_diagnostics, scopes, base_href, had_missing_sheets) =
+        if let Some(prior) = reused_stylist {
+            if let Some(href) = &prior.base_href {
+                resources.set_base(href);
+            }
+            (
+                prior.stylist.clone(),
+                prior.sheet_diagnostics.clone(),
+                prior.shadow_scopes.clone(),
+                prior.base_href.clone(),
+                false,
+            )
+        } else {
+            let base_href = find_base_href(doc);
+            if let Some(href) = &base_href {
+                resources.set_base(href);
+            }
+            let missing_before = resources.missing_len();
+            let (stylist, sheet_diagnostics, scopes) = author_stylist(doc, device, resources);
+            let had_missing_sheets = resources.missing_len() > missing_before;
+            (
+                stylist,
+                sheet_diagnostics,
+                scopes,
+                base_href,
+                had_missing_sheets,
+            )
+        };
     let sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)> =
         stylist.stylesheets().cloned().collect();
-    let quirks = doc.quirks == html5ever::interface::QuirksMode::Quirks;
     // `:has()` anchors are followed (`mark_has_changes`), except in
     // `::slotted()` and `:host()`: there a change may restyle anything.
     let keep = keep && (!stylist.uses_has() || stylist.has_anchors().is_some());
     let sheet_scopes = stylist.sheet_scopes().to_vec();
+    let compatible_sheets = reused_stylist.is_some();
     if std::env::var_os("AERO_DEBUG_PRIOR").is_some()
         && let Some(prior) = prior
     {
@@ -1892,7 +1933,7 @@ pub(crate) fn style_document_kept<'a>(
             prior.quirks == quirks,
             prior.interaction == doc.interaction,
             doc.flat_epoch() <= prior.version,
-            sheets_compatible(doc, prior, &sheets, &sheet_scopes, &scopes)
+            compatible_sheets || sheets_compatible(doc, prior, &sheets, &sheet_scopes, &scopes)
         );
     }
     let prior = prior.filter(|prior| {
@@ -1900,7 +1941,8 @@ pub(crate) fn style_document_kept<'a>(
             && prior.quirks == quirks
             && prior.interaction == doc.interaction
             && doc.flat_epoch() <= prior.version
-            && sheets_compatible(doc, prior, &sheets, &sheet_scopes, &scopes)
+            && (compatible_sheets
+                || sheets_compatible(doc, prior, &sheets, &sheet_scopes, &scopes))
     });
     // Query containers keep the sizes the last layout measured; the layout
     // after this cascade restyles if they turn out different.
@@ -1933,6 +1975,12 @@ pub(crate) fn style_document_kept<'a>(
         generation,
         device,
         quirks,
+        stylist: stylist.clone(),
+        sheet_epoch,
+        flat_epoch,
+        base_href,
+        sheet_diagnostics: sheet_diagnostics.clone(),
+        had_missing_sheets,
         sheets,
         sheet_scopes,
         shadow_scopes: scopes.clone(),
