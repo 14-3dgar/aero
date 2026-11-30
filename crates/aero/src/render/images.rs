@@ -1032,6 +1032,7 @@ pub(crate) fn load_inline_svgs_kept(
     let pruned =
         prior.filter(|prior| prior.complete && styled.prior_generation == Some(prior.generation));
     let mut by_id: Option<HashMap<String, NodeId>> = None;
+    let mut walk: Vec<NodeId> = Vec::new();
     let mut pending = match reuse_nodes {
         Some(p) => p.svg_nodes.clone(),
         None => vec![doc.root],
@@ -1071,7 +1072,8 @@ pub(crate) fn load_inline_svgs_kept(
                     && doc.subtree_generation(id) <= prior.generation
                     && let Some((kept_styles, image)) = prior.entries.get(&id)
                 {
-                    let mut walk = vec![id];
+                    walk.clear();
+                    walk.push(id);
                     let mut k = 0usize;
                     let mut matched = true;
                     while let Some(n) = walk.pop() {

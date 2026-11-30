@@ -37,6 +37,9 @@ pub(crate) fn load_web_fonts_kept(
 ) -> WebFontsMemo {
     let sheet_epoch = doc.sheet_epoch();
     // (family, weight, italic) combinations in use; only their best-matching faces are fetched.
+    // Deduplicate by (font_family Arc ptr, weight, italic) first so shared styles avoid
+    // hashing font family strings for every element on large documents.
+    let mut seen_font: aero_style::FxHashSet<(usize, u16, bool)> = Default::default();
     let mut raw_used: aero_style::FxHashSet<(&str, u16, bool)> = Default::default();
     for style in styled
         .tree
@@ -45,6 +48,10 @@ pub(crate) fn load_web_fonts_kept(
         .chain(styled.tree.pseudo_styles.values())
     {
         let italic = style.font_style != aero_style::FontStyle::Normal;
+        let ptr = style.font_family.as_ptr() as usize;
+        if !seen_font.insert((ptr, style.font_weight, italic)) {
+            continue;
+        }
         for family in style.font_family.iter() {
             if let FontFamily::Named(name) = family {
                 raw_used.insert((name.as_ref(), style.font_weight, italic));
