@@ -878,7 +878,13 @@ impl<'a> Snapshot<'a> {
     /// used), the subtree of an element that will keep its style and whose
     /// descendants did not change since the prior cascade is left out: its
     /// descendants keep their styles too (see `fill_skipped`).
-    fn new(root: DomElement<'a>, scopes: &ShadowScopes, skip: Option<(&StylePrior, bool)>) -> Self {
+    fn new(
+        root: DomElement<'a>,
+        scopes: &ShadowScopes,
+        prior: Option<&StylePrior>,
+        skip: bool,
+        siblings: bool,
+    ) -> Self {
         let doc = root.doc;
         let ui = &doc.interaction;
         // Elements that contain the hovered/active/focused node are its inclusive
@@ -902,6 +908,18 @@ impl<'a> Snapshot<'a> {
             ancestors(ui.active),
             ancestors(ui.focus),
         );
+        let interaction_changed = prior.is_some_and(|p| p.interaction != *ui);
+        let (old_hovered, old_active, old_focus_within) = if interaction_changed {
+            let old = &prior.expect("checked").interaction;
+            (
+                ancestors(old.hover),
+                ancestors(old.active),
+                ancestors(old.focus),
+            )
+        } else {
+            Default::default()
+        };
+        let skip = prior.filter(|_| skip);
         let mut snap = Snapshot {
             nodes: Vec::new(),
             skipped: Vec::new(),
@@ -964,6 +982,19 @@ impl<'a> Snapshot<'a> {
                 // text child (`:empty`), stamps the element itself; element
                 // children matter only to `:has()`, whose documents never reuse.
                 let mut touched = doc.touched(e.id);
+                if interaction_changed
+                    && let Some(p) = prior
+                {
+                    let state_changed = p
+                        .styles
+                        .get(e.id.arena_index())
+                        .and_then(Option::as_ref)
+                        .filter(|kept| kept.node == e.id)
+                        .is_none_or(|kept| kept.state != state);
+                    if state_changed {
+                        touched = touched.max(p.version.saturating_add(1));
+                    }
+                }
                 let mut shadow_scope = NONE;
                 if let Some(shadow) = doc.shadow_root(e.id) {
                     // A change to the shadow root's child list (which stamps the
@@ -1011,7 +1042,7 @@ impl<'a> Snapshot<'a> {
                 // reuse test, which also needs the same parent style object:
                 // its parent keeps its style), and then whether its whole
                 // subtree is unchanged since the prior cascade.
-                let kept = skip.is_some_and(|(prior, siblings)| {
+                let kept = skip.is_some_and(|prior| {
                     let node = &snap.nodes[index as usize];
                     parent_kept
                         && node.touched <= prior.version
@@ -1020,13 +1051,20 @@ impl<'a> Snapshot<'a> {
                             .styles
                             .get(e.id.arena_index())
                             .and_then(Option::as_ref)
-                            .is_some_and(|kept| kept.node == e.id)
+                            .is_some_and(|kept| kept.node == e.id && kept.state == state)
                 });
                 kept_flags.push(kept);
+                let in_interaction_chain = interaction_changed
+                    && (hovered.contains(&e.id)
+                        || old_hovered.contains(&e.id)
+                        || active.contains(&e.id)
+                        || old_active.contains(&e.id)
+                        || focus_within.contains(&e.id)
+                        || old_focus_within.contains(&e.id));
                 let leave_out = kept
                     && may_leave_out
-                    && skip
-                        .is_some_and(|(prior, _)| doc.subtree_generation(e.id) <= prior.generation);
+                    && !in_interaction_chain
+                    && skip.is_some_and(|prior| doc.subtree_generation(e.id) <= prior.generation);
                 if leave_out {
                     snap.skipped.push(index);
                 } else if let Some(shadow) = doc.shadow_root(e.id) {
@@ -1353,6 +1391,7 @@ struct PriorStyle {
     style: Arc<aero_style::ComputedStyle>,
     pseudos: aero_style::Pseudos,
     parent: Option<Arc<aero_style::ComputedStyle>>,
+    state: ElementState,
 }
 
 /// A document's computed styles kept for its next cascade, which reuses the
@@ -1566,11 +1605,7 @@ fn style_snapshot_pass<'a>(
     // their insertion and removal stamp the parent, which restyles it and so
     // all of its children.
     let siblings = prior.is_some() && stylist.uses_sibling_combinators();
-    let mut snap = Snapshot::new(
-        root,
-        scopes,
-        prior.filter(|_| skip).map(|prior| (prior, siblings)),
-    );
+    let mut snap = Snapshot::new(root, scopes, prior, skip, siblings);
     if let Some(prior) = prior
         && stylist.uses_has()
         && let Some(anchors) = stylist.has_anchors()
@@ -1694,6 +1729,7 @@ fn style_snapshot_pass<'a>(
                 style: style.clone(),
                 pseudos: std::mem::take(&mut pseudos[i]),
                 parent,
+                state: node.state,
             });
         }
         for (e, prior_style) in &left_out {
@@ -1939,7 +1975,6 @@ pub(crate) fn style_document_kept<'a>(
     let prior = prior.filter(|prior| {
         keep && prior.device == device
             && prior.quirks == quirks
-            && prior.interaction == doc.interaction
             && doc.flat_epoch() <= prior.version
             && (compatible_sheets
                 || sheets_compatible(doc, prior, &sheets, &sheet_scopes, &scopes))
@@ -2573,7 +2608,7 @@ mod tests {
         let expected = stylist.style_tree(root, presentational_hints);
         assert!(expected.styles.len() > PARALLEL_STYLE_MIN_ELEMENTS);
         let parallel = style_snapshot(&mut stylist, root, &scopes, |_| None, None);
-        let snap = Snapshot::new(root, &scopes, None);
+        let snap = Snapshot::new(root, &scopes, None, false, false);
         let first = snap.element(0).unwrap();
         let sequential = snap.dom_tree(
             &doc,
@@ -3122,5 +3157,74 @@ mod tests {
             }
             prior = next;
         }
+    }
+
+    #[test]
+    fn interaction_changes_reuse_unrelated_element_styles() {
+        let mut doc = crate::parser::parse(
+            br#"<!doctype html><style>
+                #btn:hover { color: red }
+                #btn:hover + #sib { color: green }
+                #box:focus-within { color: purple }
+                #other { color: blue }
+            </style><div id=wrap><button id=btn>a</button><span id=sib>b</span></div>
+            <div id=box><input id=inp></div><div id=other>c</div>"#,
+        )
+        .unwrap();
+        let btn = doc.get_element_by_id("btn").unwrap();
+        let sib = doc.get_element_by_id("sib").unwrap();
+        let box_el = doc.get_element_by_id("box").unwrap();
+        let inp = doc.get_element_by_id("inp").unwrap();
+        let other = doc.get_element_by_id("other").unwrap();
+        let device = Device::default();
+        let (s0, p0) = style_document_kept(&doc, device, &mut Subresources::none(), None, true).unwrap();
+        let prior0 = p0.unwrap();
+
+        // Hovering #btn restyles #btn and #btn:hover + #sib.
+        doc.interaction.hover = Some(btn);
+        let (s1, p1) =
+            style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior0), true)
+                .unwrap();
+        let prior1 = p1.unwrap();
+        assert_eq!(
+            s1.tree.styles[&DomElement::new(&doc, btn).unwrap()].color,
+            aero_style::Rgba::new(255, 0, 0, 255)
+        );
+        assert_eq!(
+            s1.tree.styles[&DomElement::new(&doc, sib).unwrap()].color,
+            aero_style::Rgba::new(0, 128, 0, 255)
+        );
+        let other_ptr = Arc::as_ptr(&s1.tree.styles[&DomElement::new(&doc, other).unwrap()]);
+        let box_ptr = Arc::as_ptr(&s1.tree.styles[&DomElement::new(&doc, box_el).unwrap()]);
+
+        // Moving hover from #btn to #sib keeps #other and #box's exact Arc<ComputedStyle>
+        // because shared ancestors (html, body, #wrap) already had :hover.
+        doc.interaction.hover = Some(sib);
+        let (s2, p2) =
+            style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior1), true)
+                .unwrap();
+        let prior2 = p2.unwrap();
+        assert_ne!(
+            s2.tree.styles[&DomElement::new(&doc, btn).unwrap()].color,
+            aero_style::Rgba::new(255, 0, 0, 255)
+        );
+        assert_eq!(
+            Arc::as_ptr(&s2.tree.styles[&DomElement::new(&doc, other).unwrap()]),
+            other_ptr
+        );
+        assert_eq!(
+            Arc::as_ptr(&s2.tree.styles[&DomElement::new(&doc, box_el).unwrap()]),
+            box_ptr
+        );
+
+        // Focusing #inp activates #box:focus-within.
+        doc.interaction.focus = Some(inp);
+        let (s3, _) =
+            style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior2), true)
+                .unwrap();
+        assert_eq!(
+            s3.tree.styles[&DomElement::new(&doc, box_el).unwrap()].color,
+            aero_style::Rgba::new(128, 0, 128, 255)
+        );
     }
 }
