@@ -1674,7 +1674,7 @@ pub fn rasterize_scrolled(
         page_scroll.is_finite() && page_scroll >= 0.,
         "invalid scroll offset"
     );
-    let (bands, pad) = band_plan(list, height, super::cores());
+    let (bands, pad) = band_plan(list, height, page_scroll, offsets, super::cores());
     Ok(rasterize_in_bands(
         list,
         height,
@@ -1733,9 +1733,15 @@ fn padded_band(top: u32, band: u32, pad: u32, height: u32) -> (u32, u32) {
 /// (the layer is canvas sized and samples its untransformed content) and
 /// the padding covers the reach of every blur and drop shadow; otherwise
 /// one band.
-fn band_plan(list: &DisplayList, height: u32, max_bands: usize) -> (usize, u32) {
+fn band_plan(
+    list: &DisplayList,
+    height: u32,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+    max_bands: usize,
+) -> (usize, u32) {
     const MIN_BAND_HEIGHT: u32 = 64;
-    let Some((pad, (wide, tall))) = band_reach(list) else {
+    let Some((pad, (wide, tall))) = band_reach(list, height, page_scroll, offsets) else {
         return (1, 0);
     };
     if wide > list.width as f32 {
@@ -1808,15 +1814,48 @@ fn transform_rect(m: [f32; 6], r: Rect) -> Rect {
 /// largest size of a transformed group's content in its own coordinates,
 /// or None when a band cannot know what a layer reads (a spreading filter
 /// inside a transform, a transform around moving content).
-fn band_reach(list: &DisplayList) -> Option<(u32, (f32, f32))> {
+fn band_reach(
+    list: &DisplayList,
+    height: u32,
+    page_scroll: f32,
+    offsets: &ScrollOffsets,
+) -> Option<(u32, (f32, f32))> {
+    let viewport = Rect {
+        x: 0.,
+        y: 0.,
+        width: list.width as f32,
+        height: height as f32,
+    };
+    let mut clips = vec![viewport];
+    let mut shifts = Shifts::new(page_scroll);
     // Open filters (their spread), non-translation transforms (None), and
     // pure-translation transforms (Some(0)).
     let mut open: Vec<Option<u32>> = Vec::new();
+    let mut transform_shifts: Vec<bool> = Vec::new();
     let (mut spread, mut pad, mut size) = (0u32, 0u32, (0f32, 0f32));
     let mut index = 0usize;
     while index < list.items.len() {
+        let clip = *clips.last().expect("clip stack never empties");
+        let (scroll_x, scroll_y) = shifts.scroll();
+        let scrolled = |r: &Rect| Rect {
+            x: r.x - scroll_x,
+            y: r.y - scroll_y,
+            ..*r
+        };
         let item = &list.items[index];
         match item {
+            DisplayItem::PushSticky { sticky, container } => {
+                shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32));
+            }
+            DisplayItem::PushFixed => shifts.push((0., page_scroll)),
+            DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
+            DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
+            DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
+            DisplayItem::PopClip => {
+                if clips.len() > 1 {
+                    clips.pop();
+                }
+            }
             DisplayItem::PushFilter { filters } => {
                 let margin = filter_margin(filters) as u32;
                 if margin > 0 && open.contains(&None) {
@@ -1827,33 +1866,61 @@ fn band_reach(list: &DisplayList) -> Option<(u32, (f32, f32))> {
                 open.push(Some(margin));
             }
             DisplayItem::PushTransform { matrix } => {
-                if is_singular(*matrix) {
+                if clip.width <= 0. || clip.height <= 0. || is_singular(*matrix) {
                     index = group_end(&list.items, index + 1) + 1;
                     continue;
                 }
-                if is_translation(*matrix).is_some() {
+                if let Some((tx, ty)) = is_translation(*matrix) {
+                    shifts.push((-tx, -ty));
+                    transform_shifts.push(true);
                     open.push(Some(0));
                     index += 1;
                     continue;
                 }
                 let end = group_end(&list.items, index + 1);
-                let moving = list.items[index + 1..end].iter().any(|item| {
-                    matches!(
-                        item,
+                let mut moving = false;
+                let mut has_filter = false;
+                for it in &list.items[index + 1..end] {
+                    match it {
                         DisplayItem::PushScroll { .. }
-                            | DisplayItem::PushSticky { .. }
-                            | DisplayItem::PushFixed
-                    )
-                });
+                        | DisplayItem::PushSticky { .. }
+                        | DisplayItem::PushFixed => moving = true,
+                        DisplayItem::PushFilter { filters } if filter_margin(filters) > 0 => {
+                            has_filter = true;
+                        }
+                        _ => {}
+                    }
+                }
+                let content = group_bounds(&list.items, index + 1);
+                if !moving && !has_filter {
+                    let m = to_viewport(*matrix, scroll_x, scroll_y);
+                    let visible = content.is_some_and(|c| {
+                        let b = clip.intersect(transform_rect(m, scrolled(&c)));
+                        b.width > 0. && b.height > 0.
+                    });
+                    if !visible {
+                        index = end + 1;
+                        continue;
+                    }
+                }
                 if moving {
                     return None;
                 }
-                if let Some(content) = group_bounds(&list.items, index + 1) {
+                if let Some(content) = content {
                     size = (size.0.max(content.width), size.1.max(content.height));
                 }
+                transform_shifts.push(false);
                 open.push(None);
             }
-            DisplayItem::PopFilter | DisplayItem::PopTransform => {
+            DisplayItem::PopFilter => {
+                if let Some(Some(margin)) = open.pop() {
+                    spread -= margin;
+                }
+            }
+            DisplayItem::PopTransform => {
+                if transform_shifts.pop() == Some(true) {
+                    shifts.pop();
+                }
                 if let Some(Some(margin)) = open.pop() {
                     spread -= margin;
                 }
@@ -2273,7 +2340,7 @@ pub fn scroll_image(
     if abs_dy >= height {
         return false;
     }
-    let Some((pad, (wide, tall))) = band_reach(list) else {
+    let Some((pad, (wide, tall))) = band_reach(list, height, new_scroll, offsets) else {
         return false;
     };
     if wide > width as f32 || tall > height as f32 {
@@ -3789,7 +3856,7 @@ mod tests {
         for scroll in [0., 21.5] {
             let one = rasterize_in_bands(&display, 140, scroll, &offsets, 1, 0);
             for max in [2, 3, 8] {
-                let (bands, pad) = band_plan(&display, 140, max);
+                let (bands, pad) = band_plan(&display, 140, 0., &ScrollOffsets::default(), max);
                 assert!(bands > 1, "{max} bands allowed");
                 let banded = rasterize_in_bands(&display, 140, scroll, &offsets, bands, pad);
                 // A band's clip can move a transformed layer's origin, which
@@ -3810,7 +3877,7 @@ mod tests {
                 color: [0, 0, 0, 255],
             }],
         );
-        assert_eq!(band_plan(&display, 140, 8).0, 1);
+        assert_eq!(band_plan(&display, 140, 0., &ScrollOffsets::default(), 8).0, 1);
     }
 
     /// The spans painted without computing coverage are exactly fully covered.
