@@ -477,13 +477,25 @@ impl Snapshot {
     /// Client and scroll areas. The root element's client area is the
     /// viewport and its scroll area the document's; other elements have a
     /// padding-box client area (no scrollbars) and a scroll area that covers
-    /// their descendants' border boxes plus the end padding. Elements with no
-    /// box or only inline boxes report zeros.
+    /// The element's client and scroll areas: its own padding box, and (when
+    /// `need_scroll` is true) the union of its padding box with its descendants'
+    /// border boxes plus the end padding. Elements with no box or only inline
+    /// boxes report zeros.
     pub fn scroll_metrics(
         &self,
         document: &Document,
         node: NodeId,
         viewport: (f32, f32),
+    ) -> ScrollMetrics {
+        self.scroll_metrics_mode(document, node, viewport, true)
+    }
+
+    pub fn scroll_metrics_mode(
+        &self,
+        document: &Document,
+        node: NodeId,
+        viewport: (f32, f32),
+        need_scroll: bool,
     ) -> ScrollMetrics {
         let root = document
             .children(document.root)
@@ -513,6 +525,16 @@ impl Snapshot {
         let (x, y) = (metrics.border_box.x + left, metrics.border_box.y + top);
         let width = (metrics.border_box.width - left - right).max(0.);
         let height = (metrics.border_box.height - top - bottom).max(0.);
+        if !need_scroll {
+            return ScrollMetrics {
+                client_top: top,
+                client_left: left,
+                client_width: width,
+                client_height: height,
+                scroll_width: width,
+                scroll_height: height,
+            };
+        }
         let (mut extent_x, mut extent_y) = (x + width, y + height);
         let mut pending: Vec<NodeId> = document.children(node).collect();
         while let Some(id) = pending.pop() {

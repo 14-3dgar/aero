@@ -1407,6 +1407,16 @@ impl Agent {
         index: usize,
         node: NodeId,
     ) -> anyhow::Result<[f32; 6]> {
+        self.scroll_metrics_mode_of(document, index, node, true)
+    }
+
+    pub(super) fn scroll_metrics_mode_of(
+        &mut self,
+        document: &Document,
+        index: usize,
+        node: NodeId,
+        need_scroll: bool,
+    ) -> anyhow::Result<[f32; 6]> {
         anyhow::ensure!(
             matches!(document.node(node).kind, NodeKind::Element(_)),
             "not an element"
@@ -1418,8 +1428,16 @@ impl Agent {
         let view = Rc::clone(&entry.view);
         let view = view.borrow();
         let size = (view.inputs.width as f32, view.inputs.height as f32);
+        if !need_scroll {
+            let root = document
+                .children(document.root)
+                .find(|id| matches!(document.node(*id).kind, NodeKind::Element(_)));
+            if root == Some(node) {
+                return Ok([0., 0., size.0, size.1, size.0, size.1]);
+            }
+        }
         let snapshot = entry.observations.get(document, &view, entry.epoch)?;
-        let m = snapshot.scroll_metrics(document, node, size);
+        let m = snapshot.scroll_metrics_mode(document, node, size, need_scroll);
         Ok([
             m.client_top,
             m.client_left,

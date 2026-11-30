@@ -605,7 +605,7 @@
   // CSSOM View: client and scroll areas, and scroll positions. Scroll
   // containers keep theirs in the document (the renderer paints their content
   // moved by it); the scrolling element (the root) reflects the window's.
-  const metrics = element => N.scrollMetrics(elementThis(element));
+  const metrics = (element, needScroll = true) => N.scrollMetrics(elementThis(element), needScroll);
   const scrollingRoot = element => {
     const handle = handleOf(element), owner = N.ownerDocument(handle);
     return owner !== null && N.documentElement(owner) === handle;
@@ -694,12 +694,12 @@
   };
   const ALIGNMENTS = ['start', 'center', 'end', 'nearest'];
   nodeMembers(Element.prototype, {
-    get clientTop() { return Math.round(metrics(this)[0]); },
-    get clientLeft() { return Math.round(metrics(this)[1]); },
-    get clientWidth() { return Math.round(metrics(this)[2]); },
-    get clientHeight() { return Math.round(metrics(this)[3]); },
-    get scrollWidth() { return Math.round(metrics(this)[4]); },
-    get scrollHeight() { return Math.round(metrics(this)[5]); },
+    get clientTop() { return Math.round(metrics(this, false)[0]); },
+    get clientLeft() { return Math.round(metrics(this, false)[1]); },
+    get clientWidth() { return Math.round(metrics(this, false)[2]); },
+    get clientHeight() { return Math.round(metrics(this, false)[3]); },
+    get scrollWidth() { return Math.round(metrics(this, true)[4]); },
+    get scrollHeight() { return Math.round(metrics(this, true)[5]); },
     get scrollTop() {
       elementThis(this);
       if (scrollingRoot(this)) return viewOf(this).scrollY;

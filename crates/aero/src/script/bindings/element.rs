@@ -455,9 +455,19 @@ native!(offset_metric, false, |ctx| {
     }))
 });
 // CSSOM View reads from the layout observation.
+// Optional arg 1 (`need_scroll`, default true): pass false for `client*` reads
+// to avoid walking descendants for `scrollWidth`/`scrollHeight` and to answer
+// root `client*` directly from the viewport without forcing layout.
 native!(scroll_metrics, false, |ctx| {
     let node = ctx.node(0)?;
-    let metrics = ctx.agent.scroll_metrics_of(ctx.document, ctx.realm, node)?;
+    let need_scroll = if ctx.argc() > 1 {
+        ctx.boolean(1)
+    } else {
+        true
+    };
+    let metrics = ctx
+        .agent
+        .scroll_metrics_mode_of(ctx.document, ctx.realm, node, need_scroll)?;
     Ok(super::Items(
         metrics
             .into_iter()
