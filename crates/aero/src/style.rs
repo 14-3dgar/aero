@@ -1467,7 +1467,6 @@ fn style_snapshot<'a>(
         false,
     )
     .0
-    .0
 }
 
 /// A cascade's styles, the styles to keep for the next one, and the elements
@@ -1528,9 +1527,6 @@ pub(crate) struct StylePrior {
     /// sizes the layout after the cascade measured (the next cascade's).
     container_sizes: Arc<ContainerSizes>,
     measured: Option<Arc<ContainerSizes>>,
-    /// True if a previous `:has()` skip pass bailed out because an anchor
-    /// matched; avoids repeating wasted double-passes on broad `:has()` rules.
-    skip_has_bailed: bool,
 }
 
 /// Content-box sizes of query containers, as layout measured them.
@@ -1594,22 +1590,20 @@ fn style_snapshot_reusing<'a>(
     prior: Option<&StylePrior>,
     resized: &aero_style::FxHashSet<NodeId>,
     keep: bool,
-) -> (Restyled<'a>, bool) {
+) -> Restyled<'a> {
     // Unchanged subtrees are left out of the snapshot (not with a previous
     // tree: container query passes restyle everything they reach).
     // With `:has()`, subtrees may still be left out when `has_anchors` is
     // available; if any `:has()` anchor matches a changed element's ancestors
-    // or preceding siblings, the skip pass falls back to a full snapshot.
-    // (Not when query containers were resized: their subtrees restyle.)
+    // or preceding siblings, the skip pass falls back to a full snapshot for
+    // that pass only. (Not when query containers were resized: their subtrees
+    // restyle.)
     let skip = previous.is_none()
-        && (!stylist.uses_has()
-            || (stylist.has_anchors().is_some()
-                && !prior.is_some_and(|p| p.skip_has_bailed)))
+        && (!stylist.uses_has() || stylist.has_anchors().is_some())
         && resized.is_empty()
         && std::env::var_os("AERO_NO_STYLE_SKIP").is_none();
-    let mut has_bailed = false;
-    if skip {
-        match style_snapshot_pass(
+    if skip
+        && let Some(styled) = style_snapshot_pass(
             stylist,
             root,
             scopes,
@@ -1619,16 +1613,14 @@ fn style_snapshot_reusing<'a>(
             resized,
             keep,
             true,
-            &mut has_bailed,
-        ) {
-            Some(styled) => return (styled, false),
-            None => {}
-        }
+        )
+    {
+        return styled;
     }
     if skip && prior.is_some() && std::env::var_os("AERO_STYLE_TIMINGS").is_some() {
         eprintln!("style skip pass fell back");
     }
-    let styled = style_snapshot_pass(
+    style_snapshot_pass(
         stylist,
         root,
         scopes,
@@ -1638,10 +1630,8 @@ fn style_snapshot_reusing<'a>(
         resized,
         keep,
         false,
-        &mut false,
     )
-    .expect("a pass without left-out subtrees completes");
-    (styled, has_bailed || prior.is_some_and(|p| p.skip_has_bailed))
+    .expect("a pass without left-out subtrees completes")
 }
 
 /// A prior cascade's styles for `style_snapshot_pass`.
@@ -1726,7 +1716,6 @@ fn style_snapshot_pass<'a>(
     resized: &aero_style::FxHashSet<NodeId>,
     keep: bool,
     skip: bool,
-    has_bailed: &mut bool,
 ) -> Option<Restyled<'a>> {
     // Earlier siblings' attributes and state matter only to `+` and `~` (and
     // to `:has()` when skipping, so a touched element's later siblings stay in
@@ -1740,7 +1729,6 @@ fn style_snapshot_pass<'a>(
     {
         let any_has_changed = snap.mark_has_changes(prior.version, &anchors, stylist.quirks_mode);
         if skip && !snap.skipped.is_empty() && any_has_changed {
-            *has_bailed = true;
             return None;
         }
     }
@@ -2117,7 +2105,7 @@ pub(crate) fn style_document_kept<'a>(
         .and_then(|prior| prior.measured.clone())
         .unwrap_or_default();
     let prior_generation = prior.map(|prior| prior.generation);
-    let ((tree, kept, unchanged), skip_has_bailed) = style_snapshot_reusing(
+    let (tree, kept, unchanged) = style_snapshot_reusing(
         &mut stylist,
         root,
         &scopes,
@@ -2155,7 +2143,6 @@ pub(crate) fn style_document_kept<'a>(
         styles,
         container_sizes: container_sizes.clone(),
         measured: None,
-        skip_has_bailed,
     });
     Some((
         StyledDocument {
