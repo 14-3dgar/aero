@@ -911,6 +911,7 @@ impl<'a> Snapshot<'a> {
         }
         // The anchors reaching each element: its own and its parent's (parents
         // come before their children in each tree's preorder).
+        let mut skipped_reached = false;
         if !reaches.is_empty() {
             let mut groups: Vec<Vec<u32>> = Vec::new();
             let mut active: Vec<u32> = vec![NONE; n];
@@ -951,13 +952,15 @@ impl<'a> Snapshot<'a> {
                         .any(|&a| anchors[a as usize].subject.matches(element, &cx));
                 }
             }
+            skipped_reached = self
+                .skipped
+                .iter()
+                .any(|&s| active[s as usize] != NONE);
         }
-        let mut any_changed = false;
         for (node, changed) in self.nodes.iter_mut().zip(changed) {
             node.has_changed = changed;
-            any_changed |= changed;
         }
-        any_changed
+        skipped_reached
     }
 
     /// Snapshots the element subtree of `root` in tree order (`root` is index 0),
@@ -1465,7 +1468,9 @@ fn style_snapshot<'a>(
         None,
         &Default::default(),
         false,
+        0,
     )
+    .0
     .0
 }
 
@@ -1527,6 +1532,7 @@ pub(crate) struct StylePrior {
     /// sizes the layout after the cascade measured (the next cascade's).
     container_sizes: Arc<ContainerSizes>,
     measured: Option<Arc<ContainerSizes>>,
+    skip_has_cooldown: u8,
 }
 
 /// Content-box sizes of query containers, as layout measured them.
@@ -1590,17 +1596,18 @@ fn style_snapshot_reusing<'a>(
     prior: Option<&StylePrior>,
     resized: &aero_style::FxHashSet<NodeId>,
     keep: bool,
-) -> Restyled<'a> {
+    skip_has_cooldown: u8,
+) -> (Restyled<'a>, u8) {
     // Unchanged subtrees are left out of the snapshot (not with a previous
     // tree: container query passes restyle everything they reach).
     // With `:has()`, subtrees may still be left out when `has_anchors` is
-    // available; if any `:has()` anchor matches a changed element's ancestors
-    // or preceding siblings, the skip pass falls back to a full snapshot for
-    // that pass only. (Not when query containers were resized: their subtrees
-    // restyle.)
+    // available; if any `:has()` anchor reaches a skipped descendant, the skip
+    // pass falls back to a full snapshot and cools down briefly so repeated
+    // broad DOM mutations avoid double cascades.
     let skip = previous.is_none()
         && (!stylist.uses_has() || stylist.has_anchors().is_some())
         && resized.is_empty()
+        && skip_has_cooldown == 0
         && std::env::var_os("AERO_NO_STYLE_SKIP").is_none();
     if skip
         && let Some(styled) = style_snapshot_pass(
@@ -1615,12 +1622,17 @@ fn style_snapshot_reusing<'a>(
             true,
         )
     {
-        return styled;
+        return (styled, 0);
     }
     if skip && prior.is_some() && std::env::var_os("AERO_STYLE_TIMINGS").is_some() {
         eprintln!("style skip pass fell back");
     }
-    style_snapshot_pass(
+    let next_cooldown = if skip && prior.is_some() {
+        16
+    } else {
+        skip_has_cooldown.saturating_sub(1)
+    };
+    let styled = style_snapshot_pass(
         stylist,
         root,
         scopes,
@@ -1631,7 +1643,8 @@ fn style_snapshot_reusing<'a>(
         keep,
         false,
     )
-    .expect("a pass without left-out subtrees completes")
+    .expect("a pass without left-out subtrees completes");
+    (styled, next_cooldown)
 }
 
 /// A prior cascade's styles for `style_snapshot_pass`.
@@ -1727,8 +1740,8 @@ fn style_snapshot_pass<'a>(
         && stylist.uses_has()
         && let Some(anchors) = stylist.has_anchors()
     {
-        let any_has_changed = snap.mark_has_changes(prior.version, &anchors, stylist.quirks_mode);
-        if skip && !snap.skipped.is_empty() && any_has_changed {
+        let skipped_reached = snap.mark_has_changes(prior.version, &anchors, stylist.quirks_mode);
+        if skip && skipped_reached {
             return None;
         }
     }
@@ -2105,7 +2118,10 @@ pub(crate) fn style_document_kept<'a>(
         .and_then(|prior| prior.measured.clone())
         .unwrap_or_default();
     let prior_generation = prior.map(|prior| prior.generation);
-    let (tree, kept, unchanged) = style_snapshot_reusing(
+    let prior_cooldown = prior
+        .filter(|prior| prior.interaction == doc.interaction)
+        .map_or(0, |prior| prior.skip_has_cooldown);
+    let ((tree, kept, unchanged), next_cooldown) = style_snapshot_reusing(
         &mut stylist,
         root,
         &scopes,
@@ -2116,6 +2132,7 @@ pub(crate) fn style_document_kept<'a>(
             .map(|prior| changed_containers(&prior.container_sizes, &container_sizes))
             .unwrap_or_default(),
         keep,
+        prior_cooldown,
     );
     let font_faces = stylist
         .stylesheets()
@@ -2143,6 +2160,7 @@ pub(crate) fn style_document_kept<'a>(
         styles,
         container_sizes: container_sizes.clone(),
         measured: None,
+        skip_has_cooldown: next_cooldown,
     });
     Some((
         StyledDocument {

@@ -143,6 +143,9 @@ pub struct Document {
     image_epoch: u64,
     /// Document version of the latest `<svg>` tree or shadow-root change.
     svg_epoch: u64,
+    /// Monotonic counter bumped whenever any element's `id` or an `id`-bearing
+    /// subtree's connectivity changes.
+    id_epoch: u64,
     pub root: NodeId,
     pub quirks: html5ever::interface::QuirksMode,
     pub parse_errors: Vec<String>,
@@ -434,6 +437,9 @@ impl Document {
             element.inline_style = None;
         }
         let existed = element.attr(&name).is_some();
+        let old_id = (name == "id")
+            .then(|| element.attr("id").map(Box::<str>::from))
+            .flatten();
         #[cfg(feature = "script")]
         let reaction_old = recording.then(|| element.attr(&name).map(str::to_owned));
         let old = if old_needed {
@@ -447,6 +453,9 @@ impl Document {
         #[cfg(feature = "script")]
         if existed && name == "type" {
             element.stylesheet_disabled = false;
+        }
+        if let Some(old_id) = old_id {
+            self.index_id(id, Some(&old_id), None);
         }
         #[cfg(feature = "script")]
         if existed && name == "type" {
@@ -997,6 +1006,9 @@ impl Document {
 
     /// Moves `node` from the `old` id's list to the `new` one's.
     fn index_id(&mut self, node: NodeId, old: Option<&str>, new: Option<&str>) {
+        if old != new {
+            self.id_epoch = self.id_epoch.wrapping_add(1);
+        }
         if let Some(old) = old
             && let Some(list) = self.ids.get_mut(old)
         {
@@ -1070,6 +1082,7 @@ impl Document {
             sheet_epoch: 0,
             image_epoch: 0,
             svg_epoch: 0,
+            id_epoch: 0,
             root: NodeId {
                 document: id,
                 index: 0,
@@ -1274,6 +1287,7 @@ impl Document {
             generation,
         };
         if let Some(value) = id_value {
+            self.id_epoch = self.id_epoch.wrapping_add(1);
             self.ids.entry(value).or_default().push(id);
         }
         #[cfg(feature = "script")]
@@ -1439,6 +1453,11 @@ impl Document {
         self.svg_epoch
     }
 
+    /// See `id_epoch`.
+    pub fn id_epoch(&self) -> u64 {
+        self.id_epoch
+    }
+
     #[cfg(feature = "script")]
     pub(crate) fn touch_sheets(&mut self) {
         self.version = self.version.wrapping_add(1);
@@ -1453,8 +1472,8 @@ impl Document {
         self.connected_version = self.version;
     }
 
-    /// Classifies `id` as (sheet-affecting, image-affecting, svg-affecting).
-    fn node_epoch_flags(&self, id: NodeId) -> (bool, bool, bool) {
+    /// Classifies `id` as (sheet-affecting, image-affecting, svg-affecting, has-id).
+    fn node_epoch_flags(&self, id: NodeId) -> (bool, bool, bool, bool) {
         let shadow = self.shadow_root(id).is_some() || self.shadow_data(id).is_some();
         match self.get(id).map(|n| &n.kind) {
             Some(NodeKind::Element(e)) => {
@@ -1462,26 +1481,28 @@ impl Document {
                 let sheet = shadow || matches!(local, "style" | "link" | "base");
                 let image = shadow || matches!(local, "img" | "video" | "picture" | "source" | "base");
                 let svg = shadow || local == "svg";
-                (sheet, image, svg)
+                let has_id = shadow || e.attr("id").is_some();
+                (sheet, image, svg, has_id)
             }
-            _ => (shadow, shadow, shadow),
+            _ => (shadow, shadow, shadow, shadow),
         }
     }
 
-    /// Stamps `sheet_epoch`, `image_epoch`, and `svg_epoch` if `root`'s subtree
-    /// contains any matching elements or shadow roots.
+    /// Stamps `sheet_epoch`, `image_epoch`, `svg_epoch`, and `id_epoch` if
+    /// `root`'s subtree contains any matching elements or shadow roots.
     fn bump_subtree_epochs(&mut self, root: NodeId) {
-        let (mut sheet, mut image, mut svg) = self.node_epoch_flags(root);
-        if !(sheet && image && svg)
+        let (mut sheet, mut image, mut svg, mut has_id) = self.node_epoch_flags(root);
+        if !(sheet && image && svg && has_id)
             && let Some(first) = self.get(root).and_then(|n| n.first_child)
         {
             let mut stack = vec![first];
             while let Some(id) = stack.pop() {
-                let (s, i, v) = self.node_epoch_flags(id);
+                let (s, i, v, h) = self.node_epoch_flags(id);
                 sheet |= s;
                 image |= i;
                 svg |= v;
-                if sheet && image && svg {
+                has_id |= h;
+                if sheet && image && svg && has_id {
                     break;
                 }
                 if let Some(node) = self.get(id) {
@@ -1504,6 +1525,9 @@ impl Document {
         if svg {
             self.svg_epoch = version;
         }
+        if has_id {
+            self.id_epoch = self.id_epoch.wrapping_add(1);
+        }
     }
 
     /// Records a flat-tree or style change that no node access shows.
@@ -1513,6 +1537,7 @@ impl Document {
         self.sheet_epoch = self.version;
         self.image_epoch = self.version;
         self.svg_epoch = self.version;
+        self.id_epoch = self.id_epoch.wrapping_add(1);
         self.connected_version = self.version;
     }
 
@@ -1759,7 +1784,7 @@ impl Document {
             self.node_mut(parent).first_child = Some(child);
         }
         self.node_mut(parent).last_child = Some(child);
-        let (sheet, image, svg) = self.node_epoch_flags(child);
+        let (sheet, image, svg, has_id) = self.node_epoch_flags(child);
         if sheet {
             self.sheet_epoch = self.version;
         }
@@ -1768,6 +1793,9 @@ impl Document {
         }
         if svg {
             self.svg_epoch = self.version;
+        }
+        if has_id {
+            self.id_epoch = self.id_epoch.wrapping_add(1);
         }
         if !self.owners.is_empty()
             && let Some(owner) = self.owners.get(&parent).copied()

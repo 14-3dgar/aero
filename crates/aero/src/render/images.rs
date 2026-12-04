@@ -995,14 +995,290 @@ pub(crate) struct SvgMemo {
     generation: u32,
     /// Document `svg_epoch` when `svg_nodes` was collected.
     svg_epoch: u64,
+    /// Document `id_epoch` when sprite references were resolved.
+    id_epoch: u64,
     /// All connected inline `<svg>` elements in the document.
     svg_nodes: Vec<NodeId>,
-    /// Every inline SVG got an entry (sprite users never do).
+    /// Every inline SVG got an entry.
     complete: bool,
-    entries: HashMap<NodeId, (SubtreeStyles, SvgImage)>,
+    entries: HashMap<NodeId, SvgEntry>,
 }
+
 /// The computed styles of an SVG subtree's elements, in tree order.
 type SubtreeStyles = Arc<[Arc<aero_style::ComputedStyle>]>;
+
+#[derive(Clone)]
+struct SvgEntry {
+    styles: SubtreeStyles,
+    deps: Arc<[(NodeId, SubtreeStyles)]>,
+    has_sprites: bool,
+    image: SvgImage,
+}
+
+fn collect_subtree_styles(
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+    root: NodeId,
+    walk: &mut Vec<NodeId>,
+) -> SubtreeStyles {
+    let mut styles: Vec<Arc<aero_style::ComputedStyle>> = Vec::new();
+    walk.clear();
+    walk.push(root);
+    while let Some(n) = walk.pop() {
+        if let Some(el) = DomElement::new(doc, n)
+            && let Some(style) = styled.tree.styles.get(&el)
+        {
+            styles.push(style.clone());
+        }
+        let mut child = doc.node(n).first_child;
+        while let Some(c) = child {
+            walk.push(c);
+            child = doc.node(c).next_sibling;
+        }
+    }
+    styles.into()
+}
+
+fn subtree_styles_match(
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+    root: NodeId,
+    max_touched: Option<u64>,
+    kept: &[Arc<aero_style::ComputedStyle>],
+    walk: &mut Vec<NodeId>,
+) -> bool {
+    walk.clear();
+    walk.push(root);
+    let mut k = 0usize;
+    while let Some(n) = walk.pop() {
+        if let Some(limit) = max_touched
+            && doc.touched(n) > limit
+        {
+            return false;
+        }
+        if let Some(el) = DomElement::new(doc, n)
+            && let Some(style) = styled.tree.styles.get(&el)
+        {
+            match kept.get(k) {
+                Some(a) if Arc::ptr_eq(a, style) || **a == **style => k += 1,
+                _ => return false,
+            }
+        }
+        let mut child = doc.node(n).first_child;
+        while let Some(c) = child {
+            walk.push(c);
+            child = doc.node(c).next_sibling;
+        }
+    }
+    k == kept.len()
+}
+
+fn entry_deps_match(
+    entry: &SvgEntry,
+    prior: &SvgMemo,
+    id_epoch: u64,
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+    max_touched: Option<u64>,
+    walk: &mut Vec<NodeId>,
+) -> bool {
+    if !entry.has_sprites {
+        return true;
+    }
+    if prior.id_epoch != id_epoch {
+        return false;
+    }
+    entry.deps.iter().all(|(dep, dep_styles)| {
+        if doc.get(*dep).is_none() {
+            return false;
+        }
+        if max_touched.is_none() && doc.subtree_generation(*dep) > prior.generation {
+            return false;
+        }
+        subtree_styles_match(doc, styled, *dep, max_touched, dep_styles, walk)
+    })
+}
+
+fn entry_can_prune(
+    entry: &SvgEntry,
+    prior: &SvgMemo,
+    id_epoch: u64,
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+) -> bool {
+    !entry.has_sprites
+        || (prior.id_epoch == id_epoch
+            && entry
+                .deps
+                .iter()
+                .all(|(dep, _)| doc.get(*dep).is_some() && styled.unchanged.contains(*dep)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_inline_svg(
+    cache: &mut ImageCache,
+    memo: &mut SvgMemo,
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+    prior: Option<&SvgMemo>,
+    id: NodeId,
+    id_epoch: u64,
+    verify: bool,
+    by_id: &mut Option<HashMap<String, NodeId>>,
+    walk: &mut Vec<NodeId>,
+) {
+    let Some(e) = DomElement::new(doc, id) else {
+        return;
+    };
+    // Fast path: if this `<svg>` and any external `<use>` sprite dependencies
+    // had no DOM mutations since `prior.generation`, verify computed styles without allocating.
+    if !verify
+        && let Some(prior) = prior
+        && doc.subtree_generation(id) <= prior.generation
+        && let Some(entry) = prior.entries.get(&id)
+        && subtree_styles_match(doc, styled, id, None, &entry.styles, walk)
+        && entry_deps_match(entry, prior, id_epoch, doc, styled, None, walk)
+    {
+        cache.svgs.insert(id, entry.image.clone());
+        memo.entries.insert(id, entry.clone());
+        return;
+    }
+
+    // Collect subtree styles, touch generation, and `<use href="#...">` references.
+    let mut defs = String::new();
+    let mut stack = vec![id];
+    let mut inside_nodes: Vec<NodeId> = Vec::new();
+    let mut wanted = Vec::new();
+    let mut touched = 0;
+    let mut styles: Vec<&Arc<aero_style::ComputedStyle>> = Vec::new();
+    while let Some(n) = stack.pop() {
+        inside_nodes.push(n);
+        touched = touched.max(doc.touched(n));
+        if let Some(el) = DomElement::new(doc, n) {
+            if let Some(style) = styled.tree.styles.get(&el) {
+                styles.push(style);
+            }
+            if el.local_name() == "use"
+                && let Some(href) = el.attr("href").or_else(|| xlink_href(doc, n))
+                && let Some(target) = href.strip_prefix('#')
+            {
+                wanted.push(target.to_owned());
+            }
+        }
+        let mut child = doc.node(n).first_child;
+        while let Some(c) = child {
+            stack.push(c);
+            child = doc.node(c).next_sibling;
+        }
+    }
+    if let Some(prior) = prior
+        && touched <= prior.version
+        && let Some(entry) = prior.entries.get(&id)
+        && entry.styles.len() == styles.len()
+        && entry
+            .styles
+            .iter()
+            .zip(&styles)
+            .all(|(a, b)| Arc::ptr_eq(a, b) || **a == ***b)
+        && entry_deps_match(entry, prior, id_epoch, doc, styled, Some(prior.version), walk)
+    {
+        // AERO_VERIFY_MEMO: the kept markup must equal a fresh serialization.
+        if verify {
+            let fresh = load_inline_svgs_kept(&mut ImageCache::default(), doc, styled, None);
+            super::memo_check::checked();
+            if fresh.entries.get(&id).map(|f| &f.image.svg.xml) != Some(&entry.image.svg.xml) {
+                super::memo_check::mismatch();
+                eprintln!("svg memo mismatch: {id:?}");
+            }
+        }
+        cache.svgs.insert(id, entry.image.clone());
+        memo.entries.insert(id, entry.clone());
+        return;
+    }
+
+    let has_sprites = !wanted.is_empty();
+    let mut deps: Vec<(NodeId, SubtreeStyles)> = Vec::new();
+    if has_sprites {
+        let inside: aero_style::FxHashSet<NodeId> = inside_nodes.into_iter().collect();
+        for target in wanted {
+            let found = match doc.indexed_ids_under(doc.root, &target) {
+                Some(hit) => hit,
+                None => by_id.get_or_insert_with(|| ids(doc)).get(&target).copied(),
+            };
+            if let Some(node) = found
+                && !inside.contains(&node)
+            {
+                if !deps.iter().any(|(d, _)| *d == node) {
+                    deps.push((node, collect_subtree_styles(doc, styled, node, walk)));
+                }
+                serialize_svg(doc, styled, node, "", &mut defs, 1);
+            }
+        }
+    }
+    let color = styled
+        .tree
+        .get(e)
+        .map(|s| s.color)
+        .unwrap_or(aero_style::Rgba::BLACK);
+    let width = svg_length(e.attr("width"));
+    let height = svg_length(e.attr("height"));
+    let view_box: Option<Vec<f32>> = e.attr("viewBox").map(|v| {
+        v.split([' ', ','])
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    });
+    let ratio = view_box
+        .as_ref()
+        .filter(|v| v.len() == 4 && v[3] > 0.)
+        .map(|v| v[2] / v[3]);
+    let size = match (width, height, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(r)) => (w, w / r),
+        (None, Some(h), Some(r)) => (h * r, h),
+        (Some(w), None, None) => (w, 150.),
+        (None, Some(h), None) => (300., h),
+        (None, None, Some(r)) => (300., 300. / r),
+        (None, None, None) => (300., 150.),
+    };
+    let natural_width = width.is_some() || (height.is_some() && ratio.is_some());
+    // With a viewBox the tree is parsed at the viewBox size (an identity mapping
+    // apart from its origin), and `ViewBoxFit` maps it to whatever box layout picks.
+    let fit = view_box
+        .as_ref()
+        .filter(|v| v.len() == 4 && v[2] > 0. && v[3] > 0.)
+        .map(|v| ViewBoxFit::parse(v[2], v[3], e.attr("preserveAspectRatio")));
+    let (vw, vh) = fit.map_or(size, |f| (f.width, f.height));
+    let extra = format!(
+        " width=\"{vw}\" height=\"{vh}\" color=\"rgb({},{},{})\"",
+        color.r, color.g, color.b
+    );
+    let mut xml = String::new();
+    serialize_svg(doc, styled, id, &extra, &mut xml, 0);
+    if !defs.is_empty()
+        && let Some(close) = xml.rfind("</svg>")
+    {
+        xml.insert_str(close, &format!("<defs>{defs}</defs>"));
+    }
+    // Markup that does not parse paints nothing (the box keeps its size).
+    let image = SvgImage {
+        svg: Arc::new(InlineSvg {
+            xml: xml.into(),
+            tree: OnceLock::new(),
+        }),
+        size,
+        natural_width,
+        fit,
+    };
+    let entry = SvgEntry {
+        styles: styles.into_iter().cloned().collect(),
+        deps: deps.into(),
+        has_sprites,
+        image: image.clone(),
+    };
+    memo.entries.insert(id, entry);
+    cache.svgs.insert(id, image);
+}
 
 /// `load_inline_svgs` reusing `prior`'s images where they still hold; returns
 /// this layout's memo.
@@ -1014,11 +1290,13 @@ pub(crate) fn load_inline_svgs_kept(
 ) -> SvgMemo {
     use crate::dom::NodeKind;
     let svg_epoch = doc.svg_epoch();
+    let id_epoch = doc.id_epoch();
     let reuse_nodes = prior.filter(|p| p.svg_epoch == svg_epoch);
     let mut memo = SvgMemo {
         version: doc.version(),
         generation: styled.generation,
         svg_epoch,
+        id_epoch,
         svg_nodes: reuse_nodes
             .map(|p| p.svg_nodes.clone())
             .unwrap_or_default(),
@@ -1028,7 +1306,7 @@ pub(crate) fn load_inline_svgs_kept(
     let verify = prior.is_some() && std::env::var_os("AERO_VERIFY_MEMO").is_some();
     // Subtrees the cascade found unchanged since the cascade `prior` was built
     // after (no node changed, every style kept) keep all their entries, so the
-    // walk skips them.
+    // walk skips them (rechecking sprite users whose target changed).
     let pruned =
         prior.filter(|prior| prior.complete && styled.prior_generation == Some(prior.generation));
     let mut by_id: Option<HashMap<String, NodeId>> = None;
@@ -1038,7 +1316,14 @@ pub(crate) fn load_inline_svgs_kept(
         None => vec![doc.root],
     };
     while let Some(id) = pending.pop() {
-        if pruned.is_some() && styled.unchanged.contains(id) {
+        if let Some(prior) = pruned
+            && styled.unchanged.contains(id)
+            && (reuse_nodes.is_none()
+                || prior
+                    .entries
+                    .get(&id)
+                    .is_some_and(|e| entry_can_prune(e, prior, id_epoch, doc, styled)))
+        {
             continue;
         }
         if reuse_nodes.is_none()
@@ -1046,7 +1331,7 @@ pub(crate) fn load_inline_svgs_kept(
         {
             pending.push(root);
         }
-        let Some(e) = DomElement::new(doc, id) else {
+        let Some(_) = DomElement::new(doc, id) else {
             if reuse_nodes.is_none() {
                 let mut child = doc.node(id).last_child;
                 while let Some(c) = child {
@@ -1064,170 +1349,10 @@ pub(crate) fn load_inline_svgs_kept(
                 if reuse_nodes.is_none() {
                     memo.svg_nodes.push(id);
                 }
-                // Fast path: if this SVG was previously cached (so it had no `<use>`
-                // sprite references) and no node in its subtree was mutated since
-                // `prior.generation`, verify its element styles without allocating.
-                if !verify
-                    && let Some(prior) = prior
-                    && doc.subtree_generation(id) <= prior.generation
-                    && let Some((kept_styles, image)) = prior.entries.get(&id)
-                {
-                    walk.clear();
-                    walk.push(id);
-                    let mut k = 0usize;
-                    let mut matched = true;
-                    while let Some(n) = walk.pop() {
-                        if let Some(el) = DomElement::new(doc, n)
-                            && let Some(style) = styled.tree.styles.get(&el)
-                        {
-                            match kept_styles.get(k) {
-                                Some(a) if Arc::ptr_eq(a, style) || **a == **style => k += 1,
-                                _ => {
-                                    matched = false;
-                                    break;
-                                }
-                            }
-                        }
-                        let mut child = doc.node(n).first_child;
-                        while let Some(c) = child {
-                            walk.push(c);
-                            child = doc.node(c).next_sibling;
-                        }
-                    }
-                    if matched && k == kept_styles.len() {
-                        cache.svgs.insert(id, image.clone());
-                        memo.entries
-                            .insert(id, (kept_styles.clone(), image.clone()));
-                        continue;
-                    }
-                }
-                // Sprite references (`<use href="#icon">`) to elements outside this subtree.
-                let mut defs = String::new();
-                let mut stack = vec![id];
-                let mut inside_nodes: Vec<NodeId> = Vec::new();
-                let mut wanted = Vec::new();
-                let mut touched = 0;
-                let mut styles: Vec<&Arc<aero_style::ComputedStyle>> = Vec::new();
-                while let Some(n) = stack.pop() {
-                    inside_nodes.push(n);
-                    touched = touched.max(doc.touched(n));
-                    if let Some(el) = DomElement::new(doc, n) {
-                        if let Some(style) = styled.tree.styles.get(&el) {
-                            styles.push(style);
-                        }
-                        if el.local_name() == "use"
-                            && let Some(href) = el.attr("href").or_else(|| xlink_href(doc, n))
-                            && let Some(target) = href.strip_prefix('#')
-                        {
-                            wanted.push(target.to_owned());
-                        }
-                    }
-                    let mut child = doc.node(n).first_child;
-                    while let Some(c) = child {
-                        stack.push(c);
-                        child = doc.node(c).next_sibling;
-                    }
-                }
-                // Sprites read elements elsewhere in the document: never kept.
-                if wanted.is_empty()
-                    && let Some((kept_styles, image)) = prior.and_then(|prior| {
-                        prior.entries.get(&id).filter(|_| touched <= prior.version)
-                    })
-                    && kept_styles.len() == styles.len()
-                    && kept_styles
-                        .iter()
-                        .zip(&styles)
-                        .all(|(a, b)| Arc::ptr_eq(a, b) || **a == ***b)
-                {
-                    // AERO_VERIFY_MEMO: the kept markup must equal a fresh serialization.
-                    if verify {
-                        let fresh =
-                            load_inline_svgs_kept(&mut ImageCache::default(), doc, styled, None);
-                        super::memo_check::checked();
-                        if fresh.entries.get(&id).map(|(_, f)| &f.svg.xml) != Some(&image.svg.xml) {
-                            super::memo_check::mismatch();
-                            eprintln!("svg memo mismatch: {id:?}");
-                        }
-                    }
-                    cache.svgs.insert(id, image.clone());
-                    memo.entries
-                        .insert(id, (kept_styles.clone(), image.clone()));
-                    continue;
-                }
-                let wanted_none = wanted.is_empty();
-                if !wanted.is_empty() {
-                    let inside: aero_style::FxHashSet<NodeId> = inside_nodes.into_iter().collect();
-                    let index = by_id.get_or_insert_with(|| ids(doc));
-                    for target in wanted {
-                        if let Some(&node) = index.get(&target)
-                            && !inside.contains(&node)
-                        {
-                            serialize_svg(doc, styled, node, "", &mut defs, 1);
-                        }
-                    }
-                }
-                let color = styled
-                    .tree
-                    .get(e)
-                    .map(|s| s.color)
-                    .unwrap_or(aero_style::Rgba::BLACK);
-                let width = svg_length(e.attr("width"));
-                let height = svg_length(e.attr("height"));
-                let view_box: Option<Vec<f32>> = e.attr("viewBox").map(|v| {
-                    v.split([' ', ','])
-                        .filter(|s| !s.is_empty())
-                        .filter_map(|s| s.parse().ok())
-                        .collect()
-                });
-                let ratio = view_box
-                    .as_ref()
-                    .filter(|v| v.len() == 4 && v[3] > 0.)
-                    .map(|v| v[2] / v[3]);
-                let size = match (width, height, ratio) {
-                    (Some(w), Some(h), _) => (w, h),
-                    (Some(w), None, Some(r)) => (w, w / r),
-                    (None, Some(h), Some(r)) => (h * r, h),
-                    (Some(w), None, None) => (w, 150.),
-                    (None, Some(h), None) => (300., h),
-                    (None, None, Some(r)) => (300., 300. / r),
-                    (None, None, None) => (300., 150.),
-                };
-                let natural_width = width.is_some() || (height.is_some() && ratio.is_some());
-                // With a viewBox the tree is parsed at the viewBox size (an identity mapping
-                // apart from its origin), and `ViewBoxFit` maps it to whatever box layout picks.
-                let fit = view_box
-                    .as_ref()
-                    .filter(|v| v.len() == 4 && v[2] > 0. && v[3] > 0.)
-                    .map(|v| ViewBoxFit::parse(v[2], v[3], e.attr("preserveAspectRatio")));
-                let (vw, vh) = fit.map_or(size, |f| (f.width, f.height));
-                let extra = format!(
-                    " width=\"{vw}\" height=\"{vh}\" color=\"rgb({},{},{})\"",
-                    color.r, color.g, color.b
+                resolve_inline_svg(
+                    cache, &mut memo, doc, styled, prior, id, id_epoch, verify, &mut by_id,
+                    &mut walk,
                 );
-                let mut xml = String::new();
-                serialize_svg(doc, styled, id, &extra, &mut xml, 0);
-                if !defs.is_empty()
-                    && let Some(close) = xml.rfind("</svg>")
-                {
-                    xml.insert_str(close, &format!("<defs>{defs}</defs>"));
-                }
-                // Markup that does not parse paints nothing (the box keeps its size).
-                let image = SvgImage {
-                    svg: Arc::new(InlineSvg {
-                        xml: xml.into(),
-                        tree: OnceLock::new(),
-                    }),
-                    size,
-                    natural_width,
-                    fit,
-                };
-                if wanted_none {
-                    let styles: Arc<[_]> = styles.into_iter().cloned().collect();
-                    memo.entries.insert(id, (styles, image.clone()));
-                } else {
-                    memo.complete = false;
-                }
-                cache.svgs.insert(id, image);
             }
             continue;
         }
@@ -1239,12 +1364,30 @@ pub(crate) fn load_inline_svgs_kept(
     }
     if let Some(prior) = pruned {
         for (&id, entry) in &prior.entries {
-            if styled.unchanged.contains(id) && doc.get(id).is_some() {
+            if styled.unchanged.contains(id)
+                && doc.get(id).is_some()
+                && !memo.entries.contains_key(&id)
+            {
                 if reuse_nodes.is_none() {
                     memo.svg_nodes.push(id);
                 }
-                cache.svgs.insert(id, entry.1.clone());
-                memo.entries.insert(id, entry.clone());
+                if entry_can_prune(entry, prior, id_epoch, doc, styled) {
+                    cache.svgs.insert(id, entry.image.clone());
+                    memo.entries.insert(id, entry.clone());
+                } else {
+                    resolve_inline_svg(
+                        cache,
+                        &mut memo,
+                        doc,
+                        styled,
+                        Some(prior),
+                        id,
+                        id_epoch,
+                        verify,
+                        &mut by_id,
+                        &mut walk,
+                    );
+                }
             }
         }
         // AERO_VERIFY_MEMO: the same images as a full walk.
