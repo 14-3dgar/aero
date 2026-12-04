@@ -751,7 +751,8 @@ fn raster_job(
             let Some((job, image)) = last.as_mut() else {
                 return Ok(());
             };
-            let newer = crate::media::newer_pictures(&job.list.images);
+            let mut newer = crate::media::newer_pictures(&job.list.images);
+            newer.extend(crate::render::canvas::newer_snapshots(&job.list.images));
             if newer.is_empty() {
                 return Ok(());
             }
@@ -790,7 +791,8 @@ fn raster_job(
             job.revision = revision;
             job.layout_us = 0;
             job.viewport.scroll_y = new_scroll;
-            let newer = crate::media::newer_pictures(&job.list.images);
+            let mut newer = crate::media::newer_pictures(&job.list.images);
+            newer.extend(crate::render::canvas::newer_snapshots(&job.list.images));
             let mut changed = if newer.is_empty() {
                 Vec::new()
             } else {
@@ -890,6 +892,7 @@ fn page_state() -> PageState {
 struct LastPaint {
     revision: u64,
     pictures: u64,
+    canvases: u64,
     viewport: (u32, u32, u32, u32),
     width: u32,
     content_height: f32,
@@ -912,8 +915,8 @@ fn paint(
         viewport.scroll_y.to_bits(),
         scale.to_bits(),
     );
-    // Only video pictures or page scroll changed since the last frame: no
-    // layout or display-list clone needed.
+    // Only video pictures, canvas drawings or page scroll changed since the last
+    // frame: no layout or display-list clone needed.
     if let Some(rasterizer) = rasterizer.filter(|_| frame_id != 0)
         && let Some(last) = LAST_PAINT.with(Cell::get)
         && last.revision == super::host::revision()
@@ -923,16 +926,22 @@ fn paint(
     {
         let scroll_changed = last.viewport.2 != viewport.scroll_y.to_bits();
         let pictures_changed = last.pictures != crate::media::generation();
-        if scroll_changed || pictures_changed {
+        let canvases_changed = last.canvases != crate::render::canvas::generation();
+        if scroll_changed || pictures_changed || canvases_changed {
             if scroll_changed {
                 super::host::update_viewport(viewport)?;
             }
+            if canvases_changed {
+                crate::script::webgl::present();
+            }
             let pictures = crate::media::generation();
+            let canvases = crate::render::canvas::generation();
             let host_rev = super::host::revision();
             LAST_PAINT.with(|cell| {
                 cell.set(Some(LastPaint {
                     revision: host_rev,
                     pictures,
+                    canvases,
                     viewport: key,
                     ..last
                 }))
@@ -992,6 +1001,7 @@ fn paint(
             last.set(Some(LastPaint {
                 revision: super::host::revision(),
                 pictures: crate::media::generation(),
+                canvases: crate::render::canvas::generation(),
                 viewport: key,
                 width: list.width,
                 content_height: list.content_height,
@@ -1123,6 +1133,7 @@ fn serve_with(
             continue;
         }
         super::bindings::fetch::seed_state(None, DocumentState::default());
+        LAST_PAINT.with(|last| last.set(None));
         let (html, budget_ms, url, resource_loading, view, concurrent, progressive) =
             match request.command {
                 Command::Open {

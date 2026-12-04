@@ -15,7 +15,22 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
+
+/// Drawing operations across all canvases (part of the paint revision).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+pub(crate) fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Bitmap limits: larger canvases get no bitmap (drawing does nothing).
 const MAX_DIMENSION: u32 = 16_384;
@@ -29,6 +44,8 @@ pub(crate) struct Surface {
     size: Option<(u32, u32)>,
     /// The unpremultiplied copy layout paints, until the next drawing operation.
     snapshot: Option<Arc<ImageData>>,
+    /// Snapshots issued to layouts (`newer_snapshots` matches against these).
+    issued: Vec<Weak<ImageData>>,
     /// Drawing operations not yet applied to `pixmap`, oldest first.
     queue: VecDeque<Op>,
     /// The raster thread has taken `pixmap` out to apply an operation.
@@ -105,7 +122,7 @@ impl SharedSurface {
             }
             return;
         }
-        surface.snapshot = None;
+        surface.mark_dirty();
         self.enqueue(&mut surface, op);
     }
 
@@ -148,8 +165,17 @@ impl SharedSurface {
         let snapshot = Arc::new(ImageData::pending(width, height, pixels));
         self.enqueue(&mut surface, copy);
         surface.copy_queued = true;
+        surface.issued.retain(|weak| weak.strong_count() > 0);
+        surface.issued.push(Arc::downgrade(&snapshot));
         surface.snapshot = Some(snapshot.clone());
         Some(snapshot)
+    }
+
+    fn issued_snapshots(&self) -> Vec<Weak<ImageData>> {
+        self.surface
+            .lock()
+            .map(|surface| surface.issued.clone())
+            .unwrap_or_default()
     }
 
     /// The raster thread's side: applies `self`'s queue one operation at a
@@ -227,6 +253,7 @@ impl Surface {
             size: pixmap.as_ref().map(|_| (width, height)),
             pixmap,
             snapshot: None,
+            issued: Vec::new(),
             queue: VecDeque::new(),
             busy: false,
             scheduled: false,
@@ -238,8 +265,13 @@ impl Surface {
         self.pixmap.as_ref()
     }
 
-    fn pixmap_mut(&mut self) -> Option<&mut sk::Pixmap> {
+    fn mark_dirty(&mut self) {
         self.snapshot = None;
+        bump_generation();
+    }
+
+    fn pixmap_mut(&mut self) -> Option<&mut sk::Pixmap> {
+        self.mark_dirty();
         self.pixmap.as_mut()
     }
 }
@@ -271,6 +303,7 @@ pub(crate) fn attach(node: NodeId, surface: &Arc<SharedSurface>) {
     if let Ok(mut registry) = registry().lock() {
         registry.insert(node, surface.clone());
     }
+    bump_generation();
 }
 
 /// Forgets `node`'s bitmap if it is still `surface` (its context was collected).
@@ -281,12 +314,19 @@ pub(crate) fn detach(node: NodeId, surface: &Arc<SharedSurface>) {
             .is_some_and(|current| Arc::ptr_eq(current, surface))
     {
         registry.remove(&node);
+        bump_generation();
     }
 }
 
+#[derive(Default)]
+struct PublishedEntry {
+    image: Option<Arc<ImageData>>,
+    issued: Vec<Weak<ImageData>>,
+}
+
 /// Frames of canvases drawn by other contexts (WebGL), by element.
-fn published() -> &'static Mutex<HashMap<NodeId, Arc<ImageData>>> {
-    static PUBLISHED: OnceLock<Mutex<HashMap<NodeId, Arc<ImageData>>>> = OnceLock::new();
+fn published() -> &'static Mutex<HashMap<NodeId, PublishedEntry>> {
+    static PUBLISHED: OnceLock<Mutex<HashMap<NodeId, PublishedEntry>>> = OnceLock::new();
     PUBLISHED.get_or_init(Default::default)
 }
 
@@ -296,19 +336,75 @@ fn published() -> &'static Mutex<HashMap<NodeId, Arc<ImageData>>> {
 pub(crate) fn publish(node: NodeId, image: Option<Arc<ImageData>>) {
     if let Ok(mut published) = published().lock() {
         match image {
-            Some(image) => published.insert(node, image),
-            None => published.remove(&node),
-        };
+            Some(image) => {
+                let entry = published.entry(node).or_default();
+                entry.issued.retain(|weak| weak.strong_count() > 0);
+                entry.issued.push(Arc::downgrade(&image));
+                entry.image = Some(image);
+            }
+            None => {
+                published.remove(&node);
+            }
+        }
+        bump_generation();
     }
 }
 
 /// The current bitmap of the canvas element `node`, if it has a rendering context.
 pub(crate) fn snapshot(node: NodeId) -> Option<Arc<ImageData>> {
-    if let Some(image) = published().lock().ok()?.get(&node) {
-        return Some(image.clone());
+    if let Some(image) = published()
+        .lock()
+        .ok()?
+        .get(&node)
+        .and_then(|entry| entry.image.clone())
+    {
+        return Some(image);
     }
     let surface = registry().lock().ok()?.get(&node)?.clone();
     surface.snapshot()
+}
+
+/// For a display list's images: the indices of canvas snapshots that have a
+/// newer bitmap now, with that bitmap (paint can swap them in without layout).
+pub(crate) fn newer_snapshots(images: &[Arc<ImageData>]) -> Vec<(usize, Arc<ImageData>)> {
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let surfaces: Vec<(Arc<SharedSurface>, Vec<Weak<ImageData>>)> = match registry().lock() {
+        Ok(registry) => registry
+            .values()
+            .map(|surface| (surface.clone(), surface.issued_snapshots()))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let published_entries: Vec<(Arc<ImageData>, Vec<Weak<ImageData>>)> = match published().lock() {
+        Ok(published) => published
+            .values()
+            .filter_map(|entry| Some((entry.image.as_ref()?.clone(), entry.issued.clone())))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    if surfaces.is_empty() && published_entries.is_empty() {
+        return Vec::new();
+    }
+    let mut newer = Vec::new();
+    for (index, image) in images.iter().enumerate() {
+        let issued = |weak: &Weak<ImageData>| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(image));
+        if let Some((surface, _)) = surfaces.iter().find(|(_, list)| list.iter().any(issued)) {
+            if let Some(latest) = surface.snapshot()
+                && !Arc::ptr_eq(&latest, image)
+            {
+                newer.push((index, latest));
+            }
+        } else if let Some((latest, _)) = published_entries
+            .iter()
+            .find(|(_, list)| list.iter().any(issued))
+            && !Arc::ptr_eq(latest, image)
+        {
+            newer.push((index, latest.clone()));
+        }
+    }
+    newer
 }
 
 /// The intrinsic size of a canvas element from its `width` and `height` content
@@ -1751,9 +1847,12 @@ impl Context2d {
         };
         if let Some(mut surface) = surface {
             let scheduled = surface.scheduled;
+            let issued = std::mem::take(&mut surface.issued);
             *surface = Surface::new(width, height);
             surface.scheduled = scheduled;
+            surface.issued = issued;
         }
+        bump_generation();
         self.width = width;
         self.height = height;
         self.state = State::default();

@@ -618,6 +618,7 @@ pub(crate) fn touch(id: usize) {
             context.dirty = true;
         }
     });
+    crate::render::canvas::bump_generation();
 }
 
 /// Numeric call `op` on context `id`; NaN for an unknown op or context.

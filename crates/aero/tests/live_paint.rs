@@ -262,3 +262,59 @@ fn pages_stay_blank_until_their_head_stylesheets_load() {
     assert_eq!(pixel(&frame, 10, 10), [200, 0, 0]);
     assert_eq!(pixel(&frame, 100, 80), [0, 0, 255]);
 }
+
+#[test]
+fn live_page_paints_canvas_animation_without_dom_mutations() {
+    let html = br#"<!doctype html><style>body{margin:0;background:#fff}canvas{display:block}</style>
+<canvas id=c width=100 height=100></canvas><script>
+const ctx = document.getElementById('c').getContext('2d');
+let step = 0;
+function tick() {
+  step++;
+  ctx.fillStyle = step < 3 ? 'rgb(200,0,0)' : 'rgb(0,200,0)';
+  ctx.fillRect(0, 0, 100, 100);
+  if (step < 5) requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>"#
+        .to_vec();
+    let page = LivePage::spawn(
+        env!("CARGO_BIN_EXE_aero").into(),
+        LiveOptions::default(),
+        ThreadedResourcePool::new(),
+        Arc::new(|| {}),
+    );
+    page.open(
+        4,
+        Box::new(move || Ok((html, Some("file:///fixture/canvas_raf.html".into())))),
+        Arc::new(|_| None),
+        (200, 120),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut saw_red = false;
+    let mut saw_green = false;
+    while Instant::now() < deadline && !saw_green {
+        if let Some(frame) = page.take_frame() {
+            assert_eq!(frame.epoch, 4);
+            let i = ((50 * frame.width + 50) * 4) as usize;
+            let rgb = &frame.pixels[i..i + 3];
+            if rgb == [200, 0, 0] {
+                saw_red = true;
+            } else if rgb == [0, 200, 0] {
+                saw_green = true;
+            }
+        }
+        for event in page.take_events() {
+            if let aero::live::LiveEvent::Failed { error, .. } = event {
+                panic!("live page failed: {error}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_red, "initial canvas frame was painted");
+    assert!(
+        saw_green,
+        "subsequent rAF canvas drawing painted without DOM mutations"
+    );
+    drop(page);
+}
