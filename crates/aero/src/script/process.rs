@@ -772,6 +772,9 @@ fn raster_job(
                 &job.offsets,
                 |index| changed.get(index).copied().unwrap_or(false),
             ) {
+                if std::env::var_os("AERO_TRACE").is_some() {
+                    eprintln!("rerasterize_images fell back to full raster (items={})", job.list.items.len());
+                }
                 *image =
                     crate::render::rasterize_scrolled(&job.list, height, scroll, &job.offsets)?;
             }

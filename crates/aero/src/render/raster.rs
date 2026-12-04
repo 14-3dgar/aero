@@ -1480,23 +1480,115 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
     let max_x = (iw - 1) as i64;
     let max_y = (ih - 1) as i64;
     let (iw_f, ih_f) = (iw as f32, ih as f32);
+    const INV255: f32 = 1. / 255.;
+    const U8_F32: [f32; 256] = {
+        let mut t = [0f32; 256];
+        let mut i = 0;
+        while i < 256 {
+            t[i] = i as f32 / 255.;
+            i += 1;
+        }
+        t
+    };
+
+    let width = canvas.width;
+    let layer = &mut canvas.layers.last_mut().expect("base layer").0;
+    let all_opaque = (x1 - x0) * (y1 - y0) >= 1024 && raw.chunks_exact(4).all(|p| p[3] == 255);
+
+    // Fast 1:1 unscaled integer-aligned path (no bilinear interpolation).
+    if (r.width - iw_f).abs() < 1e-3
+        && (r.height - ih_f).abs() < 1e-3
+        && (r.x - r.x.round()).abs() < 1e-3
+        && (r.y - r.y.round()).abs() < 1e-3
+    {
+        let ox = r.x.round() as i64;
+        let oy = r.y.round() as i64;
+        if all_opaque
+            && x0 as i64 >= ox
+            && (x1 as i64 - ox) <= iw as i64
+            && y0 as i64 >= oy
+            && (y1 as i64 - oy) <= ih as i64
+        {
+            let sx0 = (x0 as i64 - ox) as usize * 4;
+            let sx1 = (x1 as i64 - ox) as usize * 4;
+            for y in y0..y1 {
+                let sy = (y as i64 - oy) as usize;
+                let src_row = &raw[sy * row_bytes + sx0..sy * row_bytes + sx1];
+                let dst_row = &mut layer[y * width + x0..y * width + x1];
+                for (dst, s) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    *dst = [
+                        U8_F32[s[0] as usize],
+                        U8_F32[s[1] as usize],
+                        U8_F32[s[2] as usize],
+                        1.,
+                    ];
+                }
+            }
+            let bounds = canvas.bounds.last_mut().expect("base layer");
+            bounds.add(x0, y0);
+            bounds.add(x1 - 1, y1 - 1);
+            return;
+        }
+    }
+
     let inv_w = iw_f / r.width;
     let inv_h = ih_f / r.height;
 
     // Precompute horizontal sample offsets and fractions once for all rows.
-    let mut x_samples: Vec<(usize, usize, f32)> = Vec::with_capacity(x1 - x0);
+    let mut x_samples: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(x1 - x0);
     for x in x0..x1 {
         let u = ((x as f32 + 0.5 - r.x) * inv_w - 0.5).max(0.);
         let ux = u.floor() as i64;
         let fx = u - ux as f32;
         let ux0 = ux.clamp(0, max_x) as usize * 4;
         let ux1 = (ux + 1).clamp(0, max_x) as usize * 4;
-        x_samples.push((ux0, ux1, fx));
+        x_samples.push((ux0, ux1, fx, 1. - fx));
     }
 
-    const INV255: f32 = 1. / 255.;
-    let width = canvas.width;
-    let layer = &mut canvas.layers.last_mut().expect("base layer").0;
+    if all_opaque {
+        for y in y0..y1 {
+            let v = ((y as f32 + 0.5 - r.y) * inv_h - 0.5).max(0.);
+            let vy = v.floor() as i64;
+            let fy = v - vy as f32;
+            let vy0 = vy.clamp(0, max_y) as usize;
+            let vy1 = (vy + 1).clamp(0, max_y) as usize;
+            let row0 = &raw[vy0 * row_bytes..(vy0 + 1) * row_bytes];
+            let row1 = &raw[vy1 * row_bytes..(vy1 + 1) * row_bytes];
+            let dst_row = &mut layer[y * width + x0..y * width + x1];
+            let fy0 = (1. - fy) * INV255;
+            let fy1 = fy * INV255;
+            for (dst, &(ux0, ux1, fx, one_m_fx)) in dst_row.iter_mut().zip(&x_samples) {
+                let a = &row0[ux0..ux0 + 4];
+                let b = &row0[ux1..ux1 + 4];
+                let c = &row1[ux0..ux0 + 4];
+                let d = &row1[ux1..ux1 + 4];
+                let w00 = one_m_fx * fy0;
+                let w10 = fx * fy0;
+                let w01 = one_m_fx * fy1;
+                let w11 = fx * fy1;
+                *dst = [
+                    f32::from(a[0]) * w00
+                        + f32::from(b[0]) * w10
+                        + f32::from(c[0]) * w01
+                        + f32::from(d[0]) * w11,
+                    f32::from(a[1]) * w00
+                        + f32::from(b[1]) * w10
+                        + f32::from(c[1]) * w01
+                        + f32::from(d[1]) * w11,
+                    f32::from(a[2]) * w00
+                        + f32::from(b[2]) * w10
+                        + f32::from(c[2]) * w01
+                        + f32::from(d[2]) * w11,
+                    1.,
+                ];
+            }
+        }
+        let bounds = canvas.bounds.last_mut().expect("base layer");
+        bounds.add(x0, y0);
+        bounds.add(x1 - 1, y1 - 1);
+        return;
+    }
+
     let mut drew_any = false;
     for y in y0..y1 {
         let v = ((y as f32 + 0.5 - r.y) * inv_h - 0.5).max(0.);
@@ -1507,18 +1599,18 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
         let row0 = &raw[vy0 * row_bytes..(vy0 + 1) * row_bytes];
         let row1 = &raw[vy1 * row_bytes..(vy1 + 1) * row_bytes];
         let dst_row = &mut layer[y * width + x0..y * width + x1];
-        let one_m_fy = 1. - fy;
-        for (dst, &(ux0, ux1, fx)) in dst_row.iter_mut().zip(&x_samples) {
+        let fy0 = (1. - fy) * INV255;
+        let fy1 = fy * INV255;
+        for (dst, &(ux0, ux1, fx, one_m_fx)) in dst_row.iter_mut().zip(&x_samples) {
             let a = &row0[ux0..ux0 + 4];
             let b = &row0[ux1..ux1 + 4];
             let c = &row1[ux0..ux0 + 4];
             let d = &row1[ux1..ux1 + 4];
-            let one_m_fx = 1. - fx;
             if a[3] & b[3] & c[3] & d[3] == 255 {
-                let w00 = one_m_fx * one_m_fy * INV255;
-                let w10 = fx * one_m_fy * INV255;
-                let w01 = one_m_fx * fy * INV255;
-                let w11 = fx * fy * INV255;
+                let w00 = one_m_fx * fy0;
+                let w10 = fx * fy0;
+                let w01 = one_m_fx * fy1;
+                let w11 = fx * fy1;
                 *dst = [
                     f32::from(a[0]) * w00
                         + f32::from(b[0]) * w10
@@ -1538,10 +1630,10 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
                 continue;
             }
             // Interpolate premultiplied channels so transparent pixels do not bleed color.
-            let pa = f32::from(a[3]) * (INV255 * one_m_fx * one_m_fy);
-            let pb = f32::from(b[3]) * (INV255 * fx * one_m_fy);
-            let pc = f32::from(c[3]) * (INV255 * one_m_fx * fy);
-            let pd = f32::from(d[3]) * (INV255 * fx * fy);
+            let pa = f32::from(a[3]) * (one_m_fx * fy0);
+            let pb = f32::from(b[3]) * (fx * fy0);
+            let pc = f32::from(c[3]) * (one_m_fx * fy1);
+            let pd = f32::from(d[3]) * (fx * fy1);
             let alpha = (pa + pb + pc + pd).min(1.);
             if alpha <= 0. {
                 continue;
@@ -1805,6 +1897,43 @@ fn group_bounds(items: &[DisplayItem], start: usize) -> Option<Rect> {
 pub(super) fn to_viewport(matrix: [f32; 6], x: f32, y: f32) -> [f32; 6] {
     let [a, b, c, d, e, f] = matrix;
     [a, b, c, d, e + a * x + c * y - x, f + b * x + d * y - y]
+}
+
+/// Scans a `PushTransform` group body and reports `(has_nonzero_shift, total_filter_margin)`.
+fn transform_group_scan(
+    items: &[DisplayItem],
+    offsets: &ScrollOffsets,
+    page_scroll: f32,
+    viewport_height: f32,
+) -> (bool, u32) {
+    let mut moving = false;
+    let mut max_filter_margin = 0u32;
+    for item in items {
+        match item {
+            DisplayItem::PushScroll { node } => {
+                let (sx, sy) = offsets.get(node).copied().unwrap_or_default();
+                if sx != 0. || sy != 0. {
+                    moving = true;
+                }
+            }
+            DisplayItem::PushSticky { sticky, container } => {
+                if sticky_shift(sticky, *container, page_scroll, viewport_height) != (0., 0.) {
+                    moving = true;
+                }
+            }
+            DisplayItem::PushFixed => {
+                if page_scroll != 0. {
+                    moving = true;
+                }
+            }
+            DisplayItem::PushFilter { filters } => {
+                max_filter_margin =
+                    max_filter_margin.saturating_add(filter_margin(filters) as u32);
+            }
+            _ => {}
+        }
+    }
+    (moving, max_filter_margin)
 }
 
 /// Rasterizes `list` with the viewport scrolled by `page_scroll` and no scroll
@@ -2201,8 +2330,9 @@ pub fn rerasterize_images(
     let mut filter_rects: Vec<(u32, Rect)> = Vec::new();
     let mut non_local_depth = 0usize;
     let mut non_local_rects: Vec<(Rect, f32, f32)> = Vec::new();
-    let mut unbounded_transform = false;
+    let mut unbounded_clips: Vec<Rect> = Vec::new();
     let mut dirty: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let trace = std::env::var_os("AERO_TRACE").is_some();
 
     let add_filter_bound = |filters: &mut [(u32, Option<Rect>)], r: Rect| {
         if r.width <= 0. || r.height <= 0. {
@@ -2224,7 +2354,9 @@ pub fn rerasterize_images(
         }
     };
 
-    for (index, item) in list.items.iter().enumerate() {
+    let mut index = 0usize;
+    while index < list.items.len() {
+        let item = &list.items[index];
         let clip = *clips.last().expect("clip stack never empties");
         let (scroll_x, scroll_y) = shifts.scroll();
         let scrolled = |r: &Rect| Rect {
@@ -2239,44 +2371,82 @@ pub fn rerasterize_images(
             DisplayItem::PushFixed => shifts.push((0., page_scroll)),
             DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
             DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
-            DisplayItem::PushClip { rect, .. } => clips.push(clip.intersect(scrolled(rect))),
+            DisplayItem::PushClip { rect, .. } => {
+                let next = clip.intersect(scrolled(rect));
+                if next.width <= 0. || next.height <= 0. {
+                    index = skip_group(
+                        &list.items,
+                        index + 1,
+                        |i| matches!(i, DisplayItem::PushClip { .. }),
+                        |i| matches!(i, DisplayItem::PopClip),
+                    );
+                    continue;
+                }
+                clips.push(next);
+            }
             DisplayItem::PopClip => {
                 if clips.len() > 1 {
                     clips.pop();
                 }
             }
+            DisplayItem::PushOpacity { opacity } => {
+                if *opacity <= 0. || clip.width <= 0. || clip.height <= 0. {
+                    index = skip_group(
+                        &list.items,
+                        index + 1,
+                        |i| matches!(i, DisplayItem::PushOpacity { .. }),
+                        |i| matches!(i, DisplayItem::PopOpacity),
+                    );
+                    continue;
+                }
+            }
             DisplayItem::PushTransform { matrix } => {
+                if clip.width <= 0. || clip.height <= 0. || is_singular(*matrix) {
+                    index = group_end(&list.items, index + 1) + 1;
+                    continue;
+                }
                 if let Some((tx, ty)) = is_translation(*matrix) {
                     shifts.push((tx, ty));
                     transforms.push(false);
                 } else {
-                    non_local_depth += 1;
-                    transforms.push(true);
-                    if !is_singular(*matrix) {
-                        let end = group_end(&list.items, index + 1);
-                        let unbounded = list.items[index + 1..end].iter().any(|item| match item {
-                            DisplayItem::PushScroll { .. }
-                            | DisplayItem::PushSticky { .. }
-                            | DisplayItem::PushFixed => true,
-                            DisplayItem::PushFilter { filters } => filter_margin(filters) > 0,
-                            _ => false,
-                        });
-                        if unbounded {
-                            unbounded_transform = true;
-                        } else if let Some(content) = group_bounds(&list.items, index + 1) {
-                            let m = to_viewport(*matrix, scroll_x, scroll_y);
-                            let bounds = clip.intersect(transform_rect(m, scrolled(&content)));
-                            if bounds.width > 0. && bounds.height > 0. {
-                                non_local_rects.push((
-                                    bounds,
-                                    content.width.ceil() + 2.,
-                                    content.height.ceil() + 2.,
-                                ));
-                                if !filters.is_empty() {
-                                    add_filter_bound(&mut filters, bounds);
-                                }
-                            }
+                    let end = group_end(&list.items, index + 1);
+                    let (moving, max_filter_margin) = transform_group_scan(
+                        &list.items[index + 1..end],
+                        offsets,
+                        page_scroll,
+                        height as f32,
+                    );
+                    if moving {
+                        non_local_depth += 1;
+                        transforms.push(true);
+                        unbounded_clips.push(clip);
+                    } else if let Some(mut content) = group_bounds(&list.items, index + 1) {
+                        if max_filter_margin > 0 {
+                            let pad = max_filter_margin as f32;
+                            content.x -= pad;
+                            content.y -= pad;
+                            content.width += 2. * pad;
+                            content.height += 2. * pad;
                         }
+                        let m = to_viewport(*matrix, scroll_x, scroll_y);
+                        let bounds = clip.intersect(transform_rect(m, scrolled(&content)));
+                        if bounds.width <= 0. || bounds.height <= 0. {
+                            index = end + 1;
+                            continue;
+                        }
+                        non_local_depth += 1;
+                        transforms.push(true);
+                        non_local_rects.push((
+                            bounds,
+                            content.width.ceil() + 2.,
+                            content.height.ceil() + 2.,
+                        ));
+                        if !filters.is_empty() {
+                            add_filter_bound(&mut filters, bounds);
+                        }
+                    } else {
+                        index = end + 1;
+                        continue;
                     }
                 }
             }
@@ -2313,6 +2483,9 @@ pub fn rerasterize_images(
             }
             DisplayItem::Image { rect, image: idx } if changed(*idx) => {
                 if non_local_depth > 0 {
+                    if trace {
+                        eprintln!("rerasterize_images fallback: non_local_depth={non_local_depth}");
+                    }
                     return false;
                 }
                 let r = clip.intersect(scrolled(rect));
@@ -2373,13 +2546,10 @@ pub fn rerasterize_images(
             }
             _ => {}
         }
+        index += 1;
     }
     if dirty.is_empty() {
         return true;
-    }
-    // Check whether any non-translation transform overlaps a dirty rect (padded by overlapping filter spread).
-    if unbounded_transform {
-        return false;
     }
     let full_row = width as usize * 4;
     let dst_pixels: &mut [u8] = image;
@@ -2409,6 +2579,15 @@ pub fn rerasterize_images(
             width: (px1 - px0) as f32,
             height: (py1 - py0) as f32,
         };
+        if unbounded_clips.iter().any(|c| {
+            let i = pd.intersect(*c);
+            i.width > 0. && i.height > 0.
+        }) {
+            if trace {
+                eprintln!("rerasterize_images fallback: unbounded clip intersects dirty {pd:?}");
+            }
+            return false;
+        }
         let (mut need_w, mut need_h) = (0f32, 0f32);
         for &(r, tw, th) in &non_local_rects {
             let i = pd.intersect(r);
@@ -2418,6 +2597,13 @@ pub fn rerasterize_images(
             }
         }
         if need_w > (px1 - px0) as f32 || need_h > (py1 - py0) as f32 {
+            if trace {
+                eprintln!(
+                    "rerasterize_images fallback: need=({need_w},{need_h}) > dirty=({},{})",
+                    px1 - px0,
+                    py1 - py0
+                );
+            }
             return false;
         }
         dirty_plans.push((x0, y0, x1, y1, pad, need_h));
@@ -3576,13 +3762,13 @@ fn rasterize_rect(
                 let m = to_viewport(*matrix, scroll_x, scroll_y);
                 let end = group_end(&list.items, index + 1);
                 let content = group_bounds(&list.items, index + 1).map(|r| scrolled(&r));
-                let has_unbounded = list.items[index + 1..end].iter().any(|item| match item {
-                    DisplayItem::PushScroll { .. }
-                    | DisplayItem::PushSticky { .. }
-                    | DisplayItem::PushFixed => true,
-                    DisplayItem::PushFilter { filters } => filter_margin(filters) > 0,
-                    _ => false,
-                });
+                let (moving, filter_pad) = transform_group_scan(
+                    &list.items[index + 1..end],
+                    offsets,
+                    page_scroll,
+                    height as f32,
+                );
+                let has_unbounded = moving || filter_pad > 0;
                 if !has_unbounded {
                     let visible = content.is_some_and(|c| {
                         let b = clip.intersect(transform_rect(m, c));
