@@ -995,6 +995,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"collection", Some(query::collection), 3),
     // Event loop (script/event_loop.rs): ids only, callbacks stay in the realm.
     (c"loopInit", Some(super::event_loop::init), 1),
+    (c"inputInit", Some(super::input_init), 1),
     (c"timerSet", Some(super::event_loop::timer_set), 2),
     (c"timerClear", Some(super::event_loop::timer_clear), 1),
     (c"frameRequest", Some(super::event_loop::frame_request), 0),

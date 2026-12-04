@@ -571,6 +571,13 @@
   // was allowed. `click` serves the legacy `Command::Click` (an untrusted
   // click event at a given element).
   const report = allowed => call('inputResult', 0, allowed);
+  N.inputInit((kind, target, a, b, c, d, e) => {
+    if (kind === 0) report(pointer('move', target, a, b, 0, 0, c));
+    else if (kind === 1) report(pointer('down', target, a, b, c, d, e));
+    else if (kind === 2) report(pointer('up', target, a, b, c, d, e));
+    else if (kind === 3) report(pointer('leave', 0, 0, 0, 0, 0, 0));
+    else if (kind === 4) report(wheel(target, a, b, c, d, e));
+  });
   Object.defineProperty(globalThis, Symbol.for('aero.input'), {value: Object.freeze({
     pointer(...args) { report(pointer(...args)); },
     wheel(...args) { report(wheel(...args)); },

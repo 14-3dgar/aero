@@ -20,6 +20,20 @@ use std::ptr::NonNull;
 pub(super) const REALM_SLOT: u32 = 2;
 /// Reserved slot of the agent's first global holding the kernel object.
 pub(super) const AGENT_KERNEL_SLOT: u32 = 3;
+/// Global reserved slot holding the realm's `input.js` dispatcher function
+/// (after `JSCLASS_GLOBAL_SLOT_COUNT`, reserved via `AERO_GLOBAL_CLASS`).
+pub(super) const INPUT_SLOT: u32 = jsapi::JSCLASS_GLOBAL_SLOT_COUNT;
+
+static AERO_GLOBAL_CLASS: jsapi::JSClass = jsapi::JSClass {
+    name: c"Global".as_ptr(),
+    flags: jsapi::JSCLASS_IS_GLOBAL
+        | (((jsapi::JSCLASS_GLOBAL_SLOT_COUNT + 1) & jsapi::JSCLASS_RESERVED_SLOTS_MASK)
+            << jsapi::JSCLASS_RESERVED_SLOTS_SHIFT),
+    cOps: SIMPLE_GLOBAL_CLASS.cOps,
+    spec: std::ptr::null(),
+    ext: std::ptr::null(),
+    oOps: std::ptr::null(),
+};
 
 pub(super) fn kernel_source() -> Source {
     let mut source = Source::inline(include_str!("kernel.js").into());
@@ -166,7 +180,7 @@ pub(super) unsafe fn new_global(cx: &mut JSContext, agent: *mut JSObject) -> *mu
         }
         let global = JS_NewGlobalObject(
             cx,
-            &SIMPLE_GLOBAL_CLASS,
+            &AERO_GLOBAL_CLASS,
             std::ptr::null_mut(),
             OnNewGlobalHookOption::FireOnNewGlobalHook,
             &*options,

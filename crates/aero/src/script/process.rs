@@ -1570,30 +1570,38 @@ fn input_source(
     let pointer = |x: f32,
                    y: f32,
                    down: bool,
-                   call: &dyn Fn(u32, f32, f32) -> String|
+                   kind: i32,
+                   extra: [f64; 3]|
      -> Result<(super::SessionAction, Option<(usize, crate::dom::NodeId)>)> {
         anyhow::ensure!(x.is_finite() && y.is_finite(), "invalid input point");
         let hit = super::host::hit_test_frames(x, y)?;
         let handle = hit
             .element
             .map_or(Ok(0), |node| super::host::input_handle(hit.realm, node))?;
-        let mut sources = Vec::new();
+        let mut calls = Vec::new();
         INPUT_REALMS.with(|realms| {
             let mut realms = realms.borrow_mut();
             if realms.pointer != hit.realm && alive(realms.pointer) {
-                sources.push((
-                    realms.pointer,
-                    format!("{INPUT}.pointer('leave', 0, 0, 0, 0, 0, 0)"),
-                ));
+                calls.push(super::InputCall {
+                    realm: realms.pointer,
+                    kind: 3,
+                    target: 0,
+                    args: [0.; 5],
+                });
             }
             realms.pointer = hit.realm;
             if down {
                 realms.keys = hit.realm;
             }
         });
-        sources.push((hit.realm, call(handle, hit.x, hit.y)));
+        calls.push(super::InputCall {
+            realm: hit.realm,
+            kind,
+            target: handle,
+            args: [f64::from(hit.x), f64::from(hit.y), extra[0], extra[1], extra[2]],
+        });
         Ok((
-            super::SessionAction::EvaluateIn(sources),
+            super::SessionAction::CallInput(calls),
             hit.element.map(|node| (hit.realm, node)),
         ))
     };
@@ -1605,10 +1613,7 @@ fn input_source(
     let text = |value: &str| serde_json::to_string(value).expect("strings serialize");
     Ok(match event {
         InputEvent::PointerMove { x, y, modifiers } => {
-            let bits = modifiers.bits();
-            pointer(*x, *y, false, &|handle, x, y| {
-                format!("{INPUT}.pointer('move', {handle}, {x}, {y}, 0, 0, {bits})")
-            })?
+            pointer(*x, *y, false, 0, [f64::from(modifiers.bits()), 0., 0.])?
         }
         InputEvent::PointerDown {
             x,
@@ -1625,21 +1630,30 @@ fn input_source(
             modifiers,
         } => {
             let down = matches!(event, InputEvent::PointerDown { .. });
-            let kind = if down { "down" } else { "up" };
-            let bits = modifiers.bits();
-            pointer(*x, *y, down, &|handle, x, y| {
-                format!("{INPUT}.pointer('{kind}', {handle}, {x}, {y}, {button}, {clicks}, {bits})")
-            })?
+            let kind = if down { 1 } else { 2 };
+            pointer(
+                *x,
+                *y,
+                down,
+                kind,
+                [
+                    f64::from(*button),
+                    f64::from(*clicks),
+                    f64::from(modifiers.bits()),
+                ],
+            )?
         }
         InputEvent::PointerLeave => {
             let realm =
                 INPUT_REALMS.with(|realms| std::mem::take(&mut realms.borrow_mut().pointer));
             let realm = if alive(realm) { realm } else { 0 };
             (
-                super::SessionAction::EvaluateIn(vec![(
+                super::SessionAction::CallInput(vec![super::InputCall {
                     realm,
-                    format!("{INPUT}.pointer('leave', 0, 0, 0, 0, 0, 0)"),
-                )]),
+                    kind: 3,
+                    target: 0,
+                    args: [0.; 5],
+                }]),
                 None,
             )
         }
@@ -1651,10 +1665,13 @@ fn input_source(
             modifiers,
         } => {
             anyhow::ensure!(dx.is_finite() && dy.is_finite(), "invalid wheel delta");
-            let bits = modifiers.bits();
-            pointer(*x, *y, false, &|handle, x, y| {
-                format!("{INPUT}.wheel({handle}, {x}, {y}, {dx}, {dy}, {bits})")
-            })?
+            pointer(
+                *x,
+                *y,
+                false,
+                4,
+                [f64::from(*dx), f64::from(*dy), f64::from(modifiers.bits())],
+            )?
         }
         InputEvent::KeyDown {
             key,

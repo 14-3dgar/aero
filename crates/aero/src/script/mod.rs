@@ -802,6 +802,14 @@ fn evaluate_turn(
                 drain_dynamic(runtime, global, value, next_source, errors, budget)?;
             }
         }
+        SessionAction::CallInput(calls) => {
+            for call in calls {
+                call_input(runtime, global, call, errors, budget);
+            }
+            if !turn.loading {
+                drain_dynamic(runtime, global, value, next_source, errors, budget)?;
+            }
+        }
         SessionAction::Query(expression) => {
             anyhow::ensure!(
                 expression.len() <= host::limits().script_bytes,
@@ -1268,11 +1276,109 @@ fn sweep_wrappers(runtime: &mut Runtime, global: mozjs::rust::HandleObject) {
 /// the previous turn (initial parsing on the first call), not repeated history.
 pub type SessionDriver<'a> = dyn FnMut(&Document, &[String]) -> Result<Option<SessionAction>> + 'a;
 
+/// `inputInit(dispatch)`: stores the realm's trusted input dispatcher in `INPUT_SLOT`.
+pub(super) unsafe extern "C" fn input_init(
+    raw: *mut mozjs::context::RawJSContext,
+    argc: u32,
+    vp: *mut mozjs::jsapi::Value,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let args = mozjs::jsapi::CallArgs::from_vp(vp, argc);
+        let dispatch = args.get(0).get();
+        let global = mozjs::jsapi::CurrentGlobalOrNull(raw);
+        if !dispatch.is_object() || global.is_null() {
+            let Some(raw) = std::ptr::NonNull::new(raw) else {
+                return false;
+            };
+            let mut cx = mozjs::context::JSContext::from_ptr(raw);
+            mozjs::error::throw_type_error(&mut cx, c"expected an input dispatcher");
+            return false;
+        }
+        mozjs::jsapi::JS_SetReservedSlot(global, realm::INPUT_SLOT, &dispatch);
+        args.rval().set(UndefinedValue());
+        true
+    }))
+    .unwrap_or_else(host::native_panicked)
+}
+
+fn call_input(
+    runtime: &mut Runtime,
+    global: mozjs::rust::HandleObject,
+    call: InputCall,
+    errors: &mut Vec<String>,
+    budget: &mut ScriptBudget,
+) {
+    if budget.expired() {
+        return;
+    }
+    let watchdog = budget.arm();
+    let active_start = Instant::now();
+    browsing_context::update(runtime.cx());
+    let target = if call.realm == 0 {
+        global.get()
+    } else {
+        host::with_agent(|agent| Ok(agent.global(call.realm))).unwrap_or(std::ptr::null_mut())
+    };
+    if target.is_null() {
+        budget.consume(active_start.elapsed());
+        return;
+    }
+    rooted!(&in(runtime.cx()) let target = target);
+    let global = target.handle();
+    {
+        let mut realm = AutoRealm::new_from_handle(runtime.cx(), global);
+        let (global, cx) = realm.global_and_reborrow();
+        let mut slot = UndefinedValue();
+        unsafe {
+            mozjs::glue::JS_GetReservedSlot(global.get(), realm::INPUT_SLOT, &mut slot);
+        }
+        rooted!(&in(cx) let dispatch = slot);
+        rooted!(&in(cx) let arguments = mozjs::gc::ValueArray::new([
+            Int32Value(call.kind),
+            Int32Value(call.target as i32),
+            DoubleValue(call.args[0]),
+            DoubleValue(call.args[1]),
+            DoubleValue(call.args[2]),
+            DoubleValue(call.args[3]),
+            DoubleValue(call.args[4]),
+        ]));
+        rooted!(&in(cx) let mut result = UndefinedValue());
+        let ok = dispatch.get().is_object()
+            && unsafe {
+                JS_CallFunctionValue(
+                    cx,
+                    global,
+                    dispatch.handle(),
+                    &mozjs::jsapi::HandleValueArray::from(&arguments),
+                    result.handle_mut(),
+                )
+            };
+        if !ok {
+            errors.extend(host::report_exception(cx));
+        }
+    }
+    unsafe {
+        RunJobs(runtime.cx());
+    }
+    console::report_rejections(runtime.cx(), global);
+    budget.settle(&watchdog, active_start.elapsed(), errors);
+    drop(watchdog);
+}
+
+pub struct InputCall {
+    pub realm: usize,
+    pub kind: i32,
+    pub target: u32,
+    pub args: [f64; 5],
+}
+
 pub enum SessionAction {
     Evaluate(String),
     /// Evaluate each source in its realm, in order (input routed into the
     /// documents of iframes).
     EvaluateIn(Vec<(usize, String)>),
+    /// Call cached `input.js` dispatcher without compiling JS source.
+    CallInput(Vec<InputCall>),
     Advance(f64),
     /// Evaluate an expression and keep its JSON value (or thrown error) for
     /// `take_query_result` in the next driver call.

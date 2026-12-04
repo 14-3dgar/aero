@@ -827,6 +827,8 @@ impl Driver {
         if session.epoch != epoch {
             return Ok(());
         }
+        let kind = input_kind(&event);
+        let started = trace().then(Instant::now);
         let pointer = matches!(
             event,
             InputEvent::PointerMove { .. }
@@ -836,6 +838,9 @@ impl Driver {
                 | InputEvent::Wheel { .. }
         );
         let outcome = client.input(event)?;
+        if let Some(started) = started {
+            eprintln!("live input kind={kind} us={}", started.elapsed().as_micros());
+        }
         report(&outcome.errors, "page input");
         if pointer {
             self.outbox
@@ -1072,6 +1077,22 @@ fn is_pointer_move(command: &Command) -> bool {
             ..
         }
     )
+}
+
+fn input_kind(event: &InputEvent) -> &'static str {
+    match event {
+        InputEvent::PointerMove { .. } => "move",
+        InputEvent::PointerDown { .. } => "down",
+        InputEvent::PointerUp { .. } => "up",
+        InputEvent::PointerLeave => "leave",
+        InputEvent::Wheel { .. } => "wheel",
+        InputEvent::KeyDown { .. } => "keydown",
+        InputEvent::KeyUp { .. } => "keyup",
+        InputEvent::Paste { .. } => "paste",
+        InputEvent::Find { .. } => "find",
+        InputEvent::ChooseOption { .. } => "choose",
+        InputEvent::ChooseFiles { .. } => "files",
+    }
 }
 
 fn report(errors: &[String], kind: &str) {

@@ -577,8 +577,18 @@ pub(super) fn paint() -> anyhow::Result<(
 
 /// The computed `cursor` keyword of an element of realm `realm`'s document.
 pub(super) fn computed_cursor(realm: usize, node: NodeId) -> Option<String> {
-    with_agent(|agent| agent.observe(realm, |_, snapshot| snapshot.resolved(node, "", "cursor")))
-        .ok()
+    with_agent(|agent| {
+        let entry = agent.entry_mut(realm)?;
+        let document = Rc::clone(&entry.document);
+        let document = document
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let styles = entry.observations.styles(&document, &view, entry.epoch)?;
+        Ok(styles.resolved(node, "", "cursor"))
+    })
+    .ok()
 }
 
 /// Where a pointer at top-level viewport point (`x`, `y`) lands: the
