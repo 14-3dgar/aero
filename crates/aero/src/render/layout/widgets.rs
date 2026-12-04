@@ -397,7 +397,10 @@ impl<'a> Layout<'a> {
             };
         let centered_baseline = content.y + (content.height - (ascent + descent)) / 2. + ascent;
         let color = rgba(s.color);
-        self.items.push(DisplayItem::PushClip { rect: border_box });
+        self.items.push(DisplayItem::PushClip {
+            rect: border_box,
+            radii: [(0., 0.); 4],
+        });
         match widget {
             Widget::Text {
                 text: value,

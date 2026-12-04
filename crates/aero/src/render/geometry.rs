@@ -573,6 +573,7 @@ mod tests {
                     width: 1.,
                     height: 1.,
                 },
+                radii: [(0., 0.); 4],
             },
             marker(node, rect),
             DisplayItem::Rect {

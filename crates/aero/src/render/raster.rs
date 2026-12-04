@@ -9,6 +9,22 @@ type Pixel = [f32; 4];
 /// A transform layer's matrix and the viewport clip it composites through.
 type LayerTransform = ([f32; 6], Rect);
 
+struct SavedCorner {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    pixels: Vec<Pixel>,
+}
+
+struct RoundedClipMask {
+    corners: Vec<SavedCorner>,
+}
+
 struct Canvas {
     width: usize,
     height: usize,
@@ -245,6 +261,149 @@ impl Canvas {
             }
         }
         recycle_layer(layer, true);
+    }
+
+    /// Saves backdrop pixels inside the four corner boxes of a rounded clip so
+    /// [`restore_rounded_corners`] can mask children without an offscreen layer.
+    fn save_rounded_corners(
+        &self,
+        r: Rect,
+        radii: [(f32, f32); 4],
+        clip: Rect,
+    ) -> RoundedClipMask {
+        let mut f = 1.0f32;
+        let sum_top = radii[0].0 + radii[1].0;
+        if sum_top > r.width && sum_top > 0. {
+            f = f.min(r.width / sum_top);
+        }
+        let sum_bot = radii[3].0 + radii[2].0;
+        if sum_bot > r.width && sum_bot > 0. {
+            f = f.min(r.width / sum_bot);
+        }
+        let sum_left = radii[0].1 + radii[3].1;
+        if sum_left > r.height && sum_left > 0. {
+            f = f.min(r.height / sum_left);
+        }
+        let sum_right = radii[1].1 + radii[2].1;
+        if sum_right > r.height && sum_right > 0. {
+            f = f.min(r.height / sum_right);
+        }
+        let radii = radii.map(|(rx, ry)| (rx * f, ry * f));
+
+        let clip_x0 = (clip.x.floor().max(0.) as usize).min(self.width);
+        let clip_y0 = (clip.y.floor().max(0.) as usize).min(self.height);
+        let clip_x1 = ((clip.x + clip.width).ceil().max(0.) as usize).min(self.width);
+        let clip_y1 = ((clip.y + clip.height).ceil().max(0.) as usize).min(self.height);
+        let (left, top, right, bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
+
+        let lt = |s: f32| ((s - 0.5).ceil().max(0.) as usize).min(self.width);
+        let gt = |s: f32| ((s + 0.5).floor().max(0.) as usize).min(self.width);
+        let lt_y = |s: f32| ((s - 0.5).ceil().max(0.) as usize).min(self.height);
+        let gt_y = |s: f32| ((s + 0.5).floor().max(0.) as usize).min(self.height);
+
+        let specs = [
+            // TL: px < left + rx0, py < top + ry0
+            (
+                radii[0],
+                left + radii[0].0,
+                top + radii[0].1,
+                clip_x0,
+                clip_y0,
+                lt(left + radii[0].0).min(clip_x1),
+                lt_y(top + radii[0].1).min(clip_y1),
+            ),
+            // TR: px > right - rx1, py < top + ry1
+            (
+                radii[1],
+                right - radii[1].0,
+                top + radii[1].1,
+                gt(right - radii[1].0).max(clip_x0),
+                clip_y0,
+                clip_x1,
+                lt_y(top + radii[1].1).min(clip_y1),
+            ),
+            // BR: px > right - rx2, py > bottom - ry2
+            (
+                radii[2],
+                right - radii[2].0,
+                bottom - radii[2].1,
+                gt(right - radii[2].0).max(clip_x0),
+                gt_y(bottom - radii[2].1).max(clip_y0),
+                clip_x1,
+                clip_y1,
+            ),
+            // BL: px < left + rx3, py > bottom - ry3
+            (
+                radii[3],
+                left + radii[3].0,
+                bottom - radii[3].1,
+                clip_x0,
+                gt_y(bottom - radii[3].1).max(clip_y0),
+                lt(left + radii[3].0).min(clip_x1),
+                clip_y1,
+            ),
+        ];
+
+        let src = &self.layers.last().expect("base layer").0;
+        let mut corners = Vec::new();
+        for ((rx, ry), cx, cy, x0, y0, x1, y1) in specs {
+            if rx <= 0. || ry <= 0. || x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
+            for y in y0..y1 {
+                let row = y * self.width;
+                pixels.extend_from_slice(&src[row + x0..row + x1]);
+            }
+            corners.push(SavedCorner {
+                x0,
+                y0,
+                x1,
+                y1,
+                cx,
+                cy,
+                rx,
+                ry,
+                pixels,
+            });
+        }
+        RoundedClipMask { corners }
+    }
+
+    /// Masks painted child pixels in each saved corner box against the corner ellipse
+    /// and restores the saved backdrop outside it.
+    fn restore_rounded_corners(&mut self, mask: RoundedClipMask) {
+        let dst = &mut self.layers.last_mut().expect("base layer").0;
+        for corner in mask.corners {
+            let min_r = corner.rx.min(corner.ry);
+            let mut idx = 0;
+            for y in corner.y0..corner.y1 {
+                let py = y as f32 + 0.5;
+                let dy = (py - corner.cy) / corner.ry;
+                let dy2 = dy * dy;
+                let row = y * self.width;
+                for x in corner.x0..corner.x1 {
+                    let saved = corner.pixels[idx];
+                    idx += 1;
+                    let px = x as f32 + 0.5;
+                    let dx = (px - corner.cx) / corner.rx;
+                    let d = (dx * dx + dy2).sqrt();
+                    let distance = (d - 1.) * min_r;
+                    let c = (0.5 - distance).clamp(0., 1.);
+                    if c < 1. {
+                        let p = &mut dst[row + x];
+                        if c <= 0. {
+                            *p = saved;
+                        } else {
+                            let inv = 1. - c;
+                            for ch in 0..4 {
+                                p[ch] = p[ch] * c + saved[ch] * inv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Composites a popped layer, painted within `bounds`, onto the one
@@ -1850,7 +2009,7 @@ fn band_reach(
             DisplayItem::PushFixed => shifts.push((0., page_scroll)),
             DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
             DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
-            DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
+            DisplayItem::PushClip { rect, .. } => clips.push(clip.intersect(scrolled(rect))),
             DisplayItem::PopClip => {
                 if clips.len() > 1 {
                     clips.pop();
@@ -2080,7 +2239,7 @@ pub fn rerasterize_images(
             DisplayItem::PushFixed => shifts.push((0., page_scroll)),
             DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
             DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
-            DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
+            DisplayItem::PushClip { rect, .. } => clips.push(clip.intersect(scrolled(rect))),
             DisplayItem::PopClip => {
                 if clips.len() > 1 {
                     clips.pop();
@@ -2411,7 +2570,7 @@ pub fn scroll_image(
                 }
                 DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
                 DisplayItem::PopScroll => shifts.pop(),
-                DisplayItem::PushClip { rect } => clips.push(clip.intersect(scrolled(rect))),
+                DisplayItem::PushClip { rect, .. } => clips.push(clip.intersect(scrolled(rect))),
                 DisplayItem::PopClip => {
                     if clips.len() > 1 {
                         clips.pop();
@@ -2700,7 +2859,22 @@ fn item_paint_eq(old: &DisplayList, a: &DisplayItem, new: &DisplayList, b: &Disp
                 && t1.1.to_bits() == t2.1.to_bits()
                 && img_eq(*i1, *i2)
         }
-        (D::PushClip { rect: r1 }, D::PushClip { rect: r2 }) => rect_eq(r1, r2),
+        (
+            D::PushClip {
+                rect: r1,
+                radii: rad1,
+            },
+            D::PushClip {
+                rect: r2,
+                radii: rad2,
+            },
+        ) => {
+            rect_eq(r1, r2)
+                && rad1
+                    .iter()
+                    .zip(rad2)
+                    .all(|((x1, y1), (x2, y2))| x1.to_bits() == x2.to_bits() && y1.to_bits() == y2.to_bits())
+        }
         (D::PopClip, D::PopClip)
         | (D::PopOpacity, D::PopOpacity)
         | (D::PopTransform, D::PopTransform)
@@ -2938,7 +3112,7 @@ pub fn rerasterize_diff(
                             }
                         }
                     }
-                    DisplayItem::PushClip { rect } => {
+                    DisplayItem::PushClip { rect, .. } => {
                         clips.push(clip.intersect(scrolled(rect)));
                         if in_range {
                             range_clip_delta += 1;
@@ -3290,6 +3464,7 @@ fn rasterize_rect(
         height: rows as f32,
     };
     let mut clips = vec![band];
+    let mut clip_masks: Vec<Option<RoundedClipMask>> = Vec::new();
     let mut shifts = Shifts::new(page_scroll);
     let mut transforms: Vec<TransformMode> = Vec::new();
     let mut index = 0usize;
@@ -3314,8 +3489,9 @@ fn rasterize_rect(
             // Layout flattens groups before returning a display list.
             DisplayItem::Group { .. } => debug_assert!(false, "unflattened display group"),
             DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
-            DisplayItem::PushClip { rect } => {
-                let next = clip.intersect(scrolled(rect));
+            DisplayItem::PushClip { rect, radii } => {
+                let r = scrolled(rect);
+                let next = clip.intersect(r);
                 if next.width <= 0. || next.height <= 0. {
                     index = skip_group(
                         &list.items,
@@ -3326,8 +3502,17 @@ fn rasterize_rect(
                     continue;
                 }
                 clips.push(next);
+                let mask = if radii.iter().any(|&(rx, ry)| rx > 0. && ry > 0.) {
+                    Some(canvas.save_rounded_corners(r, *radii, next))
+                } else {
+                    None
+                };
+                clip_masks.push(mask);
             }
             DisplayItem::PopClip => {
+                if let Some(Some(mask)) = clip_masks.pop() {
+                    canvas.restore_rounded_corners(mask);
+                }
                 if clips.len() > 1 {
                     clips.pop();
                 }
@@ -4351,5 +4536,59 @@ mod tests {
         let full = rasterize_scrolled(&new, 120, 0., &offsets).unwrap();
         assert_eq!(img.as_raw(), full.as_raw());
         assert_eq!(img.get_pixel(70, 40).0, [30, 180, 90, 255]);
+    }
+
+    #[test]
+    fn rounded_push_clip_masks_corners_and_preserves_backdrop() {
+        let clip_rect = Rect {
+            x: 10.,
+            y: 10.,
+            width: 80.,
+            height: 60.,
+        };
+        let list = DisplayList {
+            items: vec![
+                // Blue backdrop behind the clipped box.
+                DisplayItem::Rect {
+                    rect: Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 100.,
+                        height: 80.,
+                    },
+                    color: [20, 40, 200, 255],
+                },
+                DisplayItem::PushClip {
+                    rect: clip_rect,
+                    radii: [(16., 16.); 4],
+                },
+                // Red child filling the entire clip rect.
+                DisplayItem::Rect {
+                    rect: clip_rect,
+                    color: [220, 30, 30, 255],
+                },
+                DisplayItem::PopClip,
+            ],
+            boxes: Vec::new(),
+            content_height: 80.,
+            width: 100,
+            images: Vec::new(),
+        };
+        let offsets = ScrollOffsets::default();
+        let img = rasterize_scrolled(&list, 80, 0., &offsets).unwrap();
+        // Center of clipped box is solid red.
+        assert_eq!(img.get_pixel(50, 40).0, [220, 30, 30, 255]);
+        // All four extreme corner pixels of clip_rect lie outside the 16px ellipse
+        // and must show the blue backdrop unchanged.
+        for (x, y) in [(10, 10), (89, 10), (89, 69), (10, 69)] {
+            assert_eq!(
+                img.get_pixel(x, y).0,
+                [20, 40, 200, 255],
+                "corner pixel ({x},{y}) should be clipped to backdrop"
+            );
+        }
+        // Straight edges outside the 16px corner radius remain solid red.
+        assert_eq!(img.get_pixel(50, 10).0, [220, 30, 30, 255]);
+        assert_eq!(img.get_pixel(10, 40).0, [220, 30, 30, 255]);
     }
 }

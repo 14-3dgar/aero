@@ -299,9 +299,12 @@ pub enum DisplayItem {
         #[serde(default)]
         letter_spacing: f32,
     },
-    /// Intersects the clip with `rect` until the matching `PopClip`.
+    /// Intersects the clip with `rect` (and optional corner `radii` for TL, TR, BR, BL)
+    /// until the matching `PopClip`.
     PushClip {
         rect: Rect,
+        #[serde(default)]
+        radii: [(f32, f32); 4],
     },
     PopClip,
     /// Paints following items into a group composited with `opacity` at `PopOpacity`.
@@ -555,7 +558,10 @@ impl DisplayList {
                     href,
                     letter_spacing: letter_spacing * s,
                 },
-                DisplayItem::PushClip { rect: r } => DisplayItem::PushClip { rect: rect(r) },
+                DisplayItem::PushClip { rect: r, radii: rr } => DisplayItem::PushClip {
+                    rect: rect(r),
+                    radii: radii(rr),
+                },
                 DisplayItem::PushTransform {
                     matrix: [a, b, c, d, e, f],
                 } => {
@@ -752,6 +758,7 @@ impl DisplayList {
                 width: content.width,
                 height: content.height,
             },
+            radii: [(0., 0.); 4],
         });
         for item in &child.items {
             let mut item = item.clone();
@@ -892,7 +899,7 @@ impl DisplayList {
                 DisplayItem::PushFixed => shifts.push((0., scroll)),
                 DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
                 DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
-                DisplayItem::PushClip { rect } => {
+                DisplayItem::PushClip { rect, .. } => {
                     clips.push(clipped_in && point.is_some_and(|p| inside(&scrolled(rect), p)))
                 }
                 DisplayItem::PopClip => {
@@ -1243,7 +1250,7 @@ mod tests {
         assert!(
             list.items
                 .iter()
-                .any(|i| matches!(i, DisplayItem::PushClip { rect } if rect.height == 10.))
+                .any(|i| matches!(i, DisplayItem::PushClip { rect, .. } if rect.height == 10.))
         );
         let image = rasterize(&list, 300, 0.).unwrap();
         assert!(image.pixels().any(|p| p.0 != [255, 255, 255, 255]));
@@ -2269,5 +2276,65 @@ mod tests {
             );
             render_hostile(&html);
         }
+    }
+
+    #[test]
+    fn floated_percentage_height_resolves_against_definite_containing_block() {
+        let html = "<!doctype html><style>
+            body { margin: 0; }
+            .bar { width: 200px; height: 10px; }
+            .seg { float: left; width: 80px; height: 100%; background: #ff0000; }
+        </style><div class=bar><div class=seg></div></div>";
+        let doc = crate::parser::parse(html.as_bytes()).unwrap();
+        let list = layout(&doc, 300).unwrap();
+        let red = list.items.iter().find_map(|item| match *item {
+            DisplayItem::Rect {
+                rect,
+                color: [255, 0, 0, 255],
+            } => Some(rect),
+            _ => None,
+        });
+        let rect = red.expect("floated segment should paint");
+        assert_eq!(rect.width, 80.);
+        assert_eq!(rect.height, 10.);
+    }
+
+    #[test]
+    fn relative_vertical_percentage_inset_resolves_against_definite_cb_height() {
+        let html = "<!doctype html><style>
+            body { margin: 0; }
+            .outer { width: 100px; height: 40px; }
+            .wrap { display: inline-block; width: 100%; height: 100%; }
+            .knob { position: relative; top: 50%; width: 30px; height: 18px;
+                    transform: translateY(-50%); background: #00aa00; }
+            .auto-parent { width: 100px; }
+            .auto-knob { position: relative; top: 50%; width: 30px; height: 10px;
+                         background: #0000ff; }
+        </style>
+        <div class=outer><div class=wrap><div class=knob></div></div></div>
+        <div class=auto-parent><div class=auto-knob></div></div>";
+        let doc = crate::parser::parse(html.as_bytes()).unwrap();
+        let list = layout(&doc, 300).unwrap();
+        let green = list.items.iter().find_map(|item| match *item {
+            DisplayItem::Rect {
+                rect,
+                color: [0, 170, 0, 255],
+            } => Some(rect),
+            _ => None,
+        });
+        // top: 50% of 40px = +20px, translateY(-50% of 18px) = -9px -> y = 11px.
+        let green = green.expect("knob should paint");
+        assert!((green.y - 11.).abs() < 0.01, "expected y=11, got {}", green.y);
+
+        // Indefinite containing block height: top: 50% computes to 0 -> y = 40px.
+        let blue = list.items.iter().find_map(|item| match *item {
+            DisplayItem::Rect {
+                rect,
+                color: [0, 0, 255, 255],
+            } => Some(rect),
+            _ => None,
+        });
+        let blue = blue.expect("auto-knob should paint");
+        assert!((blue.y - 40.).abs() < 0.01, "expected y=40, got {}", blue.y);
     }
 }

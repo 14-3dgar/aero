@@ -2287,7 +2287,10 @@ impl<'a> Layout<'a> {
                 self.image_list.borrow_mut().push(image);
                 let clip = rect.width > content.width + 0.01 || rect.height > content.height + 0.01;
                 if clip {
-                    self.items.push(DisplayItem::PushClip { rect: content });
+                    self.items.push(DisplayItem::PushClip {
+                        rect: content,
+                        radii: [(0., 0.); 4],
+                    });
                 }
                 self.items.push(DisplayItem::Image {
                     rect,
@@ -2316,6 +2319,7 @@ impl<'a> Layout<'a> {
                             c,
                             content_x,
                             h.content_width,
+                            definite_height,
                             cursor + pending.value(),
                             depth + 1,
                         )?;
@@ -2569,7 +2573,10 @@ impl<'a> Layout<'a> {
                 width: border_box.width - h.border[LEFT] - h.border[RIGHT],
                 height: border_box.height - h.border[TOP] - h.border[BOTTOM],
             };
-            under.push(DisplayItem::PushClip { rect: padding_box });
+            under.push(DisplayItem::PushClip {
+                rect: padding_box,
+                radii: padding_radii(s, border_box, h.border),
+            });
             if scrolls(e, s) {
                 under.push(DisplayItem::PushScroll { node: e.id });
                 self.items.push(DisplayItem::PopScroll);
@@ -2629,9 +2636,10 @@ impl<'a> Layout<'a> {
                 .resolve(cb_width)
                 .or_else(|| s.inset[RIGHT].resolve(cb_width).map(|r| -r))
                 .unwrap_or(0.);
-            let dy = s.inset[TOP]
-                .resolve(0.)
-                .or_else(|| s.inset[BOTTOM].resolve(0.).map(|b| -b))
+            let dy = resolve_vertical_inset(s.inset[TOP], sizing.cb_height)
+                .or_else(|| {
+                    resolve_vertical_inset(s.inset[BOTTOM], sizing.cb_height).map(|b| -b)
+                })
                 .unwrap_or(0.);
             if dx != 0. || dy != 0. {
                 for item in &mut self.items[start..] {
@@ -2742,17 +2750,21 @@ impl<'a> Layout<'a> {
         border: [f32; 4],
         my_order: u32,
     ) {
-        let mut clip = clip_rect(s, border_box);
-        if s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible {
-            let padding_box = Rect {
-                x: border_box.x + border[LEFT],
-                y: border_box.y + border[TOP],
-                width: border_box.width - border[LEFT] - border[RIGHT],
-                height: border_box.height - border[TOP] - border[BOTTOM],
-            };
-            clip = Some(clip.map_or(padding_box, |c| c.intersect(padding_box)));
+        let rect_clip = clip_rect(s, border_box);
+        let overflow_clip =
+            (s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible).then(|| {
+                let padding_box = Rect {
+                    x: border_box.x + border[LEFT],
+                    y: border_box.y + border[TOP],
+                    width: border_box.width - border[LEFT] - border[RIGHT],
+                    height: border_box.height - border[TOP] - border[BOTTOM],
+                };
+                (padding_box, padding_radii(s, border_box, border))
+            });
+        if rect_clip.is_none() && overflow_clip.is_none() {
+            return;
         }
-        let (Some(rect), Some(chunks)) = (clip, self.stacking.last_mut()) else {
+        let Some(chunks) = self.stacking.last_mut() else {
             return;
         };
         let scroller = scrolls(e, s).then_some(e.id);
@@ -2764,8 +2776,20 @@ impl<'a> Layout<'a> {
                 chunk.items.insert(0, DisplayItem::PushScroll { node });
                 chunk.items.push(DisplayItem::PopScroll);
             }
-            chunk.items.insert(0, DisplayItem::PushClip { rect });
-            chunk.items.push(DisplayItem::PopClip);
+            if let Some((rect, radii)) = overflow_clip {
+                chunk.items.insert(0, DisplayItem::PushClip { rect, radii });
+                chunk.items.push(DisplayItem::PopClip);
+            }
+            if let Some(rect) = rect_clip {
+                chunk.items.insert(
+                    0,
+                    DisplayItem::PushClip {
+                        rect,
+                        radii: [(0., 0.); 4],
+                    },
+                );
+                chunk.items.push(DisplayItem::PopClip);
+            }
         }
     }
 
@@ -2781,7 +2805,13 @@ impl<'a> Layout<'a> {
         if let Some(rect) = clip_rect(s, border_box)
             && self.items.len() > start
         {
-            self.items.insert(start, DisplayItem::PushClip { rect });
+            self.items.insert(
+                start,
+                DisplayItem::PushClip {
+                    rect,
+                    radii: [(0., 0.); 4],
+                },
+            );
             self.items.push(DisplayItem::PopClip);
         }
     }
@@ -2918,6 +2948,7 @@ impl<'a> Layout<'a> {
         &mut self,
         e: BoxRef<'a>,
         cb_width: f32,
+        cb_height: Option<f32>,
         y: f32,
         depth: usize,
     ) -> anyhow::Result<LateFloat> {
@@ -2937,7 +2968,7 @@ impl<'a> Layout<'a> {
                     width: Some(width),
                     height: None,
                     formatting_root: true,
-                    cb_height: None,
+                    cb_height,
                     content_offset: 0.,
                 },
                 depth,
@@ -2959,22 +2990,25 @@ impl<'a> Layout<'a> {
         e: BoxRef<'a>,
         cb_left: f32,
         cb_width: f32,
+        cb_height: Option<f32>,
         y: f32,
         depth: usize,
     ) -> anyhow::Result<FloatBox> {
         Ok(self
-            .place_float_beside(e, cb_left, cb_width, y, None, depth)?
+            .place_float_beside(e, cb_left, cb_width, cb_height, y, None, depth)?
             .expect("floats without a reserve are always placed"))
     }
 
     /// Places a float at or below `y`. With `reserve` (the width of inline content
     /// already on the line at `y`), the float is placed only if it fits beside that
     /// content at `y`; otherwise nothing is placed and `None` is returned.
+    #[allow(clippy::too_many_arguments)]
     fn place_float_beside(
         &mut self,
         e: BoxRef<'a>,
         cb_left: f32,
         cb_width: f32,
+        cb_height: Option<f32>,
         y: f32,
         reserve: Option<f32>,
         depth: usize,
@@ -2995,7 +3029,7 @@ impl<'a> Layout<'a> {
                     width: Some(width),
                     height: None,
                     formatting_root: true,
-                    cb_height: None,
+                    cb_height,
                     content_offset: 0.,
                 },
                 depth,
@@ -3566,6 +3600,7 @@ impl<'a> Layout<'a> {
                                 e,
                                 f.base_left,
                                 width,
+                                self.inline_cb_height,
                                 f.y,
                                 Some(used),
                                 depth + 1,
@@ -3576,7 +3611,8 @@ impl<'a> Layout<'a> {
                             return Ok(());
                         }
                         // Otherwise it goes below the line, which goes on.
-                        let late = self.late_float(e, width, f.y, depth + 1)?;
+                        let late =
+                            self.late_float(e, width, self.inline_cb_height, f.y, depth + 1)?;
                         f.late.push(late);
                         return Ok(());
                     }
@@ -3584,6 +3620,7 @@ impl<'a> Layout<'a> {
                         e,
                         f.base_left,
                         f.base_right - f.base_left,
+                        self.inline_cb_height,
                         f.y,
                         depth + 1,
                     )?;
@@ -3686,9 +3723,11 @@ impl<'a> Layout<'a> {
                         .resolve(basis)
                         .or_else(|| s.inset[RIGHT].resolve(basis).map(|r| -r))
                         .unwrap_or(0.);
-                    let dy = s.inset[TOP]
-                        .resolve(0.)
-                        .or_else(|| s.inset[BOTTOM].resolve(0.).map(|b| -b))
+                    let dy = resolve_vertical_inset(s.inset[TOP], self.inline_cb_height)
+                        .or_else(|| {
+                            resolve_vertical_inset(s.inset[BOTTOM], self.inline_cb_height)
+                                .map(|b| -b)
+                        })
                         .unwrap_or(0.);
                     f.relative = (f.relative.0 + dx, f.relative.1 + dy);
                 }
@@ -4396,7 +4435,7 @@ fn translate(item: &mut DisplayItem, dx: f32, dy: f32) {
     match item {
         DisplayItem::Rect { rect, .. }
         | DisplayItem::Image { rect, .. }
-        | DisplayItem::PushClip { rect }
+        | DisplayItem::PushClip { rect, .. }
         | DisplayItem::RoundedRect { rect, .. }
         | DisplayItem::Quad { rect, .. }
         | DisplayItem::BoxShadow { rect, .. }
@@ -4497,6 +4536,39 @@ fn native_frame(s: &ComputedStyle, button: bool) -> Option<ComputedStyle> {
 fn corner_radii(s: &ComputedStyle, b: Rect) -> [(f32, f32); 4] {
     s.border_radius
         .map(|(h, v)| (h.resolve(b.width).max(0.), v.resolve(b.height).max(0.)))
+}
+
+/// Padding-box corner radii (border radii inset by the border widths, CSS Backgrounds §5.3).
+fn padding_radii(s: &ComputedStyle, border_box: Rect, border: [f32; 4]) -> [(f32, f32); 4] {
+    let radii = corner_radii(s, border_box);
+    [
+        (
+            (radii[0].0 - border[LEFT]).max(0.),
+            (radii[0].1 - border[TOP]).max(0.),
+        ),
+        (
+            (radii[1].0 - border[RIGHT]).max(0.),
+            (radii[1].1 - border[TOP]).max(0.),
+        ),
+        (
+            (radii[2].0 - border[RIGHT]).max(0.),
+            (radii[2].1 - border[BOTTOM]).max(0.),
+        ),
+        (
+            (radii[3].0 - border[LEFT]).max(0.),
+            (radii[3].1 - border[BOTTOM]).max(0.),
+        ),
+    ]
+}
+
+/// Resolves a vertical `top`/`bottom` inset on a relatively positioned box:
+/// percentages resolve only against a definite containing block height (CSS 2.1 §9.3.2).
+fn resolve_vertical_inset(size: ComputedSize, cb_height: Option<f32>) -> Option<f32> {
+    match (size, cb_height) {
+        (ComputedSize::LengthPercentage(ComputedLengthPercentage::Px(v)), _) => Some(v),
+        (ComputedSize::LengthPercentage(lp), Some(cb)) => Some(lp.resolve(cb)),
+        _ => None,
+    }
 }
 
 /// Shadows, background color and images, and borders of a box (CSS Backgrounds §3, §7).
