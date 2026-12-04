@@ -217,6 +217,7 @@ impl TabFactory {
                         self.executable.clone(),
                         aero::live::LiveOptions {
                             benchmark: self.benchmark,
+                            bgra: true,
                         },
                         self.resource_pool.clone(),
                         Arc::new(move || wake()),
@@ -846,12 +847,23 @@ impl Tab {
             && let Some(frame) = live.page.take_frame()
             && frame.epoch == self.epoch
         {
-            let mut pixels = frame.pixels;
-            // GPUI's RenderImage contract is BGRA; the engine paints RGBA.
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-            if let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, pixels) {
+            if let Some(buffer) =
+                image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+            {
+                if std::env::var_os("AERO_LIVE_TRACE").is_some_and(|v| v == "1") {
+                    static PRESENTED: std::sync::OnceLock<
+                        std::sync::Mutex<(std::time::Instant, u32)>,
+                    > = std::sync::OnceLock::new();
+                    let counter =
+                        PRESENTED.get_or_init(|| std::sync::Mutex::new((std::time::Instant::now(), 0)));
+                    if let Ok(mut guard) = counter.lock() {
+                        guard.1 += 1;
+                        if guard.0.elapsed() >= std::time::Duration::from_secs(1) {
+                            eprintln!("live gpui presented={}/s", guard.1);
+                            *guard = (std::time::Instant::now(), 0);
+                        }
+                    }
+                }
                 self.retire_image();
                 self.image = Some(Arc::new(RenderImage::new(smallvec::smallvec![
                     image::Frame::new(buffer)

@@ -44,6 +44,8 @@ pub(crate) struct Surface {
     size: Option<(u32, u32)>,
     /// The unpremultiplied copy layout paints, until the next drawing operation.
     snapshot: Option<Arc<ImageData>>,
+    /// Cached premultiplied copy for repeated `drawImage(canvas, ...)` reads.
+    pixmap_cache: Option<Arc<sk::Pixmap>>,
     /// Snapshots issued to layouts (`newer_snapshots` matches against these).
     issued: Vec<Weak<ImageData>>,
     /// Drawing operations not yet applied to `pixmap`, oldest first.
@@ -178,6 +180,17 @@ impl SharedSurface {
             .unwrap_or_default()
     }
 
+    /// Cached premultiplied bitmap copy, settled after queued operations.
+    fn pixmap_arc(&self) -> Option<Arc<sk::Pixmap>> {
+        let mut surface = self.ready()?;
+        if let Some(cached) = &surface.pixmap_cache {
+            return Some(cached.clone());
+        }
+        let pixmap = Arc::new(surface.pixmap.as_ref()?.clone());
+        surface.pixmap_cache = Some(pixmap.clone());
+        Some(pixmap)
+    }
+
     /// The raster thread's side: applies `self`'s queue one operation at a
     /// time, with the lock released while it draws.
     fn drain(&self) {
@@ -253,6 +266,7 @@ impl Surface {
             size: pixmap.as_ref().map(|_| (width, height)),
             pixmap,
             snapshot: None,
+            pixmap_cache: None,
             issued: Vec::new(),
             queue: VecDeque::new(),
             busy: false,
@@ -267,6 +281,7 @@ impl Surface {
 
     fn mark_dirty(&mut self) {
         self.snapshot = None;
+        self.pixmap_cache = None;
         bump_generation();
     }
 
@@ -2193,21 +2208,23 @@ impl Context2d {
         if x0 == x1 || y0 == y1 {
             return true;
         }
-        let Some(mut surface) = self.surface.ready() else {
-            return true;
-        };
-        let Some(pixmap) = surface.pixmap_mut() else {
-            return true;
-        };
-        let stride = pixmap.width() as usize * 4;
-        let data = pixmap.data_mut();
-        if x0 == 0 && x1 * 4 == stride {
-            data[y0 * stride..y1 * stride].fill(0);
-        } else {
-            for row in y0..y1 {
-                data[row * stride + x0 * 4..row * stride + x1 * 4].fill(0);
+        self.surface.defer(Box::new(move |pixmap| {
+            let stride = pixmap.width() as usize * 4;
+            let height = pixmap.height() as usize;
+            let (y0, y1) = (y0.min(height), y1.min(height));
+            let (x0, x1) = (x0.min(pixmap.width() as usize), x1.min(pixmap.width() as usize));
+            if x0 >= x1 || y0 >= y1 {
+                return;
             }
-        }
+            let data = pixmap.data_mut();
+            if x0 == 0 && x1 * 4 == stride {
+                data[y0 * stride..y1 * stride].fill(0);
+            } else {
+                for row in y0..y1 {
+                    data[row * stride + x0 * 4..row * stride + x1 * 4].fill(0);
+                }
+            }
+        }));
         true
     }
 
@@ -2470,7 +2487,7 @@ impl Context2d {
 
     /// `drawImage` of `source` (premultiplied pixels): `src` and `dst` are
     /// (x, y, width, height) with non-negative source sizes.
-    pub(crate) fn draw_image(&mut self, source: &sk::Pixmap, src: [f32; 4], dst: [f32; 4]) {
+    pub(crate) fn draw_image(&mut self, source: Arc<sk::Pixmap>, src: [f32; 4], dst: [f32; 4]) {
         let [mut sx, mut sy, mut sw, mut sh] = src;
         let [mut dx, mut dy, mut dw, mut dh] = dst;
         if sw < 0. {
@@ -2526,33 +2543,35 @@ impl Context2d {
             ),
             None => (rect, local, self.state.transform),
         };
-        let shader = sk::Pattern::new(
-            source.as_ref(),
-            sk::SpreadMode::Pad,
-            if self.state.smoothing {
-                sk::FilterQuality::Bilinear
-            } else {
-                sk::FilterQuality::Nearest
-            },
-            self.state.alpha,
-            local,
-        );
-        let mut paint = sk::Paint {
-            shader,
-            blend_mode: self.state.blend,
-            anti_alias: true,
-            force_hq_pipeline: false,
+        let filter = if self.state.smoothing {
+            sk::FilterQuality::Bilinear
+        } else {
+            sk::FilterQuality::Nearest
         };
+        let alpha = self.state.alpha;
         let bounds = device.or_else(|| rect.transform(transform));
-        self.draw(bounds, |pixmap, clip, blend, offset| {
-            paint.blend_mode = blend;
+        self.draw_owned(bounds, move |pixmap, clip, blend, offset| {
+            let shader = sk::Pattern::new(
+                source.as_ref().as_ref(),
+                sk::SpreadMode::Pad,
+                filter,
+                alpha,
+                local,
+            );
+            let paint = sk::Paint {
+                shader,
+                blend_mode: blend,
+                anti_alias: true,
+                force_hq_pipeline: false,
+            };
             pixmap.fill_rect(rect, &paint, offset.pre_concat(transform), clip)
         });
     }
 
-    /// A premultiplied copy of the bitmap, for drawing it onto itself.
-    pub(crate) fn pixmap(&self) -> Option<sk::Pixmap> {
-        self.surface.ready()?.pixmap().cloned()
+    /// A cached premultiplied copy of the bitmap, for drawing it onto itself or
+    /// another canvas.
+    pub(crate) fn pixmap(&self) -> Option<Arc<sk::Pixmap>> {
+        self.surface.pixmap_arc()
     }
 
     /// Runs `f` on the bitmap without copying it (`f` must not draw on this

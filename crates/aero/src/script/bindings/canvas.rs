@@ -22,7 +22,7 @@ use mozjs::{
     rust::wrappers2::{JS_NewObject, NewArrayObject},
 };
 use resvg::tiny_skia as sk;
-use std::{cell::RefCell, collections::HashMap, ptr::NonNull, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ptr::NonNull, rc::Rc, sync::Arc};
 
 /// WebGL contexts' natives (webgl.js).
 pub(super) mod webgl;
@@ -670,7 +670,7 @@ canvas_native!(canvas_hit, |cx, args| {
 
 /// Decoded `<img>` sources by absolute URL (premultiplied), or None for one
 /// that is not available or does not decode.
-type Images = HashMap<String, Option<Rc<sk::Pixmap>>>;
+type Images = HashMap<String, Option<Arc<sk::Pixmap>>>;
 thread_local! { static IMAGES: RefCell<Images> = RefCell::default(); }
 const MAX_IMAGES: usize = 64;
 
@@ -681,7 +681,7 @@ pub(crate) fn reset_images() {
 }
 
 /// The pixels of the image at `url` among the calling realm's resources.
-fn image(raw: *mut RawJSContext, url: &str) -> Option<Rc<sk::Pixmap>> {
+fn image(raw: *mut RawJSContext, url: &str) -> Option<Arc<sk::Pixmap>> {
     if let Some(found) = IMAGES.with(|images| images.borrow().get(url).cloned()) {
         return found;
     }
@@ -700,7 +700,7 @@ fn image(raw: *mut RawJSContext, url: &str) -> Option<Rc<sk::Pixmap>> {
         .as_deref()
         .and_then(crate::render::decode_image)
         .and_then(|image| raster::pixmap_from_rgba(&image))
-        .map(Rc::new);
+        .map(Arc::new);
     IMAGES.with(|images| {
         let mut images = images.borrow_mut();
         if images.len() >= MAX_IMAGES {
@@ -718,7 +718,7 @@ fn image(raw: *mut RawJSContext, url: &str) -> Option<Rc<sk::Pixmap>> {
 /// (an array of its width and height) or an image URL.
 enum Source<'a> {
     Canvas(&'a RefCell<ContextEntry>),
-    Image(Rc<sk::Pixmap>),
+    Image(Arc<sk::Pixmap>),
 }
 
 /// The image source argument `i`; Ok(None) for a source with nothing to draw.
@@ -732,7 +732,7 @@ fn source<'a>(cx: &JSContext, args: &Args, i: u32) -> anyhow::Result<Option<Sour
     if args.value(i).is_number() {
         // A canvas without a context: transparent black of its size.
         let pixmap = sk::Pixmap::new(size(args, i), size(args, i + 1));
-        return Ok(pixmap.map(|pixmap| Source::Image(Rc::new(pixmap))));
+        return Ok(pixmap.map(|pixmap| Source::Image(Arc::new(pixmap))));
     }
     Ok(image(args.raw, &args.string(cx, i)?).map(Source::Image))
 }
@@ -780,12 +780,21 @@ canvas_native!(canvas_draw_image, |cx, args| {
         // A canvas drawn onto itself reads a copy of its bitmap.
         let mut entry = args.context(0)?;
         if let Some(pixels) = entry.ctx.pixmap() {
-            entry.ctx.draw_image(&pixels, src, dst);
+            entry.ctx.draw_image(pixels, src, dst);
         }
         return Ok(UndefinedValue());
     }
-    let mut entry = args.context(0)?;
-    with_source(&source, |pixels| entry.ctx.draw_image(pixels, src, dst))?;
+    let pixels = match source {
+        Source::Image(pixmap) => Some(pixmap),
+        Source::Canvas(entry) => entry
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("canvas context in use"))?
+            .ctx
+            .pixmap(),
+    };
+    if let Some(pixels) = pixels {
+        args.context(0)?.ctx.draw_image(pixels, src, dst);
+    }
     Ok(UndefinedValue())
 });
 

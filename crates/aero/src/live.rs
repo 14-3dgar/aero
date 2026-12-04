@@ -245,6 +245,8 @@ pub struct LiveOptions {
     /// Run documents with `ScriptLimits::benchmark` (local benchmarks such as
     /// Speedometer) instead of the default browsing limits.
     pub benchmark: bool,
+    /// Swizzle painted frames from RGBA to BGRA off the UI thread (for GPUI).
+    pub bgra: bool,
 }
 
 pub struct LivePage {
@@ -569,7 +571,8 @@ impl Driver {
         let wake = Arc::clone(&self.outbox.wake);
         let accept_from = Arc::clone(&self.accept_from);
         let frame_epoch = Arc::clone(&self.frame_epoch);
-        Box::new(move |frame| {
+        let bgra = self.options.bgra;
+        Box::new(move |mut frame| {
             if trace() {
                 eprintln!(
                     "live raster id={} raster_us={} items={}",
@@ -580,6 +583,11 @@ impl Driver {
                 return;
             }
             dump_frame(frame.width, frame.height, &frame.pixels);
+            if bgra {
+                for pixel in frame.pixels.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+            }
             if let Ok(mut shared) = shared.lock() {
                 shared.frame = Some(LiveFrame {
                     epoch: frame_epoch.load(Ordering::Acquire),
