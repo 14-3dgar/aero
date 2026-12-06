@@ -285,7 +285,17 @@ impl Document {
     }
 
     pub(crate) fn set_sheet_text(&mut self, owner: NodeId, text: Option<String>) {
-        self.touch_flat_tree();
+        match self
+            .tree_root(owner)
+            .and_then(|root| self.shadow_data(root).map(|data| (root, data.host)))
+        {
+            Some((root, host)) => {
+                self.get_mut(root);
+                self.get_mut(host);
+                self.touch_sheets();
+            }
+            None => self.touch_flat_tree(),
+        }
         match text {
             Some(text) => {
                 self.script_state.sheet_text.insert(owner, text);
