@@ -60,7 +60,7 @@ pub(super) struct ObservationCache {
     snapshot: Option<Snapshot>,
     /// Styles without layout for the current key, for reads that need no box
     /// metrics (see `styles`). Dropped once a full snapshot has the key.
-    styles: Option<(Key, StyleMap)>,
+    styles: Option<(Key, CachedStyles)>,
     /// The last cascade of this document had `@container` rules, whose
     /// styles depend on layout: style reads go straight to a full snapshot.
     container_rules: Option<NodeId>,
@@ -96,10 +96,25 @@ pub(super) struct Snapshot {
     missing: Vec<String>,
 }
 
+enum CachedStyles {
+    Table(crate::style::StyleTable),
+    Map(StyleMap),
+}
+
+impl CachedStyles {
+    fn lookup(&self) -> StyleLookup<'_> {
+        match self {
+            Self::Table(table) => StyleLookup::Table(table),
+            Self::Map(map) => StyleLookup::Map(map),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum StyleLookup<'a> {
     Map(&'a StyleMap),
     Prior(&'a crate::style::StylePrior),
+    Table(&'a crate::style::StyleTable),
 }
 
 impl<'a> StyleLookup<'a> {
@@ -107,6 +122,7 @@ impl<'a> StyleLookup<'a> {
         match *self {
             Self::Map(map) => map.get(&owner),
             Self::Prior(prior) => prior.style_for(owner.0, owner.1),
+            Self::Table(table) => table.box_pseudo_of(owner.0, owner.1),
         }
     }
 }
@@ -211,7 +227,7 @@ impl ObservationCache {
         if let Some((k, styles)) = self.styles.as_ref()
             && *k == key
         {
-            return Ok(Styles(StyleLookup::Map(styles)).resolved(node, "", "cursor"));
+            return Ok(Styles(styles.lookup()).resolved(node, "", "cursor"));
         }
         let inputs = &view.inputs;
         let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
@@ -225,7 +241,7 @@ impl ObservationCache {
         )?;
         let style = styled.as_ref().and_then(|styled| {
             let elem = crate::style::DomElement::new(document, node)?;
-            styled.tree.styles.get(&elem)
+            styled.style_for(elem)
         });
         Ok(match style {
             Some(style) => super::computed_style::value(style, None, LonghandId::Cursor),
@@ -297,13 +313,13 @@ impl ObservationCache {
                 }
                 styled => {
                     self.container_rules = None;
-                    self.styles = Some((key, style_map(styled)));
+                    self.styles = Some((key, cached_styles(document, styled)));
                 }
             }
         }
         if self.styles.as_ref().is_some_and(|(k, _)| *k == key) {
             let (_, styles) = self.styles.as_ref().expect("matching styles");
-            return Ok(Styles(StyleLookup::Map(styles)));
+            return Ok(Styles(styles.lookup()));
         }
         self.snapshot(document, view, key)?;
         Ok(Styles(
@@ -333,25 +349,27 @@ fn uses_metrics(id: LonghandId) -> bool {
     super::computed_style::uses_metrics(id)
 }
 
-fn style_map(styled: Option<crate::style::StyledDocument<'_>>) -> StyleMap {
+fn cached_styles(
+    document: &Document,
+    styled: Option<crate::style::StyledDocument<'_>>,
+) -> CachedStyles {
+    if let Some(styled) = styled {
+        if let Some(table) = styled.table {
+            return CachedStyles::Table(table);
+        }
+        return CachedStyles::Map(style_map(document, Some(styled)));
+    }
+    CachedStyles::Map(StyleMap::default())
+}
+
+fn style_map(document: &Document, styled: Option<crate::style::StyledDocument<'_>>) -> StyleMap {
     let Some(styled) = styled else {
         return StyleMap::default();
     };
-    let tree = styled.tree;
-    let mut styles = StyleMap::with_capacity_and_hasher(
-        tree.styles.len() + tree.pseudo_styles.len(),
-        Default::default(),
-    );
-    styles.extend(
-        tree.styles
-            .into_iter()
-            .map(|(element, style)| ((element.id, None), style)),
-    );
-    styles.extend(
-        tree.pseudo_styles
-            .into_iter()
-            .map(|((element, pseudo), style)| ((element.id, Some(pseudo.into())), style)),
-    );
+    let mut styles = StyleMap::default();
+    styled.for_each_owner_style(document, |id, pseudo, style| {
+        styles.insert((id, pseudo.map(Into::into)), style.clone());
+    });
     styles
 }
 
@@ -386,7 +404,7 @@ fn verify_memo(
     ) else {
         return;
     };
-    let fresh_styles = style_map(fresh.styled);
+    let fresh_styles = style_map(document, fresh.styled);
     let fresh = fresh.display_list;
     crate::render::memo_check::checked();
     let differing = fresh_styles
@@ -505,7 +523,7 @@ impl Snapshot {
         let styles = if can_use_prior {
             None
         } else {
-            Some(style_map(prepared.styled.take()))
+            Some(style_map(document, prepared.styled.take()))
         };
         if verify {
             let mut flat = crate::render::flatten_kept_list(document, &prepared.display_list);

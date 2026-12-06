@@ -1036,7 +1036,7 @@ impl<'a> Layout<'a> {
 
     fn style_parent_justify(&self, c: &BoxRef<'a>) -> A {
         c.parent_element()
-            .and_then(|p| self.styled.tree.get(p))
+            .and_then(|p| self.styled.style_for(p))
             .map_or(A::Normal, |p| p.justify_items)
     }
 }

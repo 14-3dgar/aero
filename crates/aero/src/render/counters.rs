@@ -107,24 +107,11 @@ fn format_counter(value: i64, style: ListStyleType) -> String {
     }
 }
 
-fn uses_counters(style: &ComputedStyle) -> bool {
-    !style.counter_reset.is_empty()
-        || !style.counter_increment.is_empty()
-        || !style.counter_set.is_empty()
-}
-
 /// Walks the document in tree order and records the counter texts of every
 /// pseudo-element whose `content` uses `counter()` or `counters()`.
 pub(super) fn compute(doc: &Document, styled: &StyledDocument<'_>) -> CounterTexts {
     let mut texts = CounterTexts::new();
-    let any = styled.tree.styles.values().any(|s| uses_counters(s))
-        || styled.tree.pseudo_styles.values().any(|s| {
-            uses_counters(s)
-                || matches!(&*s.content, Content::Items(items) if items.iter().any(|i| {
-                    matches!(i, ContentItem::Counter { .. } | ContentItem::Counters { .. })
-                }))
-        });
-    if !any {
+    if !styled.uses_counters {
         return texts;
     }
     let mut counters = Counters::default();
@@ -138,7 +125,7 @@ pub(super) fn compute(doc: &Document, styled: &StyledDocument<'_>) -> CounterTex
             Step::Enter(id, parent) => (id, parent),
             Step::Leave(id) => {
                 if let Some(e) = DomElement::new(doc, id)
-                    && let Some(after) = styled.tree.pseudo_styles.get(&(e, PseudoElement::After))
+                    && let Some(after) = styled.pseudo_for(e, PseudoElement::After)
                 {
                     counters.apply(after, id);
                     let t = counters.texts(&after.content, id);
@@ -151,7 +138,7 @@ pub(super) fn compute(doc: &Document, styled: &StyledDocument<'_>) -> CounterTex
             }
         };
         let element = DomElement::new(doc, id);
-        let style = element.and_then(|e| styled.tree.get(e));
+        let style = element.and_then(|e| styled.style_for(e));
         if element.is_some() && style.is_none() {
             continue; // display: none subtrees and non-rendered elements.
         }
@@ -160,7 +147,7 @@ pub(super) fn compute(doc: &Document, styled: &StyledDocument<'_>) -> CounterTex
                 continue;
             }
             counters.apply(style, parent);
-            if let Some(before) = styled.tree.pseudo_styles.get(&(e, PseudoElement::Before)) {
+            if let Some(before) = styled.pseudo_for(e, PseudoElement::Before) {
                 counters.apply(before, id);
                 let t = counters.texts(&before.content, id);
                 if !t.is_empty() {

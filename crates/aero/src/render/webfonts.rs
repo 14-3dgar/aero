@@ -15,6 +15,7 @@ pub(crate) struct WebFontsMemo {
     chars_gen: u32,
     chars: Option<DocumentChars>,
     needed_rules: Vec<bool>,
+    used: HashSet<(String, u16, bool)>,
 }
 
 /// Loads web fonts for families used by computed styles; others are never fetched.
@@ -36,32 +37,66 @@ pub(crate) fn load_web_fonts_kept(
     prior: Option<&WebFontsMemo>,
 ) -> WebFontsMemo {
     let sheet_epoch = doc.sheet_epoch();
+    let web_faces_gen = crate::render::text::web_faces_generation();
+    // Fast path: when sheets, resources, and loaded faces are unchanged and
+    // `styled` is incremental, check only the newly-styled elements. If none
+    // introduces a new (family, weight, italic) tuple, reuse `prior` in O(dirty).
+    if let Some(prior) = prior
+        && prior.sheet_epoch == sheet_epoch
+        && prior.res_gen == res_gen
+        && prior.web_faces_gen == web_faces_gen
+        && !prior.had_missing
+        && styled.has_table()
+    {
+        let mut seen_font: aero_style::FxHashSet<(usize, u16, bool)> = Default::default();
+        let mut all_known = true;
+        for style in styled
+            .tree
+            .styles
+            .values()
+            .chain(styled.tree.pseudo_styles.values())
+        {
+            let italic = style.font_style != aero_style::FontStyle::Normal;
+            let ptr = style.font_family.as_ptr() as usize;
+            if !seen_font.insert((ptr, style.font_weight, italic)) {
+                continue;
+            }
+            for family in style.font_family.iter() {
+                if let FontFamily::Named(name) = family {
+                    let lower = name.to_ascii_lowercase();
+                    if !prior.used.contains(&(lower, style.font_weight, italic)) {
+                        all_known = false;
+                        break;
+                    }
+                }
+            }
+            if !all_known {
+                break;
+            }
+        }
+        if all_known && (prior.chars.is_none() || doc.subtree_generation(doc.root) <= prior.chars_gen)
+        {
+            return prior.clone();
+        }
+    }
     // (family, weight, italic) combinations in use; only their best-matching faces are fetched.
     // Deduplicate by (font_family Arc ptr, weight, italic) first so shared styles avoid
     // hashing font family strings for every element on large documents.
     let mut seen_font: aero_style::FxHashSet<(usize, u16, bool)> = Default::default();
-    let mut raw_used: aero_style::FxHashSet<(&str, u16, bool)> = Default::default();
-    for style in styled
-        .tree
-        .styles
-        .values()
-        .chain(styled.tree.pseudo_styles.values())
-    {
+    let mut raw_used: aero_style::FxHashSet<(String, u16, bool)> = Default::default();
+    styled.for_each_style(doc, |style| {
         let italic = style.font_style != aero_style::FontStyle::Normal;
         let ptr = style.font_family.as_ptr() as usize;
         if !seen_font.insert((ptr, style.font_weight, italic)) {
-            continue;
+            return;
         }
         for family in style.font_family.iter() {
             if let FontFamily::Named(name) = family {
-                raw_used.insert((name.as_ref(), style.font_weight, italic));
+                raw_used.insert((name.to_ascii_lowercase(), style.font_weight, italic));
             }
         }
-    }
-    let mut used: HashSet<(String, u16, bool)> = HashSet::with_capacity(raw_used.len());
-    for (name, weight, italic) in raw_used {
-        used.insert((name.to_ascii_lowercase(), weight, italic));
-    }
+    });
+    let used: HashSet<(String, u16, bool)> = raw_used.into_iter().collect();
     let score = |rule: &aero_style::stylesheet::FontFaceRule, weight: u16, italic: bool| -> u32 {
         let distance = if weight < rule.weight.0 {
             rule.weight.0 - weight
@@ -138,6 +173,7 @@ pub(crate) fn load_web_fonts_kept(
             chars_gen: styled.generation,
             chars,
             needed_rules,
+            used,
         };
     }
 
@@ -210,6 +246,7 @@ pub(crate) fn load_web_fonts_kept(
         chars_gen: styled.generation,
         chars,
         needed_rules,
+        used,
     }
 }
 

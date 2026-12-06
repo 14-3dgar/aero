@@ -206,19 +206,37 @@ pub fn load_css_images(
     styled: &crate::style::StyledDocument<'_>,
     resources: &mut Subresources<'_>,
 ) {
-    let styles = styled
-        .tree
-        .styles
-        .values()
-        .chain(styled.tree.pseudo_styles.values());
+    load_css_images_impl(cache, None, styled, resources, false);
+}
+
+/// Incremental `load_css_images`: when `seeded` is true (prior CSS image URLs
+/// were seeded at the same resource generation) and `styled` has an incremental
+/// `StyleTable`, only inspects the newly-styled elements in `styled.tree`.
+pub(crate) fn load_css_images_kept(
+    cache: &mut ImageCache,
+    doc: &Document,
+    styled: &crate::style::StyledDocument<'_>,
+    resources: &mut Subresources<'_>,
+    seeded: bool,
+) {
+    load_css_images_impl(cache, Some(doc), styled, resources, seeded);
+}
+
+fn load_css_images_impl(
+    cache: &mut ImageCache,
+    doc: Option<&Document>,
+    styled: &crate::style::StyledDocument<'_>,
+    resources: &mut Subresources<'_>,
+    seeded: bool,
+) {
     let mut urls: Vec<String> = Vec::new();
     let mut bytes = Vec::new();
-    for style in styles {
+    let mut visit = |style: &Arc<aero_style::ComputedStyle>| {
         if style.background_image.is_empty()
             && style.mask_image.is_empty()
             && style.list_style_image.is_none()
         {
-            continue;
+            return;
         }
         for image in style
             .background_image
@@ -239,6 +257,27 @@ pub fn load_css_images(
                 urls.push(raw.to_string());
                 bytes.push(data);
             }
+        }
+    };
+    if seeded && styled.has_table() {
+        for style in styled
+            .tree
+            .styles
+            .values()
+            .chain(styled.tree.pseudo_styles.values())
+        {
+            visit(style);
+        }
+    } else if let Some(doc) = doc {
+        styled.for_each_style(doc, visit);
+    } else {
+        for style in styled
+            .tree
+            .styles
+            .values()
+            .chain(styled.tree.pseudo_styles.values())
+        {
+            visit(style);
         }
     }
     let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
@@ -913,9 +952,12 @@ fn serialize_svg(
             }
             let mut paint_css = DomElement::new(doc, id)
                 .and_then(|el| {
-                    let style = styled.tree.get(el)?;
+                    let style = styled.style_for(el)?;
                     let parent = (depth > 0)
-                        .then(|| el.parent_element().and_then(|p| styled.tree.get(p)))
+                        .then(|| {
+                            el.parent_element()
+                                .and_then(|p| styled.style_for(p).map(|s| &**s))
+                        })
                         .flatten();
                     Some(svg_paint_css(style, parent))
                 })
@@ -1026,7 +1068,7 @@ fn collect_subtree_styles(
     walk.push(root);
     while let Some(n) = walk.pop() {
         if let Some(el) = DomElement::new(doc, n)
-            && let Some(style) = styled.tree.styles.get(&el)
+            && let Some(style) = styled.style_for(el)
         {
             styles.push(style.clone());
         }
@@ -1057,7 +1099,7 @@ fn subtree_styles_match(
             return false;
         }
         if let Some(el) = DomElement::new(doc, n)
-            && let Some(style) = styled.tree.styles.get(&el)
+            && let Some(style) = styled.style_for(el)
         {
             match kept.get(k) {
                 Some(a) if Arc::ptr_eq(a, style) || **a == **style => k += 1,
@@ -1111,7 +1153,7 @@ fn entry_can_prune(
             && entry
                 .deps
                 .iter()
-                .all(|(dep, _)| doc.get(*dep).is_some() && styled.unchanged.contains(*dep)))
+                .all(|(dep, _)| doc.get(*dep).is_some() && styled.is_unchanged(doc, *dep)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1155,7 +1197,7 @@ fn resolve_inline_svg(
         inside_nodes.push(n);
         touched = touched.max(doc.touched(n));
         if let Some(el) = DomElement::new(doc, n) {
-            if let Some(style) = styled.tree.styles.get(&el) {
+            if let Some(style) = styled.style_for(el) {
                 styles.push(style);
             }
             if el.local_name() == "use"
@@ -1317,7 +1359,7 @@ pub(crate) fn load_inline_svgs_kept(
     };
     while let Some(id) = pending.pop() {
         if let Some(prior) = pruned
-            && styled.unchanged.contains(id)
+            && styled.is_unchanged(doc, id)
             && (reuse_nodes.is_none()
                 || prior
                     .entries
@@ -1364,7 +1406,7 @@ pub(crate) fn load_inline_svgs_kept(
     }
     if let Some(prior) = pruned {
         for (&id, entry) in &prior.entries {
-            if styled.unchanged.contains(id)
+            if styled.is_unchanged(doc, id)
                 && doc.get(id).is_some()
                 && !memo.entries.contains_key(&id)
             {

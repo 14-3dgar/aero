@@ -177,9 +177,31 @@ struct Layout<'a> {
 /// (slot assignment). Changes no node shows (`Document::flat_epoch`), and the
 /// layout inputs outside the document (viewport, resources, fonts) are checked
 /// by the caller, which drops the memo when they differ.
+enum MemoStyles {
+    Table(crate::style::StyleTable),
+    Map(aero_style::FxHashMap<(NodeId, Option<PseudoElement>), std::sync::Arc<ComputedStyle>>),
+}
+
+impl MemoStyles {
+    #[inline]
+    fn get(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoElement>,
+    ) -> Option<&std::sync::Arc<ComputedStyle>> {
+        match self {
+            Self::Table(table) => match pseudo {
+                None => table.style_of(id),
+                Some(p) => table.pseudo_of(id, p),
+            },
+            Self::Map(map) => map.get(&(id, pseudo)),
+        }
+    }
+}
+
 pub(crate) struct LayoutMemo {
     version: u64,
-    styles: aero_style::FxHashMap<(NodeId, Option<PseudoElement>), std::sync::Arc<ComputedStyle>>,
+    styles: MemoStyles,
     counters: super::counters::CounterTexts,
     blocks: aero_style::FxHashMap<MemoKey, MemoBlock>,
     flex: aero_style::FxHashMap<MemoKey, MemoFlex>,
@@ -589,19 +611,14 @@ impl<'a> Layout<'a> {
             None => e.element.parent_element(),
         };
         parent
-            .and_then(|p| self.styled.tree.get(p))
+            .and_then(|p| self.styled.style_for(p).map(|s| &**s))
             .unwrap_or(container)
     }
 
     fn style(&self, b: BoxRef<'a>) -> &'a ComputedStyle {
         match b.pseudo {
-            None => self.styled.tree.get(b.element),
-            Some(p) => self
-                .styled
-                .tree
-                .pseudo_styles
-                .get(&(b.element, p))
-                .map(|s| &**s),
+            None => self.styled.style_for(b.element).map(|s| &**s),
+            Some(p) => self.styled.pseudo_for(b.element, p).map(|s| &**s),
         }
         .expect("every box in the tree is styled")
     }
@@ -622,7 +639,9 @@ impl<'a> Layout<'a> {
         if self.doc.has_shadow_trees() {
             parent = self.doc.flat_parent(id).unwrap_or(parent);
         }
-        self.styled.tree.get(DomElement::new(self.doc, parent)?)
+        self.styled
+            .style_for(DomElement::new(self.doc, parent)?)
+            .map(|s| &**s)
     }
 
     fn floats(&self) -> &[FloatBox] {
@@ -641,7 +660,7 @@ impl<'a> Layout<'a> {
         if replaced {
             return None;
         }
-        let style = self.styled.tree.pseudo_styles.get(&(e, pseudo))?;
+        let style = self.styled.pseudo_for(e, pseudo)?;
         let generates = matches!(*style.content, aero_style::Content::Items(_))
             && style.display != Display::None;
         generates.then(|| BoxRef::pseudo(e, pseudo))
@@ -656,7 +675,7 @@ impl<'a> Layout<'a> {
             e.element.parent_element()
         };
         parent
-            .and_then(|p| self.styled.tree.get(p))
+            .and_then(|p| self.styled.style_for(p))
             .is_some_and(|p| p.direction == aero_style::Direction::Rtl)
     }
 
@@ -1877,20 +1896,14 @@ impl<'a> Layout<'a> {
             (None, None) => true,
             _ => false,
         };
-        let tree = &self.styled.tree;
-        same(tree.styles.get(&e), memo.styles.get(&(id, None)))
+        same(self.styled.style_for(e), memo.styles.get(id, None))
             && [
                 PseudoElement::Before,
                 PseudoElement::After,
                 PseudoElement::Placeholder,
             ]
             .iter()
-            .all(|&p| {
-                same(
-                    tree.pseudo_styles.get(&(e, p)),
-                    memo.styles.get(&(id, Some(p))),
-                )
-            })
+            .all(|&p| same(self.styled.pseudo_for(e, p), memo.styles.get(id, Some(p))))
             && [
                 PseudoElement::Before,
                 PseudoElement::After,
@@ -1914,7 +1927,7 @@ impl<'a> Layout<'a> {
         // style object is the prior one, which this memo's layout used (both
         // were kept by the same layout). Counters depend on earlier elements
         // and canvases change without their node, so those documents walk.
-        if self.styled.unchanged.contains(root)
+        if self.styled.is_unchanged(self.doc, root)
             && self.counter_texts.is_empty()
             && memo.counters.is_empty()
             && !self.doc.has_canvas_elements()
@@ -1966,15 +1979,20 @@ impl<'a> Layout<'a> {
     fn take_memo(&mut self) -> LayoutMemo {
         let blocks = std::mem::take(&mut self.block_cache);
         let flex = std::mem::take(&mut self.flex_item_cache);
-        let tree = &self.styled.tree;
-        let mut styles = aero_style::FxHashMap::default();
-        styles.reserve(tree.styles.len() + tree.pseudo_styles.len());
-        styles.extend(tree.styles.iter().map(|(e, s)| ((e.id, None), s.clone())));
-        styles.extend(
-            tree.pseudo_styles
-                .iter()
-                .map(|((e, p), s)| ((e.id, Some(*p)), s.clone())),
-        );
+        let styles = if let Some(table) = &self.styled.table {
+            MemoStyles::Table(table.clone())
+        } else {
+            let tree = &self.styled.tree;
+            let mut map = aero_style::FxHashMap::default();
+            map.reserve(tree.styles.len() + tree.pseudo_styles.len());
+            map.extend(tree.styles.iter().map(|(e, s)| ((e.id, None), s.clone())));
+            map.extend(
+                tree.pseudo_styles
+                    .iter()
+                    .map(|((e, p), s)| ((e.id, Some(*p)), s.clone())),
+            );
+            MemoStyles::Map(map)
+        };
         LayoutMemo {
             version: self.doc.version(),
             styles,
@@ -6463,7 +6481,7 @@ fn overflow_bottom(
     let mut extent: f32 = 0.;
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
-        let Some(style) = DomElement::new(document, id).and_then(|e| styled.tree.get(e)) else {
+        let Some(style) = DomElement::new(document, id).and_then(|e| styled.style_for(e)) else {
             continue;
         };
         if style.display == Display::None || style.position == Position::Fixed {
@@ -6624,7 +6642,7 @@ pub(crate) fn layout_document_memo<'a>(
     let body_background = document
         .find_element("body")
         .and_then(|b| DomElement::new(document, b))
-        .and_then(|b| styled.tree.get(b))
+        .and_then(|b| styled.style_for(b))
         .map(|s| s.background_color);
     let canvas = if root_style.background_color.a > 0 {
         root_style.background_color

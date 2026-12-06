@@ -1026,6 +1026,7 @@ mod images;
 mod layout;
 pub mod text;
 mod webfonts;
+pub(crate) use images::load_css_images_kept;
 pub use images::{
     ImageCache, ImageLoad, decode as decode_image, image_load, load_css_images,
     load_document_images, load_document_images_for, load_inline_svgs,

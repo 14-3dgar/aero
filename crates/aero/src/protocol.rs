@@ -376,13 +376,15 @@ pub(crate) fn prepare_layout_kept<'a>(
         } else {
             load_web_fonts(doc, styled, &mut resources);
         }
+        let mut css_seeded = false;
         if let Some((_, res_gen)) = keep
             && let Some((css_gen, prior_urls)) = prior_kept.and_then(|k| k.css_images.as_ref())
             && *css_gen == res_gen
         {
             images.seed_urls(prior_urls);
+            css_seeded = true;
         }
-        render::load_css_images(&mut images, styled, &mut resources);
+        render::load_css_images_kept(&mut images, doc, styled, &mut resources, css_seeded);
         if let Some((_, res_gen)) = keep {
             kept_css_images = Some((res_gen, images.clone_urls()));
         }

@@ -192,6 +192,10 @@ pub struct Document {
     /// Roots of subtrees removed from a parent since the last
     /// `reclaim_detached` (they may have been inserted again since).
     detached: Vec<NodeId>,
+    /// Recently detached subtree roots with the document version at detach time,
+    /// used by incremental `StyleTable` to clear styles of detached elements.
+    recent_detached: Vec<(u64, NodeId)>,
+    recent_detached_overflow: u64,
     /// Detached roots `reclaim_detached` could not free because something
     /// named a node in them (see `kept_roots`).
     kept_detached: Vec<NodeId>,
@@ -1108,6 +1112,8 @@ impl Document {
             summaries: Vec::new(),
             summary_blocks: Vec::new(),
             detached: Vec::new(),
+            recent_detached: Vec::new(),
+            recent_detached_overflow: 0,
             kept_detached: Vec::new(),
             template_contents: Default::default(),
             free: Vec::new(),
@@ -1665,6 +1671,12 @@ impl Document {
         node.next_sibling = None;
         if parent.is_some() {
             self.detached.push(id);
+            if self.recent_detached.len() < 1024 {
+                self.recent_detached.push((self.version, id));
+            } else {
+                self.recent_detached.clear();
+                self.recent_detached_overflow = self.version;
+            }
         }
         if let Some(parent) = parent {
             self.bump_subtree_epochs(id);
@@ -1681,6 +1693,20 @@ impl Document {
             self.record_tree_reactions(id, false);
         }
         Ok(())
+    }
+
+    /// Detached subtree roots recorded after `since_version`, or `None` if the
+    /// buffer overflowed since then (caller should compact against live nodes).
+    pub(crate) fn detached_since(&self, since_version: u64) -> Option<impl Iterator<Item = NodeId> + '_> {
+        if self.recent_detached_overflow > since_version {
+            return None;
+        }
+        Some(
+            self.recent_detached
+                .iter()
+                .filter(move |(v, _)| *v > since_version)
+                .map(|(_, id)| *id),
+        )
     }
 
     /// Internal tree insertion, not the complete WebIDL pre-insert algorithm.

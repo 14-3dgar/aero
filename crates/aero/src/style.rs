@@ -1012,7 +1012,7 @@ impl<'a> Snapshot<'a> {
         };
         let skip = prior.filter(|_| skip);
         let cap = if skip.is_none() {
-            prior.map_or(256, |p| p.styles.len())
+            prior.map_or(256, |p| p.styles.base_len())
         } else {
             256
         };
@@ -1083,9 +1083,7 @@ impl<'a> Snapshot<'a> {
                 {
                     let state_changed = p
                         .styles
-                        .get(e.id.arena_index())
-                        .and_then(Option::as_ref)
-                        .filter(|kept| kept.node == e.id)
+                        .get(e.id)
                         .is_none_or(|kept| kept.state != state);
                     if state_changed {
                         touched = touched.max(p.version.saturating_add(1));
@@ -1146,9 +1144,8 @@ impl<'a> Snapshot<'a> {
                         && (!siblings || node.before_touched <= prior.version)
                         && prior
                             .styles
-                            .get(e.id.arena_index())
-                            .and_then(Option::as_ref)
-                            .is_some_and(|kept| kept.node == e.id && kept.state == state)
+                            .get(e.id)
+                            .is_some_and(|kept| kept.state == state)
                 });
                 kept_flags.push(kept);
                 let in_interaction_chain = interaction_changed
@@ -1474,23 +1471,196 @@ fn style_snapshot<'a>(
     .0
 }
 
-/// A cascade's styles, the styles to keep for the next one, and the elements
-/// whose subtrees were left out (unchanged).
+/// A cascade's styles, the style table (for O(1) lookup & O(dirty) reuse),
+/// whether any styled element uses CSS counters, and the skipped subtree roots.
 type Restyled<'a> = (
     StyleTree<DomElement<'a>>,
-    Option<Vec<Option<PriorStyle>>>,
+    Option<StyleTable>,
+    bool,
     Unchanged,
 );
 
 /// An element's computed styles from an earlier cascade, with the style it
 /// inherited from then (see [`StylePrior`]).
 #[derive(Clone)]
-struct PriorStyle {
+pub(crate) struct PriorStyle {
     node: NodeId,
     style: Arc<aero_style::ComputedStyle>,
     pseudos: aero_style::Pseudos,
     parent: Option<Arc<aero_style::ComputedStyle>>,
     state: ElementState,
+}
+
+/// Immutable, cheaply-cloneable element style table: a dense base array by
+/// arena index plus a small delta overlay (`None` = tombstone for detached nodes).
+#[derive(Clone, Default)]
+pub(crate) struct StyleTable {
+    base: Arc<Vec<Option<PriorStyle>>>,
+    delta: Arc<aero_style::FxHashMap<NodeId, Option<PriorStyle>>>,
+}
+
+impl StyleTable {
+    fn base_len(&self) -> usize {
+        self.base.len()
+    }
+
+    fn from_base(base: Vec<Option<PriorStyle>>) -> Self {
+        Self {
+            base: Arc::new(base),
+            delta: Arc::new(Default::default()),
+        }
+    }
+
+    /// Returns a new table with `updates` and detached `removals` overlaid on `self`,
+    /// compacting into a fresh `base` once `delta` grows past 25% of `base` or
+    /// when `force_compact` is true.
+    fn with_updates(
+        &self,
+        doc: &Document,
+        updates: Vec<PriorStyle>,
+        removals: &[NodeId],
+        force_compact: bool,
+    ) -> Self {
+        let new_delta_est = self.delta.len() + updates.len() + removals.len();
+        if force_compact || (new_delta_est > 512 && new_delta_est * 4 > self.base.len()) {
+            let max_idx = updates
+                .iter()
+                .map(|u| u.node.arena_index() + 1)
+                .chain(self.delta.keys().map(|id| id.arena_index() + 1))
+                .max()
+                .unwrap_or(0)
+                .max(self.base.len());
+            let mut base = (*self.base).clone();
+            if base.len() < max_idx {
+                base.resize_with(max_idx, || None);
+            }
+            for (id, ps) in self.delta.iter() {
+                base[id.arena_index()] = ps.clone();
+            }
+            if force_compact {
+                for slot in &mut base {
+                    if let Some(ps) = slot
+                        && !doc.in_document(ps.node)
+                    {
+                        *slot = None;
+                    }
+                }
+            } else {
+                for &id in removals {
+                    if let Some(slot) = base.get_mut(id.arena_index())
+                        && slot.as_ref().is_some_and(|ps| ps.node == id)
+                    {
+                        *slot = None;
+                    }
+                }
+            }
+            for ps in updates {
+                let idx = ps.node.arena_index();
+                base[idx] = Some(ps);
+            }
+            return Self::from_base(base);
+        }
+        let mut delta = (*self.delta).clone();
+        delta.reserve(updates.len() + removals.len());
+        for &id in removals {
+            if self.get(id).is_some() {
+                delta.insert(id, None);
+            }
+        }
+        for ps in updates {
+            delta.insert(ps.node, Some(ps));
+        }
+        Self {
+            base: Arc::clone(&self.base),
+            delta: Arc::new(delta),
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> Option<&PriorStyle> {
+        if !self.delta.is_empty()
+            && let Some(entry) = self.delta.get(&id)
+        {
+            return entry.as_ref();
+        }
+        self.base
+            .get(id.arena_index())?
+            .as_ref()
+            .filter(|k| k.node == id)
+    }
+
+    #[inline]
+    pub(crate) fn style_of(&self, id: NodeId) -> Option<&Arc<aero_style::ComputedStyle>> {
+        Some(&self.get(id)?.style)
+    }
+
+    #[inline]
+    pub(crate) fn pseudo_of(
+        &self,
+        id: NodeId,
+        pseudo: aero_style::PseudoElement,
+    ) -> Option<&Arc<aero_style::ComputedStyle>> {
+        let kept = self.get(id)?;
+        match pseudo {
+            aero_style::PseudoElement::Before => kept.pseudos[0].as_ref(),
+            aero_style::PseudoElement::After => kept.pseudos[1].as_ref(),
+            aero_style::PseudoElement::Placeholder => kept.pseudos[2].as_ref(),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "script")]
+    #[inline]
+    pub(crate) fn box_pseudo_of(
+        &self,
+        id: NodeId,
+        pseudo: Option<crate::render::BoxPseudo>,
+    ) -> Option<&Arc<aero_style::ComputedStyle>> {
+        let kept = self.get(id)?;
+        match pseudo {
+            None => Some(&kept.style),
+            Some(crate::render::BoxPseudo::Before) => kept.pseudos[0].as_ref(),
+            Some(crate::render::BoxPseudo::After) => kept.pseudos[1].as_ref(),
+            Some(crate::render::BoxPseudo::Marker | crate::render::BoxPseudo::Other) => None,
+        }
+    }
+
+    fn for_each_live(&self, doc: &Document, mut f: impl FnMut(NodeId, &PriorStyle)) {
+        for (id, entry) in self.delta.iter() {
+            if let Some(ps) = entry
+                && doc.in_document(*id)
+            {
+                f(*id, ps);
+            }
+        }
+        for slot in self.base.iter() {
+            if let Some(ps) = slot
+                && !self.delta.contains_key(&ps.node)
+                && doc.in_document(ps.node)
+            {
+                f(ps.node, ps);
+            }
+        }
+    }
+}
+
+fn style_uses_counters(style: &aero_style::ComputedStyle) -> bool {
+    !style.counter_reset.is_empty()
+        || !style.counter_increment.is_empty()
+        || !style.counter_set.is_empty()
+}
+
+fn pseudo_uses_counters(style: &aero_style::ComputedStyle) -> bool {
+    style_uses_counters(style)
+        || matches!(
+            &*style.content,
+            aero_style::Content::Items(items)
+                if items.iter().any(|i| matches!(
+                    i,
+                    aero_style::ContentItem::Counter { .. }
+                        | aero_style::ContentItem::Counters { .. }
+                ))
+        )
 }
 
 /// A document's computed styles kept for its next cascade, which reuses the
@@ -1526,8 +1696,10 @@ pub(crate) struct StylePrior {
     sheet_scopes: Vec<u32>,
     shadow_scopes: ShadowScopes,
     interaction: crate::dom::Interaction,
-    /// By the node's arena index.
-    styles: Vec<Option<PriorStyle>>,
+    /// Persistent base+delta style table by node arena index.
+    styles: StyleTable,
+    /// True if any element or pseudo-element in `styles` uses CSS counters.
+    uses_counters: bool,
     /// The query container sizes the styles were computed with, and the
     /// sizes the layout after the cascade measured (the next cascade's).
     container_sizes: Arc<ContainerSizes>,
@@ -1578,12 +1750,15 @@ impl StylePrior {
             .map(|e| e.id.arena_index() + 1)
             .max()
             .unwrap_or(0)
-            .max(self.styles.len());
-        if self.styles.len() < len {
-            self.styles.resize_with(len, || None);
-        }
+            .max(self.styles.base_len());
+        let mut base: Vec<Option<PriorStyle>> = Vec::with_capacity(len);
+        base.resize_with(len, || None);
         let mut pseudos_by_idx: Vec<aero_style::Pseudos> = vec![Default::default(); len];
+        let mut uses_counters = false;
         for ((e, p), style) in &restyled.tree.pseudo_styles {
+            if pseudo_uses_counters(style) {
+                uses_counters = true;
+            }
             let slot = match p {
                 aero_style::PseudoElement::Before => 0,
                 aero_style::PseudoElement::After => 1,
@@ -1597,6 +1772,9 @@ impl StylePrior {
         }
         let flat = doc.has_shadow_trees();
         for (e, style) in &restyled.tree.styles {
+            if style_uses_counters(style) {
+                uses_counters = true;
+            }
             let idx = e.id.arena_index();
             let parent_id = if flat {
                 doc.flat_parent(e.id)
@@ -1606,11 +1784,11 @@ impl StylePrior {
             let parent = parent_id
                 .and_then(|pid| DomElement::new(doc, pid))
                 .and_then(|pe| restyled.tree.styles.get(&pe).cloned());
-            let prev_state = self.styles[idx]
-                .as_ref()
-                .filter(|k| k.node == e.id)
+            let prev_state = self
+                .styles
+                .get(e.id)
                 .map_or_else(ElementState::default, |k| k.state);
-            self.styles[idx] = Some(PriorStyle {
+            base[idx] = Some(PriorStyle {
                 node: e.id,
                 style: style.clone(),
                 pseudos: std::mem::take(&mut pseudos_by_idx[idx]),
@@ -1618,6 +1796,8 @@ impl StylePrior {
                 state: prev_state,
             });
         }
+        self.styles = StyleTable::from_base(base);
+        self.uses_counters = uses_counters;
         self.container_sizes = sizes.clone();
         self.measured = Some(sizes);
     }
@@ -1629,17 +1809,7 @@ impl StylePrior {
         node: NodeId,
         pseudo: Option<crate::render::BoxPseudo>,
     ) -> Option<&Arc<aero_style::ComputedStyle>> {
-        let kept = self
-            .styles
-            .get(node.arena_index())?
-            .as_ref()
-            .filter(|k| k.node == node)?;
-        match pseudo {
-            None => Some(&kept.style),
-            Some(crate::render::BoxPseudo::Before) => kept.pseudos[0].as_ref(),
-            Some(crate::render::BoxPseudo::After) => kept.pseudos[1].as_ref(),
-            Some(crate::render::BoxPseudo::Marker | crate::render::BoxPseudo::Other) => None,
-        }
+        self.styles.box_pseudo_of(node, pseudo)
     }
 }
 
@@ -1687,7 +1857,7 @@ fn style_snapshot_reusing<'a>(
         eprintln!("style skip pass fell back");
     }
     let next_cooldown = if skip && prior.is_some() {
-        16
+        3
     } else {
         skip_has_cooldown.saturating_sub(1)
     };
@@ -1717,11 +1887,7 @@ struct PriorReuse<'p, 's, 'a> {
 
 impl PriorReuse<'_, '_, '_> {
     fn kept(&self, node: &SnapNode<'_>) -> Option<&PriorStyle> {
-        self.prior
-            .styles
-            .get(node.node.arena_index())?
-            .as_ref()
-            .filter(|kept| kept.node == node.node)
+        self.prior.styles.get(node.node)
     }
 }
 
@@ -1829,16 +1995,14 @@ fn style_snapshot_pass<'a>(
     } else {
         stylist.restyle_reusing(first, hints, sizes, previous.as_ref(), reuse)
     };
-    // The left-out subtrees: their roots must have kept their styles, and
-    // every descendant keeps its own.
-    let mut left_out: Vec<(DomElement<'a>, &PriorStyle)> = Vec::new();
+    // The left-out subtrees: verify only their roots kept their styles, and
+    // record only those roots in `unchanged` (no O(N) descendant walk).
     let mut unchanged = Unchanged::default();
     if let Some(prior) = prior.filter(|_| !snap.skipped.is_empty()) {
-        let doc = root.doc;
         for &index in &snap.skipped {
             let element = snap.element(index).expect("snapshotted");
             let node = snap.nodes[index as usize].node;
-            let kept = prior.styles.get(node.arena_index())?.as_ref()?;
+            let kept = prior.styles.get(node)?;
             if !tree
                 .styles
                 .get(&element)
@@ -1847,51 +2011,24 @@ fn style_snapshot_pass<'a>(
                 return None;
             }
             unchanged.insert(node);
-            // Shadow-including: the shadow trees of hosts inside are
-            // unchanged too (their changes stamp the host).
-            let mut pending = vec![node];
-            while let Some(id) = pending.pop() {
-                if let Some(shadow) = doc.shadow_root(id) {
-                    let mut child = doc.node(shadow).last_child;
-                    while let Some(c) = child {
-                        if DomElement::new(doc, c).is_some() {
-                            let kept = prior
-                                .styles
-                                .get(c.arena_index())?
-                                .as_ref()
-                                .filter(|kept| kept.node == c)?;
-                            left_out.push((DomElement::new(doc, c)?, kept));
-                            unchanged.insert(c);
-                            pending.push(c);
-                        }
-                        child = doc.node(c).previous_sibling;
-                    }
-                }
-                let mut child = doc.node(id).last_child;
-                while let Some(c) = child {
-                    if let Some(e) = DomElement::new(doc, c) {
-                        let kept = prior
-                            .styles
-                            .get(c.arena_index())?
-                            .as_ref()
-                            .filter(|kept| kept.node == c)?;
-                        left_out.push((e, kept));
-                        unchanged.insert(c);
-                        pending.push(c);
-                    }
-                    child = doc.node(c).previous_sibling;
-                }
-            }
         }
     }
-    let kept = keep.then(|| {
+    let mut uses_counters = prior.is_some_and(|p| !snap.skipped.is_empty() && p.uses_counters);
+    let need_table = keep || (prior.is_some() && !snap.skipped.is_empty());
+    let table = need_table.then(|| {
         // By snapshot index first, so parents are found without hashing.
         let mut styles: Vec<Option<&Arc<aero_style::ComputedStyle>>> = vec![None; snap.nodes.len()];
         for (e, style) in &tree.styles {
+            if !uses_counters && style_uses_counters(style) {
+                uses_counters = true;
+            }
             styles[e.index as usize] = Some(style);
         }
         let mut pseudos: Vec<aero_style::Pseudos> = vec![Default::default(); snap.nodes.len()];
         for ((e, p), style) in &tree.pseudo_styles {
+            if !uses_counters && pseudo_uses_counters(style) {
+                uses_counters = true;
+            }
             let slot = match p {
                 aero_style::PseudoElement::Before => 0,
                 aero_style::PseudoElement::After => 1,
@@ -1900,56 +2037,94 @@ fn style_snapshot_pass<'a>(
             };
             pseudos[e.index as usize][slot] = Some(style.clone());
         }
-        let len = snap
-            .nodes
-            .iter()
-            .map(|n| n.node.arena_index() + 1)
-            .chain(left_out.iter().map(|(e, _)| e.id.arena_index() + 1))
-            .max()
-            .unwrap_or(0);
-        let mut kept: Vec<Option<PriorStyle>> = Vec::with_capacity(len);
-        kept.resize_with(len, || None);
-        for (i, node) in snap.nodes.iter().enumerate() {
-            let Some(style) = styles[i] else { continue };
-            let parent = styles
-                .get(node.flat_parent as usize)
-                .copied()
-                .flatten()
-                .cloned();
-            kept[node.node.arena_index()] = Some(PriorStyle {
-                node: node.node,
-                style: style.clone(),
-                pseudos: std::mem::take(&mut pseudos[i]),
-                parent,
-                state: node.state,
-            });
-        }
-        for (e, prior_style) in &left_out {
-            kept[e.id.arena_index()] = Some((*prior_style).clone());
-        }
-        kept
-    });
-    let mut out = snap.dom_tree(root.doc, tree);
-    out.styles.reserve(left_out.len());
-    for (e, kept) in left_out {
-        out.styles.insert(e, kept.style.clone());
-        for (pseudo, style) in [
-            aero_style::PseudoElement::Before,
-            aero_style::PseudoElement::After,
-            aero_style::PseudoElement::Placeholder,
-        ]
-        .into_iter()
-        .zip(&kept.pseudos)
-        {
-            if let Some(style) = style {
-                out.pseudo_styles.insert((e, pseudo), style.clone());
+        if let Some(prior) = prior.filter(|_| !snap.skipped.is_empty()) {
+            let mut updates = Vec::with_capacity(snap.nodes.len());
+            for (i, node) in snap.nodes.iter().enumerate() {
+                let Some(style) = styles[i] else { continue };
+                let parent = styles
+                    .get(node.flat_parent as usize)
+                    .copied()
+                    .flatten()
+                    .cloned();
+                updates.push(PriorStyle {
+                    node: node.node,
+                    style: style.clone(),
+                    pseudos: std::mem::take(&mut pseudos[i]),
+                    parent,
+                    state: node.state,
+                });
             }
+            let mut removals = Vec::new();
+            let mut force_compact = false;
+            match root.doc.detached_since(prior.version) {
+                Some(roots) => {
+                    let mut stack: Vec<NodeId> = Vec::new();
+                    for detached_root in roots {
+                        if root.doc.get(detached_root).is_some()
+                            && !root.doc.in_document(detached_root)
+                        {
+                            stack.push(detached_root);
+                        }
+                    }
+                    while let Some(id) = stack.pop() {
+                        if DomElement::new(root.doc, id).is_some() {
+                            removals.push(id);
+                        }
+                        if let Some(shadow) = root.doc.shadow_root(id) {
+                            let mut c = root.doc.node(shadow).first_child;
+                            while let Some(child) = c {
+                                stack.push(child);
+                                c = root.doc.node(child).next_sibling;
+                            }
+                        }
+                        let mut c = root.doc.node(id).first_child;
+                        while let Some(child) = c {
+                            stack.push(child);
+                            c = root.doc.node(child).next_sibling;
+                        }
+                    }
+                }
+                None => force_compact = true,
+            }
+            prior
+                .styles
+                .with_updates(root.doc, updates, &removals, force_compact)
+        } else {
+            let len = snap
+                .nodes
+                .iter()
+                .map(|n| n.node.arena_index() + 1)
+                .max()
+                .unwrap_or(0);
+            let mut base: Vec<Option<PriorStyle>> = Vec::with_capacity(len);
+            base.resize_with(len, || None);
+            for (i, node) in snap.nodes.iter().enumerate() {
+                let Some(style) = styles[i] else { continue };
+                let parent = styles
+                    .get(node.flat_parent as usize)
+                    .copied()
+                    .flatten()
+                    .cloned();
+                base[node.node.arena_index()] = Some(PriorStyle {
+                    node: node.node,
+                    style: style.clone(),
+                    pseudos: std::mem::take(&mut pseudos[i]),
+                    parent,
+                    state: node.state,
+                });
+            }
+            StyleTable::from_base(base)
         }
+    });
+    if !need_table && !uses_counters {
+        uses_counters = tree.styles.values().any(|s| style_uses_counters(s))
+            || tree.pseudo_styles.values().any(|s| pseudo_uses_counters(s));
     }
-    Some((out, kept, unchanged))
+    let out = snap.dom_tree(root.doc, tree);
+    Some((out, table, uses_counters, unchanged))
 }
 
-/// A set of elements by arena index.
+/// A set of skipped unchanged subtree root elements by arena index.
 #[derive(Default)]
 pub struct Unchanged(Vec<u64>);
 
@@ -1961,19 +2136,40 @@ impl Unchanged {
         }
         self.0[index / 64] |= 1 << (index % 64);
     }
-    pub fn contains(&self, id: NodeId) -> bool {
+    #[inline]
+    pub fn contains_root(&self, id: NodeId) -> bool {
         let index = id.arena_index();
         self.0
             .get(index / 64)
             .is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+    /// True if `id` or any of its shadow-including ancestors is a skipped
+    /// unchanged subtree root.
+    #[inline]
+    pub fn contains_in(&self, doc: &Document, id: NodeId) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            if self.contains_root(n) {
+                return true;
+            }
+            cur = doc.shadow_including_parent(n);
+        }
+        false
     }
 }
 
 /// The result of styling a document: computed styles plus stylesheet diagnostics.
 pub struct StyledDocument<'a> {
     pub tree: StyleTree<DomElement<'a>>,
-    /// Elements whose whole subtree is unchanged since the prior cascade
-    /// (no node changed, every style object kept), by arena index.
+    /// Complete O(1) style table when kept or when subtrees were skipped.
+    /// When `Some`, `tree` contains only the newly-snapshotted elements.
+    pub(crate) table: Option<StyleTable>,
+    /// True if any element or pseudo-element in this styled document uses CSS counters.
+    pub(crate) uses_counters: bool,
+    /// Roots of subtrees whose whole subtree is unchanged since the prior cascade.
     pub unchanged: Unchanged,
     /// This cascade's render generation (`Document::begin_render`), and that
     /// of the prior cascade `unchanged` is relative to (None without one).
@@ -1992,6 +2188,109 @@ pub struct StyledDocument<'a> {
 }
 
 impl<'a> StyledDocument<'a> {
+    #[inline]
+    pub fn has_table(&self) -> bool {
+        self.table.is_some()
+    }
+
+    #[inline]
+    pub fn is_unchanged(&self, doc: &Document, id: NodeId) -> bool {
+        self.unchanged.contains_in(doc, id)
+    }
+
+    #[inline]
+    pub fn style_for(&self, e: DomElement<'a>) -> Option<&Arc<aero_style::ComputedStyle>> {
+        if let Some(table) = &self.table {
+            return table.style_of(e.id);
+        }
+        self.tree.styles.get(&e)
+    }
+
+    #[inline]
+    pub fn pseudo_for(
+        &self,
+        e: DomElement<'a>,
+        pseudo: aero_style::PseudoElement,
+    ) -> Option<&Arc<aero_style::ComputedStyle>> {
+        if let Some(table) = &self.table
+            && matches!(
+                pseudo,
+                aero_style::PseudoElement::Before
+                    | aero_style::PseudoElement::After
+                    | aero_style::PseudoElement::Placeholder
+            )
+        {
+            return table.pseudo_of(e.id, pseudo);
+        }
+        self.tree.pseudo_styles.get(&(e, pseudo))
+    }
+
+    /// Visits every live `(NodeId, Option<PseudoElement>, &Arc<ComputedStyle>)` in the document.
+    pub fn for_each_owner_style(
+        &self,
+        doc: &Document,
+        mut f: impl FnMut(NodeId, Option<aero_style::PseudoElement>, &Arc<aero_style::ComputedStyle>),
+    ) {
+        if let Some(table) = &self.table {
+            table.for_each_live(doc, |id, ps| {
+                f(id, None, &ps.style);
+                for (pseudo, style) in [
+                    aero_style::PseudoElement::Before,
+                    aero_style::PseudoElement::After,
+                    aero_style::PseudoElement::Placeholder,
+                ]
+                .into_iter()
+                .zip(&ps.pseudos)
+                {
+                    if let Some(style) = style {
+                        f(id, Some(pseudo), style);
+                    }
+                }
+            });
+            for ((e, p), style) in &self.tree.pseudo_styles {
+                if matches!(p, aero_style::PseudoElement::Marker) && doc.in_document(e.id) {
+                    f(e.id, Some(*p), style);
+                }
+            }
+        } else {
+            for (e, style) in &self.tree.styles {
+                f(e.id, None, style);
+            }
+            for ((e, p), style) in &self.tree.pseudo_styles {
+                f(e.id, Some(*p), style);
+            }
+        }
+    }
+
+    /// Visits every live computed style (element + pseudo) in the document.
+    pub fn for_each_style(
+        &self,
+        doc: &Document,
+        mut f: impl FnMut(&Arc<aero_style::ComputedStyle>),
+    ) {
+        if let Some(table) = &self.table {
+            table.for_each_live(doc, |_, ps| {
+                f(&ps.style);
+                for pseudo in ps.pseudos.iter().flatten() {
+                    f(pseudo);
+                }
+            });
+            for ((_, p), style) in &self.tree.pseudo_styles {
+                if matches!(p, aero_style::PseudoElement::Marker) {
+                    f(style);
+                }
+            }
+        } else {
+            for style in self
+                .tree
+                .styles
+                .values()
+                .chain(self.tree.pseudo_styles.values())
+            {
+                f(style);
+            }
+        }
+    }
     /// Styles `doc` again with the content-box sizes of query containers measured by
     /// a layout, so `@container` rules can apply; `None` when no container condition
     /// holds for any of them (nothing would change).
@@ -2010,7 +2309,7 @@ impl<'a> StyledDocument<'a> {
                 return false;
             }
             DomElement::new(doc, *id)
-                .and_then(|e| self.tree.get(e))
+                .and_then(|e| self.style_for(e))
                 .is_some_and(|s| {
                     stylist.container_condition_holds(&s.container_name, size)
                         || old.is_some_and(|o| {
@@ -2026,10 +2325,18 @@ impl<'a> StyledDocument<'a> {
             root,
             &self.scopes,
             |id| sizes.get(&id).copied(),
-            Some(&self.tree),
+            if self.table.is_none() {
+                Some(&self.tree)
+            } else {
+                None
+            },
         );
+        let uses_counters = tree.styles.values().any(|s| style_uses_counters(s))
+            || tree.pseudo_styles.values().any(|s| pseudo_uses_counters(s));
         Some(StyledDocument {
             tree,
+            table: None,
+            uses_counters,
             unchanged: Unchanged::default(),
             generation: self.generation,
             prior_generation: None,
@@ -2189,7 +2496,7 @@ pub(crate) fn style_document_kept<'a>(
     let prior_cooldown = prior
         .filter(|prior| prior.interaction == doc.interaction)
         .map_or(0, |prior| prior.skip_has_cooldown);
-    let ((tree, kept, unchanged), next_cooldown) = style_snapshot_reusing(
+    let ((tree, table, uses_counters, unchanged), next_cooldown) = style_snapshot_reusing(
         &mut stylist,
         root,
         &scopes,
@@ -2210,29 +2517,36 @@ pub(crate) fn style_document_kept<'a>(
     let has_container_rules = stylist
         .stylesheets()
         .any(|(_, sheet)| sheet.has_container_rules());
-    let kept = kept.map(|styles| StylePrior {
-        version: doc.version(),
-        generation,
-        device,
-        quirks,
-        stylist: stylist.clone(),
-        sheet_epoch,
-        flat_epoch,
-        base_href,
-        sheet_diagnostics: sheet_diagnostics.clone(),
-        had_missing_sheets,
-        sheets,
-        sheet_scopes,
-        shadow_scopes: scopes.clone(),
-        interaction: doc.interaction,
-        styles,
-        container_sizes: container_sizes.clone(),
-        measured: None,
-        skip_has_cooldown: next_cooldown,
-    });
+    let kept = if keep {
+        table.clone().map(|styles| StylePrior {
+            version: doc.version(),
+            generation,
+            device,
+            quirks,
+            stylist: stylist.clone(),
+            sheet_epoch,
+            flat_epoch,
+            base_href,
+            sheet_diagnostics: sheet_diagnostics.clone(),
+            had_missing_sheets,
+            sheets,
+            sheet_scopes,
+            shadow_scopes: scopes.clone(),
+            interaction: doc.interaction,
+            styles,
+            uses_counters,
+            container_sizes: container_sizes.clone(),
+            measured: None,
+            skip_has_cooldown: next_cooldown,
+        })
+    } else {
+        None
+    };
     Some((
         StyledDocument {
             tree,
+            table,
+            uses_counters,
             unchanged,
             generation,
             prior_generation,
@@ -2905,29 +3219,28 @@ mod tests {
         let mut doc = crate::parser::parse(html).unwrap();
         let device = Device::default();
         let snapshot = |doc: &Document, styled: &StyledDocument<'_>| {
-            let mut styles: Vec<(NodeId, String)> = styled
-                .tree
-                .styles
-                .iter()
-                .map(|(e, s)| (e.id, format!("{s:?}")))
-                .collect();
+            let mut styles: Vec<(NodeId, String)> = Vec::new();
+            styled.for_each_owner_style(doc, |id, pseudo, s| {
+                if pseudo.is_none() {
+                    styles.push((id, format!("{s:?}")));
+                }
+            });
             styles.sort_by_key(|(id, _)| format!("{id:?}"));
-            let _ = doc;
             styles
         };
         let (first, prior) =
             style_document_kept(&doc, device, &mut Subresources::none(), None, true).unwrap();
-        let ptrs = |styled: &StyledDocument<'_>| {
-            let mut ptrs: Vec<(String, usize)> = styled
-                .tree
-                .styles
-                .iter()
-                .map(|(e, s)| (format!("{:?}", e.id), Arc::as_ptr(s) as usize))
-                .collect();
+        let ptrs = |doc: &Document, styled: &StyledDocument<'_>| {
+            let mut ptrs: Vec<(String, usize)> = Vec::new();
+            styled.for_each_owner_style(doc, |id, pseudo, s| {
+                if pseudo.is_none() {
+                    ptrs.push((format!("{id:?}"), Arc::as_ptr(s) as usize));
+                }
+            });
             ptrs.sort();
             ptrs
         };
-        let first = ptrs(&first);
+        let first = ptrs(&doc, &first);
         let (again, prior) = style_document_kept(
             &doc,
             device,
@@ -2937,7 +3250,7 @@ mod tests {
         )
         .unwrap();
         // Nothing changed: every style object, shadow trees included, is reused.
-        assert_eq!(ptrs(&again), first);
+        assert_eq!(ptrs(&doc, &again), first);
         let mut prior = prior.unwrap();
         let id = |doc: &Document, name: &str| doc.get_element_by_id(name).unwrap();
         let shadow_child = |doc: &Document, index: usize| {
@@ -3002,19 +3315,13 @@ mod tests {
             <div id=b><p><span id=s>3</span></p></div>"#;
         let mut doc = crate::parser::parse(html).unwrap();
         let device = Device::default();
-        let styles_of = |styled: &StyledDocument<'_>| {
-            let mut styles: Vec<(String, String, usize)> = styled
-                .tree
-                .styles
-                .iter()
-                .map(|(e, s)| {
-                    (
-                        format!("{:?}", e.id),
-                        format!("{s:?}"),
-                        Arc::as_ptr(s) as usize,
-                    )
-                })
-                .collect();
+        let styles_of = |doc: &Document, styled: &StyledDocument<'_>| {
+            let mut styles: Vec<(String, String, usize)> = Vec::new();
+            styled.for_each_owner_style(doc, |id, pseudo, s| {
+                if pseudo.is_none() {
+                    styles.push((format!("{id:?}"), format!("{s:?}"), Arc::as_ptr(s) as usize));
+                }
+            });
             styles.sort();
             styles
         };
@@ -3024,11 +3331,11 @@ mod tests {
                 .map(|(id, s, _)| (id.clone(), s.clone()))
                 .collect::<Vec<_>>()
         };
-        let fresh = |doc: &Document| values(&styles_of(&style_document(doc, device).unwrap()));
+        let fresh = |doc: &Document| values(&styles_of(doc, &style_document(doc, device).unwrap()));
         let round = |doc: &Document, prior: Option<&StylePrior>| {
             let (styled, kept) =
                 style_document_kept(doc, device, &mut Subresources::none(), prior, true).unwrap();
-            (styles_of(&styled), kept.unwrap())
+            (styles_of(doc, &styled), kept.unwrap())
         };
         let (first, prior) = round(&doc, None);
         // Twice without changes: the same style objects (the second round
@@ -3099,21 +3406,21 @@ mod tests {
         <div id=other><p>x</p></div>"#;
         let mut doc = crate::parser::parse(html).unwrap();
         let device = Device::default();
-        let values = |styled: &StyledDocument<'_>| {
-            let mut styles: Vec<(String, String)> = styled
-                .tree
-                .styles
-                .iter()
-                .map(|(e, s)| (format!("{:?}", e.id), format!("{s:?}")))
-                .collect();
+        let values = |doc: &Document, styled: &StyledDocument<'_>| {
+            let mut styles: Vec<(String, String)> = Vec::new();
+            styled.for_each_owner_style(doc, |id, pseudo, s| {
+                if pseudo.is_none() {
+                    styles.push((format!("{id:?}"), format!("{s:?}")));
+                }
+            });
             styles.sort();
             styles
         };
-        let fresh = |doc: &Document| values(&style_document(doc, device).unwrap());
+        let fresh = |doc: &Document| values(doc, &style_document(doc, device).unwrap());
         let round = |doc: &Document, prior: Option<&StylePrior>| {
             let (styled, kept) =
                 style_document_kept(doc, device, &mut Subresources::none(), prior, true).unwrap();
-            (values(&styled), kept.unwrap())
+            (values(doc, &styled), kept.unwrap())
         };
         let (_, mut prior) = round(&doc, None);
         let id = |doc: &Document, name: &str| doc.get_element_by_id(name).unwrap();
@@ -3163,30 +3470,27 @@ mod tests {
         <div id=a class=a><u id=au>u</u></div><div id=b class=b>b</div>"#;
         let mut doc = crate::parser::parse(html).unwrap();
         let device = Device::default();
-        let values = |styled: &StyledDocument<'_>| {
-            let mut styles: Vec<(String, String)> = styled
-                .tree
-                .styles
-                .iter()
-                .map(|(e, s)| (format!("{:?}", e.id), format!("{s:?}")))
-                .collect();
+        let values = |doc: &Document, styled: &StyledDocument<'_>| {
+            let mut styles: Vec<(String, String)> = Vec::new();
+            styled.for_each_owner_style(doc, |id, pseudo, s| {
+                if pseudo.is_none() {
+                    styles.push((format!("{id:?}"), format!("{s:?}")));
+                }
+            });
             styles.sort();
             styles
         };
-        let fresh = |doc: &Document| values(&style_document(doc, device).unwrap());
+        let fresh = |doc: &Document| values(doc, &style_document(doc, device).unwrap());
         let round = |doc: &Document, prior: Option<&StylePrior>| {
             let (styled, kept) =
                 style_document_kept(doc, device, &mut Subresources::none(), prior, true).unwrap();
             let far = doc.get_element_by_id("far").unwrap();
             let far = styled
-                .tree
-                .styles
-                .iter()
-                .find(|(e, _)| e.id == far)
-                .map(|(_, s)| s.clone())
+                .style_for(DomElement::new(doc, far).unwrap())
+                .cloned()
                 .unwrap();
             (
-                values(&styled),
+                values(doc, &styled),
                 kept.expect("documents with :has() keep styles"),
                 far,
             )
@@ -3269,19 +3573,15 @@ mod tests {
         let style_all = |doc: &Document, prior: Option<&StylePrior>| {
             let (styled, kept) =
                 style_document_kept(doc, device, &mut Subresources::none(), prior, true).unwrap();
-            let mut styles: Vec<(NodeId, String)> = styled
-                .tree
-                .styles
-                .iter()
-                .map(|(e, s)| (e.id, format!("{s:?}")))
-                .collect();
+            let mut styles: Vec<(NodeId, String)> = Vec::new();
+            let mut ptrs: aero_style::FxHashMap<NodeId, usize> = Default::default();
+            styled.for_each_owner_style(doc, |id, pseudo, s| {
+                if pseudo.is_none() {
+                    styles.push((id, format!("{s:?}")));
+                    ptrs.insert(id, Arc::as_ptr(s) as usize);
+                }
+            });
             styles.sort_by_key(|(id, _)| format!("{id:?}"));
-            let ptrs: aero_style::FxHashMap<NodeId, usize> = styled
-                .tree
-                .styles
-                .iter()
-                .map(|(e, s)| (e.id, Arc::as_ptr(s) as usize))
-                .collect();
             (styles, ptrs, kept.unwrap())
         };
         let fresh = |doc: &Document| {
@@ -3394,15 +3694,15 @@ mod tests {
                 .unwrap();
         let prior1 = p1.unwrap();
         assert_eq!(
-            s1.tree.styles[&DomElement::new(&doc, btn).unwrap()].color,
+            s1.style_for(DomElement::new(&doc, btn).unwrap()).unwrap().color,
             aero_style::Rgba::new(255, 0, 0, 255)
         );
         assert_eq!(
-            s1.tree.styles[&DomElement::new(&doc, sib).unwrap()].color,
+            s1.style_for(DomElement::new(&doc, sib).unwrap()).unwrap().color,
             aero_style::Rgba::new(0, 128, 0, 255)
         );
-        let other_ptr = Arc::as_ptr(&s1.tree.styles[&DomElement::new(&doc, other).unwrap()]);
-        let box_ptr = Arc::as_ptr(&s1.tree.styles[&DomElement::new(&doc, box_el).unwrap()]);
+        let other_ptr = Arc::as_ptr(s1.style_for(DomElement::new(&doc, other).unwrap()).unwrap());
+        let box_ptr = Arc::as_ptr(s1.style_for(DomElement::new(&doc, box_el).unwrap()).unwrap());
 
         // Moving hover from #btn to #sib keeps #other and #box's exact Arc<ComputedStyle>
         // because shared ancestors (html, body, #wrap) already had :hover.
@@ -3412,15 +3712,15 @@ mod tests {
                 .unwrap();
         let prior2 = p2.unwrap();
         assert_ne!(
-            s2.tree.styles[&DomElement::new(&doc, btn).unwrap()].color,
+            s2.style_for(DomElement::new(&doc, btn).unwrap()).unwrap().color,
             aero_style::Rgba::new(255, 0, 0, 255)
         );
         assert_eq!(
-            Arc::as_ptr(&s2.tree.styles[&DomElement::new(&doc, other).unwrap()]),
+            Arc::as_ptr(s2.style_for(DomElement::new(&doc, other).unwrap()).unwrap()),
             other_ptr
         );
         assert_eq!(
-            Arc::as_ptr(&s2.tree.styles[&DomElement::new(&doc, box_el).unwrap()]),
+            Arc::as_ptr(s2.style_for(DomElement::new(&doc, box_el).unwrap()).unwrap()),
             box_ptr
         );
 
@@ -3430,7 +3730,7 @@ mod tests {
             style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior2), true)
                 .unwrap();
         assert_eq!(
-            s3.tree.styles[&DomElement::new(&doc, box_el).unwrap()].color,
+            s3.style_for(DomElement::new(&doc, box_el).unwrap()).unwrap().color,
             aero_style::Rgba::new(128, 0, 128, 255)
         );
     }
@@ -3461,15 +3761,15 @@ mod tests {
                 .unwrap();
         let prior1 = p1.unwrap();
         assert!(
-            s1.unchanged.contains(unchanged_el),
+            s1.is_unchanged(&doc, unchanged_el),
             "unchanged subtree should be skipped even when document uses :has()"
         );
         assert!(
-            s1.unchanged.contains(card_el),
+            s1.is_unchanged(&doc, card_el),
             "unrelated .card subtree should be skipped"
         );
         assert_eq!(
-            s1.tree.styles[&DomElement::new(&doc, btn_el).unwrap()].color,
+            s1.style_for(DomElement::new(&doc, btn_el).unwrap()).unwrap().color,
             aero_style::Rgba::new(0, 0, 255, 255)
         );
 
@@ -3479,7 +3779,7 @@ mod tests {
             style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior1), true)
                 .unwrap();
         assert_eq!(
-            s2.tree.styles[&DomElement::new(&doc, card_el).unwrap()].color,
+            s2.style_for(DomElement::new(&doc, card_el).unwrap()).unwrap().color,
             aero_style::Rgba::new(255, 0, 0, 255)
         );
     }
