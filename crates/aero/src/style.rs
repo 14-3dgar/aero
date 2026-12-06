@@ -883,10 +883,20 @@ impl<'a> Snapshot<'a> {
                 if !anchor.selector.matches(element, &cx) {
                     continue;
                 }
-                let now = DomElement::new(doc, node_id)
-                    .is_some_and(|dom_el| anchor.has_selector.matches(dom_el, &cx));
                 let key = (node_id, a as u32);
-                if prior_has_cache.get(&key) == Some(&now) {
+                let prev = prior_has_cache.get(&key).copied();
+                // When the predicate was `false` on the prior cascade, no node
+                // inside any skipped (unchanged) subtree matched it then or now,
+                // so evaluating on `SnapElement` (which contains all touched
+                // nodes, their ancestors, and their siblings) is exact and
+                // avoids walking the full DOM.
+                let now = if prev == Some(false) {
+                    anchor.has_selector.matches(element, &cx)
+                } else {
+                    DomElement::new(doc, node_id)
+                        .is_some_and(|dom_el| anchor.has_selector.matches(dom_el, &cx))
+                };
+                if prev == Some(now) {
                     continue;
                 }
                 has_updates.push((key, now));
