@@ -585,8 +585,9 @@ pub(super) fn computed_cursor(realm: usize, node: NodeId) -> Option<String> {
             .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
         let view = Rc::clone(&entry.view);
         let view = view.borrow();
-        let styles = entry.observations.styles(&document, &view, entry.epoch)?;
-        Ok(styles.resolved(node, "", "cursor"))
+        entry
+            .observations
+            .cursor_of(&document, &view, entry.epoch, node)
     })
     .ok()
 }
@@ -2223,16 +2224,26 @@ impl Agent {
                 };
                 let (x, y) = (point(0)? as f32, point(1)? as f32);
                 let scroll = self.entry(realm)?.view.borrow().inputs.scroll_y;
-                let caret = self.observe(realm, |document, snapshot| {
+                let caret = {
+                    let entry = self.entry_mut(realm)?;
+                    let document = Rc::clone(&entry.document);
+                    let document = document
+                        .try_borrow()
+                        .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+                    let view = Rc::clone(&entry.view);
+                    let view = view.borrow();
+                    let snapshot = entry
+                        .observations
+                        .get_reuse_interaction(&document, &view, entry.epoch)?;
                     crate::render::selection::caret_at(
-                        snapshot.display_list(document),
-                        document,
+                        snapshot.display_list(&document),
+                        &document,
                         x,
                         y,
                         scroll,
                         &document.scroll_offsets,
                     )
-                })?;
+                };
                 return Ok(match caret {
                     Some((node, offset)) => json!([self.id(node), offset]),
                     None => Json::Null,

@@ -43,6 +43,15 @@ impl Key {
             view: view.generation,
         }
     }
+
+    /// True when everything except pointer/focus interaction state matches.
+    fn same_geometry(&self, other: &Self) -> bool {
+        self.document == other.document
+            && self.version == other.version
+            && self.defined == other.defined
+            && self.epoch == other.epoch
+            && self.view == other.view
+    }
 }
 
 #[derive(Default)]
@@ -166,6 +175,64 @@ impl ObservationCache {
         Ok(self.snapshot.as_ref().expect("matching observation"))
     }
 
+    /// Like [`Self::get`], but reuses the existing snapshot when only
+    /// `:hover`/`:active`/`:focus` interaction state changed (no DOM, viewport
+    /// or resource changes). Used for pointer-down caret placement against the
+    /// already-painted frame the user clicked.
+    pub fn get_reuse_interaction(
+        &mut self,
+        document: &Document,
+        view: &ViewState,
+        epoch: u64,
+    ) -> anyhow::Result<&Snapshot> {
+        let key = Key::new(document, view, epoch);
+        if self.snapshot.is_some() && self.key.is_some_and(|k| k.same_geometry(&key)) {
+            return Ok(self.snapshot.as_ref().expect("checked"));
+        }
+        self.get(document, view, epoch)
+    }
+
+    /// Computed `cursor` keyword for `node`, never forcing a full layout (even
+    /// on `@container` pages) and avoiding building a full `StyleMap` when
+    /// `prepare_styles` runs.
+    pub fn cursor_of(
+        &mut self,
+        document: &Document,
+        view: &ViewState,
+        epoch: u64,
+        node: NodeId,
+    ) -> anyhow::Result<String> {
+        let key = Key::new(document, view, epoch);
+        if self.key == Some(key)
+            && let Some(snapshot) = self.snapshot.as_ref()
+        {
+            return Ok(Styles(snapshot.style_lookup()).resolved(node, "", "cursor"));
+        }
+        if let Some((k, styles)) = self.styles.as_ref()
+            && *k == key
+        {
+            return Ok(Styles(StyleLookup::Map(styles)).resolved(node, "", "cursor"));
+        }
+        let inputs = &view.inputs;
+        let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
+        let styled = protocol::prepare_styles(
+            document,
+            inputs.width,
+            inputs.height,
+            view.resource_url(),
+            &inputs.resources,
+            previous,
+        )?;
+        let style = styled.as_ref().and_then(|styled| {
+            let elem = crate::style::DomElement::new(document, node)?;
+            styled.tree.styles.get(&elem)
+        });
+        Ok(match style {
+            Some(style) => super::computed_style::value(style, None, LonghandId::Cursor),
+            None => String::new(),
+        })
+    }
+
     fn snapshot(&mut self, document: &Document, view: &ViewState, key: Key) -> anyhow::Result<()> {
         if self.key != Some(key) {
             // A failed observation must not poison a previously valid entry.
@@ -203,10 +270,12 @@ impl ObservationCache {
             // The previous key's snapshot served only style reads.
             self.mixed = false;
         }
+        let interaction_only =
+            self.snapshot.is_some() && self.key.is_some_and(|k| k.same_geometry(&key));
         if self.key != Some(key)
             && !current
             && !self.mixed
-            && self.container_rules != Some(document.root)
+            && (self.container_rules != Some(document.root) || interaction_only)
         {
             let inputs = &view.inputs;
             let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
