@@ -183,9 +183,11 @@
     // Live groups are back first: a handle listed in a dead group whose
     // wrapper lives on (in another group) must keep naming its node, or the
     // next node given the handle would get that wrapper.
+    const toRelease = [];
     for (const handles of dead) {
-      for (const handle of handles) if (wrappers[handle] === undefined) N.releaseHandle(handle);
+      for (const handle of handles) if (wrappers[handle] === undefined) toRelease.push(handle);
     }
+    if (toRelease.length > 0) N.releaseHandles(toRelease);
   };
   N.loopInit((kind, id, argument) => {
     if (kind === -1) { sweep(); return; }

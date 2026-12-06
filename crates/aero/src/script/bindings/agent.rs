@@ -1,6 +1,7 @@
 //! Realm-scoped natives: the agent's realm tree, cross-realm adoption
 //! bookkeeping and media queries against the realm's viewport.
 use super::{HandleList, native, set_adopted_pending};
+use mozjs::rooted;
 
 native!(parent_realm, false, realm, |ctx| Ok(ctx
     .agent
@@ -22,6 +23,54 @@ native!(release_handle, false, realm, |ctx| {
     ctx.agent.release_handle(handle as u32);
     Ok(())
 });
+// `releaseHandles(handles)`: batch release of collected handles in one FFI call.
+pub(super) unsafe extern "C" fn release_handles(
+    raw: *mut mozjs::context::RawJSContext,
+    argc: u32,
+    vp: *mut mozjs::jsapi::Value,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let Some(raw) = std::ptr::NonNull::new(raw) else {
+            return false;
+        };
+        let mut cx = mozjs::context::JSContext::from_ptr(raw);
+        let args = mozjs::jsapi::CallArgs::from_vp(vp, argc);
+        let value = args.get(0).get();
+        if !value.is_object() {
+            args.rval().set(mozjs::jsval::UndefinedValue());
+            return true;
+        }
+        mozjs::rooted!(&in(&mut cx) let array = value.to_object());
+        let mut len = 0u32;
+        if !mozjs::jsapi::JS::GetArrayLength(raw.as_ptr(), array.handle().into(), &mut len) {
+            return false;
+        }
+        let mut handles = Vec::with_capacity(len as usize);
+        mozjs::rooted!(&in(&mut cx) let mut elem = mozjs::jsval::UndefinedValue());
+        for i in 0..len {
+            if !mozjs::jsapi::JS_GetElement(
+                raw.as_ptr(),
+                array.handle().into(),
+                i,
+                elem.handle_mut().into(),
+            ) {
+                return false;
+            }
+            if elem.get().is_int32() {
+                handles.push(elem.get().to_int32() as u32);
+            }
+        }
+        let _ = crate::script::host::with_agent(|agent| {
+            for handle in handles {
+                agent.release_handle(handle);
+            }
+            Ok(())
+        });
+        args.rval().set(mozjs::jsval::UndefinedValue());
+        true
+    }))
+    .unwrap_or_else(crate::script::host::native_panicked)
+}
 // `takeDiscarded()`: handles of nodes of discarded documents; the kernel
 // drops their wrappers.
 native!(take_discarded, false, realm, |ctx| Ok(HandleList(

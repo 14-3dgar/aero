@@ -573,6 +573,46 @@ unsafe fn throw(cx: &mut JSContext, error: &anyhow::Error, pending: bool) -> boo
     }
 }
 
+/// Fast path for read-only node-scoped natives that return a primitive `Value`
+/// (Int32, Bool, Null): avoids `try_borrow_mut`, `live_len`, and `Ret` boxing.
+pub(super) unsafe fn run_node_read(
+    raw: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+    op: impl FnOnce(&mut Agent, &Document, NodeId) -> anyhow::Result<Value>,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let Some(raw) = NonNull::new(raw) else {
+            return false;
+        };
+        let args = CallArgs::from_vp(vp, argc);
+        let outcome = with_agent(|agent| {
+            let value = args.get(0).get();
+            anyhow::ensure!(value.is_int32(), "expected node argument");
+            let handle = u32::try_from(value.to_int32())
+                .map_err(|_| anyhow::anyhow!("invalid node handle"))?;
+            let node = agent.node(handle)?;
+            let doc_idx = agent.doc_index(node)?;
+            let shared = Rc::clone(&agent.entry(doc_idx)?.document);
+            let document = shared
+                .try_borrow()
+                .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+            op(agent, &document, node)
+        });
+        match outcome {
+            Ok(val) => {
+                args.rval().set(val);
+                true
+            }
+            Err(error) => {
+                let mut cx = JSContext::from_ptr(raw);
+                throw(&mut cx, &error, false)
+            }
+        }
+    }))
+    .unwrap_or_else(crate::script::host::native_panicked)
+}
+
 /// Runs one native operation: borrow the host and document, convert the
 /// result, release every borrow, store the return value and, for mutating
 /// operations, run the shared post-mutation bookkeeping (observer flush,
@@ -610,10 +650,12 @@ unsafe fn run<R: IntoRet>(
                     let mut document = shared
                         .try_borrow_mut()
                         .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
-                    anyhow::ensure!(
-                        document.live_len() <= agent.limits.max_nodes,
-                        "DOM node budget exceeded"
-                    );
+                    if mutating {
+                        anyhow::ensure!(
+                            document.live_len() <= agent.limits.max_nodes,
+                            "DOM node budget exceeded"
+                        );
+                    }
                     let mut ctx = Ctx {
                         cx: &cx,
                         args: &args,
@@ -893,6 +935,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"workerClosed", Some(agent::worker_closed), 0),
     (c"sweepGroups", Some(agent::sweep_groups), 0),
     (c"releaseHandle", Some(agent::release_handle), 1),
+    (c"releaseHandles", Some(agent::release_handles), 1),
     (c"sweepCollect", Some(sweep_collect), 0),
     (c"frameLoadQueued", Some(agent::frame_load_queued), 1),
     (c"createRealm", Some(super::realm::create_realm), 1),

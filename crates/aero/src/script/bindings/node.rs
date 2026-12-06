@@ -94,6 +94,13 @@ fn kind_info(key: &KindKey) -> NodeInfo {
 pub(in crate::script) struct Kinds {
     keys: Vec<KindKey>,
     ids: aero_style::FxHashMap<KindKey, i32>,
+    /// Fast path for non-template HTML elements (avoids `QualName` clone).
+    html_ids: aero_style::FxHashMap<html5ever::LocalName, i32>,
+    text_id: Option<i32>,
+    comment_id: Option<i32>,
+    document_id: Option<i32>,
+    fragment_id: Option<i32>,
+    shadow_id: Option<i32>,
 }
 impl Kinds {
     fn id(&mut self, key: KindKey) -> i32 {
@@ -104,6 +111,68 @@ impl Kinds {
         self.keys.push(key.clone());
         self.ids.insert(key, id);
         id
+    }
+
+    fn id_for(&mut self, document: &Document, node: NodeId) -> i32 {
+        match &document.node(node).kind {
+            NodeKind::Element(e) if e.name.ns == html5ever::ns!(html) && e.template.is_none() => {
+                if let Some(&id) = self.html_ids.get(&e.name.local) {
+                    return id;
+                }
+                let id = self.id(KindKey::Element(e.name.clone(), false));
+                self.html_ids.insert(e.name.local.clone(), id);
+                id
+            }
+            NodeKind::Text(_) => match self.text_id {
+                Some(id) => id,
+                None => {
+                    let id = self.id(KindKey::Other(3, None, 0));
+                    self.text_id = Some(id);
+                    id
+                }
+            },
+            NodeKind::Comment(_) => match self.comment_id {
+                Some(id) => id,
+                None => {
+                    let id = self.id(KindKey::Other(8, None, 0));
+                    self.comment_id = Some(id);
+                    id
+                }
+            },
+            NodeKind::Document => match self.document_id {
+                Some(id) => id,
+                None => {
+                    let id = self.id(KindKey::Other(9, None, 0));
+                    self.document_id = Some(id);
+                    id
+                }
+            },
+            NodeKind::Fragment => {
+                if document.shadow_data(node).is_some() {
+                    match self.shadow_id {
+                        Some(id) => id,
+                        None => {
+                            let id = self.id(KindKey::Other(11, None, SHADOW));
+                            self.shadow_id = Some(id);
+                            id
+                        }
+                    }
+                } else {
+                    match self.fragment_id {
+                        Some(id) => id,
+                        None => {
+                            let id = self.id(KindKey::Other(11, None, 0));
+                            self.fragment_id = Some(id);
+                            id
+                        }
+                    }
+                }
+            }
+            _ => {
+                let key = kind_key(document, node);
+                self.id(key)
+            }
+        }
     }
 }
 
@@ -438,13 +507,39 @@ impl Agent {
     }
 }
 
+macro_rules! fast_node_opt {
+    ($name:ident, |$doc:ident, $node:ident| $body:expr) => {
+        pub(super) unsafe extern "C" fn $name(
+            raw: *mut mozjs::context::RawJSContext,
+            argc: u32,
+            vp: *mut mozjs::jsapi::Value,
+        ) -> bool {
+            unsafe {
+                super::run_node_read(raw, argc, vp, |agent, $doc, $node| {
+                    Ok(match $body {
+                        Some(n) => mozjs::jsval::Int32Value(agent.id(n) as i32),
+                        None => mozjs::jsval::NullValue(),
+                    })
+                })
+            }
+        }
+    };
+}
+
 // The kind code also names the realm of the node's arena (`Agent::kind_code`).
-native!(node_kind, false, |ctx| {
-    let node = ctx.node(0)?;
-    let key = kind_key(ctx.document, node);
-    let kind = ctx.agent.kinds.id(key);
-    ctx.agent.kind_code(kind, node)
-});
+pub(super) unsafe extern "C" fn node_kind(
+    raw: *mut mozjs::context::RawJSContext,
+    argc: u32,
+    vp: *mut mozjs::jsapi::Value,
+) -> bool {
+    unsafe {
+        super::run_node_read(raw, argc, vp, |agent, document, node| {
+            let kind = agent.kinds.id_for(document, node);
+            let code = agent.kind_code(kind, node)?;
+            Ok(mozjs::jsval::Int32Value(code))
+        })
+    }
+}
 native!(kind, false, realm, |ctx| {
     let value = ctx.int(0)?;
     let key = usize::try_from(value)
@@ -476,45 +571,26 @@ native!(event_path, false, |ctx| {
     }
     Ok(super::HandleList(out))
 });
-native!(parent, false, |ctx| {
-    let node = ctx.node(0)?;
-    Ok(ctx.document.node(node).parent)
+fast_node_opt!(parent, |doc, node| doc.node(node).parent);
+fast_node_opt!(first, |doc, node| doc.node(node).first_child);
+fast_node_opt!(last, |doc, node| doc.node(node).last_child);
+fast_node_opt!(next, |doc, node| doc.node(node).next_sibling);
+fast_node_opt!(previous, |doc, node| doc.node(node).previous_sibling);
+fast_node_opt!(first_element, |doc, node| {
+    let start = doc.node(node).first_child;
+    element_sibling(doc, start, |n| n.next_sibling)
 });
-native!(first, false, |ctx| {
-    let node = ctx.node(0)?;
-    Ok(ctx.document.node(node).first_child)
+fast_node_opt!(last_element, |doc, node| {
+    let start = doc.node(node).last_child;
+    element_sibling(doc, start, |n| n.previous_sibling)
 });
-native!(last, false, |ctx| {
-    let node = ctx.node(0)?;
-    Ok(ctx.document.node(node).last_child)
+fast_node_opt!(next_element, |doc, node| {
+    let start = doc.node(node).next_sibling;
+    element_sibling(doc, start, |n| n.next_sibling)
 });
-native!(next, false, |ctx| {
-    let node = ctx.node(0)?;
-    Ok(ctx.document.node(node).next_sibling)
-});
-native!(previous, false, |ctx| {
-    let node = ctx.node(0)?;
-    Ok(ctx.document.node(node).previous_sibling)
-});
-native!(first_element, false, |ctx| {
-    let node = ctx.node(0)?;
-    let start = ctx.document.node(node).first_child;
-    Ok(element_sibling(ctx.document, start, |n| n.next_sibling))
-});
-native!(last_element, false, |ctx| {
-    let node = ctx.node(0)?;
-    let start = ctx.document.node(node).last_child;
-    Ok(element_sibling(ctx.document, start, |n| n.previous_sibling))
-});
-native!(next_element, false, |ctx| {
-    let node = ctx.node(0)?;
-    let start = ctx.document.node(node).next_sibling;
-    Ok(element_sibling(ctx.document, start, |n| n.next_sibling))
-});
-native!(previous_element, false, |ctx| {
-    let node = ctx.node(0)?;
-    let start = ctx.document.node(node).previous_sibling;
-    Ok(element_sibling(ctx.document, start, |n| n.previous_sibling))
+fast_node_opt!(previous_element, |doc, node| {
+    let start = doc.node(node).previous_sibling;
+    element_sibling(doc, start, |n| n.previous_sibling)
 });
 native!(child_element_count, false, |ctx| {
     let node = ctx.node(0)?;
@@ -525,16 +601,32 @@ native!(child_element_count, false, |ctx| {
         .count();
     Ok(i32::try_from(count).unwrap_or(i32::MAX))
 });
-native!(has_child_nodes, false, |ctx| {
-    let node = ctx.node(0)?;
-    Ok(ctx.document.node(node).first_child.is_some())
-});
+pub(super) unsafe extern "C" fn has_child_nodes(
+    raw: *mut mozjs::context::RawJSContext,
+    argc: u32,
+    vp: *mut mozjs::jsapi::Value,
+) -> bool {
+    unsafe {
+        super::run_node_read(raw, argc, vp, |_agent, doc, node| {
+            Ok(mozjs::jsval::BooleanValue(
+                doc.node(node).first_child.is_some(),
+            ))
+        })
+    }
+}
 // Live collections cache their member snapshot until this value (of the
 // node's arena) changes.
-native!(version, false, |ctx| {
-    ctx.node(0)?;
-    Ok(ctx.document.version() as i32)
-});
+pub(super) unsafe extern "C" fn version(
+    raw: *mut mozjs::context::RawJSContext,
+    argc: u32,
+    vp: *mut mozjs::jsapi::Value,
+) -> bool {
+    unsafe {
+        super::run_node_read(raw, argc, vp, |_agent, doc, _node| {
+            Ok(mozjs::jsval::Int32Value(doc.version() as i32))
+        })
+    }
+}
 native!(child_nodes, false, |ctx| {
     let node = ctx.node(0)?;
     Ok(ctx.document.children(node).collect::<Vec<_>>())
