@@ -127,6 +127,10 @@ pub(super) struct ViewState {
     /// Subresources a child frame document's last paint lacked: the browser
     /// fetches them for the top-level view, which passes them on.
     pub requested: Vec<String>,
+    /// Cached `image_load` results keyed by `(node, node_touched, parent_touched)`,
+    /// invalidated when `(resource_generation, sheet_epoch, viewport_width)` changes.
+    image_load_key: (u64, u64, u32),
+    image_loads: aero_style::FxHashMap<(crate::dom::NodeId, u64, u64), crate::render::ImageLoad>,
 }
 
 impl ViewState {
@@ -147,7 +151,50 @@ impl ViewState {
             rendering: false,
             link_events: std::collections::HashMap::new(),
             requested: Vec::new(),
+            image_load_key: (u64::MAX, u64::MAX, u32::MAX),
+            image_loads: Default::default(),
         })
+    }
+
+    pub fn image_load(
+        &mut self,
+        document: &crate::dom::Document,
+        node: crate::dom::NodeId,
+    ) -> crate::render::ImageLoad {
+        let env_key = (
+            self.resource_generation,
+            document.sheet_epoch(),
+            self.inputs.width,
+        );
+        if self.image_load_key != env_key {
+            self.image_loads.clear();
+            self.image_load_key = env_key;
+        }
+        let parent_touched = document
+            .get(node)
+            .and_then(|n| n.parent)
+            .map_or(0, |p| document.touched(p));
+        let key = (node, document.touched(node), parent_touched);
+        if let Some(cached) = self.image_loads.get(&key) {
+            return cached.clone();
+        }
+        let url = self
+            .inputs
+            .url
+            .as_deref()
+            .or(self.fallback_base.as_deref());
+        let load = crate::render::image_load(
+            document,
+            node,
+            &self.inputs.resources,
+            url,
+            self.inputs.width as f32,
+        );
+        if self.image_loads.len() > 2048 {
+            self.image_loads.clear();
+        }
+        self.image_loads.insert(key, load.clone());
+        load
     }
 
     /// Whether painting waits for parser-inserted stylesheets still loading

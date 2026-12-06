@@ -1495,15 +1495,8 @@ impl Agent {
         node: NodeId,
     ) -> anyhow::Result<crate::render::ImageLoad> {
         let entry = self.entry_mut(index)?;
-        let view = entry.view.borrow();
-        let url = view.inputs.url.as_deref().or(view.fallback_base.as_deref());
-        Ok(crate::render::image_load(
-            document,
-            node,
-            &view.inputs.resources,
-            url,
-            view.inputs.width as f32,
-        ))
+        let mut view = entry.view.borrow_mut();
+        Ok(view.image_load(document, node))
     }
     /// The scroll position `(scrollLeft, scrollTop)` of an element of realm
     /// `index`'s document, within its current scroll range.

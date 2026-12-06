@@ -587,6 +587,7 @@ fn load_document_images_with_missing(
 /// How an `<img>`'s load stands, for script (`complete`, `naturalWidth`, load
 /// and error events).
 #[derive(Debug, PartialEq)]
+#[derive(Clone)]
 pub enum ImageLoad {
     /// No source to load.
     None,
@@ -634,15 +635,17 @@ pub fn image_load(
     let Some(url) = resolved else {
         return ImageLoad::Broken(src);
     };
-    let bytes = if url.scheme() == "data" {
-        crate::subresource::decode_data_url(url.as_str())
+    let owned;
+    let bytes: Option<&[u8]> = if url.scheme() == "data" {
+        owned = crate::subresource::decode_data_url(url.as_str());
+        owned.as_deref()
     } else {
         match resources.iter().find(|r| r.url == url.as_str()) {
             None => return ImageLoad::Pending(url.into()),
-            Some(resource) => resource.bytes.clone(),
+            Some(resource) => resource.bytes.as_deref(),
         }
     };
-    match bytes.as_deref().and_then(natural_size) {
+    match bytes.and_then(natural_size) {
         Some((width, height)) => ImageLoad::Loaded(url.into(), width, height),
         None => ImageLoad::Broken(url.into()),
     }
