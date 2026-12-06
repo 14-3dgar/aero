@@ -113,6 +113,9 @@ impl Document {
         }
     }
     pub(crate) fn slot_children_changed(&mut self, parent: NodeId, changed: NodeId) {
+        if !self.has_shadow_trees() {
+            return;
+        }
         if let Some(root) = self.shadow_root(parent) {
             self.refresh_slot_root(root);
         }
@@ -126,6 +129,30 @@ impl Document {
             // Non-slot subtrees cannot change which slots receive host children.
             // Fallback changes still signal directly, even with no assignment.
             let mut pending = vec![changed];
+            while let Some(node) = pending.pop() {
+                if self.is_slot(node) {
+                    self.refresh_slot_root(root);
+                    break;
+                }
+                pending.extend(self.children(node));
+            }
+        }
+    }
+    pub(crate) fn slot_children_changed_batch(&mut self, parent: NodeId, changed: &[NodeId]) {
+        if !self.has_shadow_trees() || changed.is_empty() {
+            return;
+        }
+        if let Some(root) = self.shadow_root(parent) {
+            self.refresh_slot_root(root);
+        }
+        if let Some(root) = self
+            .tree_root(parent)
+            .filter(|root| self.shadow_data(*root).is_some())
+        {
+            if self.is_slot(parent) && self.assigned_nodes(parent, false).is_empty() {
+                self.signal_slot(parent);
+            }
+            let mut pending: Vec<NodeId> = changed.to_vec();
             while let Some(node) = pending.pop() {
                 if self.is_slot(node) {
                     self.refresh_slot_root(root);

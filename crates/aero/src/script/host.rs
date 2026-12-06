@@ -1973,6 +1973,24 @@ impl Agent {
             .saturating_sub(self.mutation_bytes);
         anyhow::ensure!(text.len() <= remaining, "DOM mutation byte budget exceeded");
         let budget = self.node_budget(document);
+        if let MarkupChange::Children(target) = change
+            && let Some((plan, bytes)) = super::tree::try_fast_fragment_plan(
+                document,
+                context,
+                text,
+                body_context,
+                remaining - text.len(),
+                budget,
+            )?
+        {
+            self.mutation_bytes += bytes + text.len();
+            self.revision = self.revision.saturating_add(1);
+            document
+                .replace_children_with_plan(target, plan)
+                .map_err(anyhow::Error::msg)?;
+            self.pending_scripts.push(target);
+            return Ok(());
+        }
         let (fragment, bytes) = super::tree::parse_fragment_into(
             document,
             context,

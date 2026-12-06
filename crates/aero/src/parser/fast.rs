@@ -412,6 +412,7 @@ impl<'t> Builder<'t> {
     /// Attributes up to and including the tag's `>`; whether it ended in `/>`.
     fn attributes(&mut self) -> Option<(Vec<Attribute>, bool)> {
         let mut attrs: Vec<Attribute> = Vec::new();
+        let mut after_quoted = false;
         loop {
             let bytes = self.text.as_bytes();
             let mut i = self.pos;
@@ -434,9 +435,12 @@ impl<'t> Builder<'t> {
                     self.pos = i + 2;
                     return Some((attrs, true));
                 }
-                _ if !had_space => return None,
+                // HTML5 "after attribute value (quoted)" state reconsumes a
+                // missing-whitespace attribute start directly.
+                _ if !had_space && !after_quoted => return None,
                 _ => {}
             }
+            after_quoted = false;
             let name_start = i;
             while i < bytes.len()
                 && (bytes[i].is_ascii_alphanumeric()
@@ -486,6 +490,7 @@ impl<'t> Builder<'t> {
                                 None => StrTendril::from_slice(&self.text[run..end]),
                             };
                             i = end + 1;
+                            after_quoted = true;
                             break;
                         }
                     }

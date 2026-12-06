@@ -887,8 +887,8 @@ impl Document {
     /// its new group) and of options (a selected one deselects the others in
     /// a drop-down box), and a select whose options changed runs the
     /// selectedness setting algorithm again. Only documents that ever
-    /// created an input or option walk the inserted subtree.
-    pub(crate) fn form_tree_changed(&mut self, parent: NodeId, child: NodeId, inserted: bool) {
+    /// Clears `<select>` unselectedness when children of `parent` change.
+    pub(crate) fn clear_select_unselected(&mut self, parent: NodeId) {
         if !self.form_controls {
             return;
         }
@@ -904,6 +904,25 @@ impl Document {
         if let Some(select) = select {
             self.clear_unselected(select);
         }
+    }
+
+    /// Runs the radio/option insertion steps for a single newly inserted
+    /// `<input>` or `<option>` element.
+    pub(crate) fn form_control_inserted(&mut self, node: NodeId, is_input: bool) {
+        if is_input {
+            self.uncheck_radio_group(node);
+        } else if self.stored_selectedness(node) {
+            self.option_selectedness_changed(node);
+        }
+    }
+
+    /// Form tree-change steps: `<select>` unselectedness, and for documents that
+    /// created an input or option walk the inserted subtree.
+    pub(crate) fn form_tree_changed(&mut self, parent: NodeId, child: NodeId, inserted: bool) {
+        if !self.form_controls {
+            return;
+        }
+        self.clear_select_unselected(parent);
         if !inserted || !matches!(self.node(child).kind, NodeKind::Element(_)) {
             return;
         }

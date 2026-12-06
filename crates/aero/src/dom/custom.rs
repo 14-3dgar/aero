@@ -9,7 +9,7 @@
 //! for elements of the arena's own document (`root`): documents made by
 //! script have no custom element registry.
 //! Reference: https://html.spec.whatwg.org/#custom-element-reactions.
-use super::{Document, Node, NodeId, NodeKind};
+use super::{Document, NodeId, NodeKind};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -198,17 +198,12 @@ impl Document {
             .extend(candidates.into_iter().map(Reaction::Created));
     }
 
-    /// Whether `node`'s shadow-including root is some template's contents
-    /// (no reverse link exists, so the arena is scanned; disconnected
-    /// fragment parsing with defined names is rare).
-    fn in_template_contents(&self, node: NodeId) -> bool {
+    /// Whether `node`'s shadow-including root is some template's contents.
+    pub(super) fn in_template_contents(&self, node: NodeId) -> bool {
         let Some(top) = self.shadow_including_root(node) else {
             return false;
         };
-        matches!(self.node(top).kind, NodeKind::Fragment)
-            && self.slots.iter().any(|slot| {
-                matches!(&slot.node, Some(Node { kind: NodeKind::Element(e), .. }) if e.template == Some(top))
-            })
+        matches!(self.node(top).kind, NodeKind::Fragment) && self.template_contents.contains(&top)
     }
 
     /// Whether tree changes under the arena's document must be recorded.

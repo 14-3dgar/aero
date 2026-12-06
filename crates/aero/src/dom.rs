@@ -110,10 +110,6 @@ struct Slot {
     node: Option<Node>,
     /// `Document::version` right after the node was last mutably accessed.
     touched: u64,
-    /// `Document::version` right after the node's own attributes/text/`:empty`
-    /// state changed (not bumped on child-list appends/removals that preserve
-    /// `:empty`).
-    self_touched: u64,
     /// The render generation (`Document::begin_render`) of the latest
     /// mutable access to the node or a descendant (shadow trees count for
     /// their host): a subtree whose stamp is no newer than a render's is
@@ -128,6 +124,11 @@ const SUMMARY_BLOCK: usize = 64;
 pub struct Document {
     id: u64,
     slots: Vec<Slot>,
+    /// Parallel to `slots`: `Document::version` right after the slot's own
+    /// attributes/text/`:empty` state changed (not bumped on child-list
+    /// appends/removals that preserve `:empty`). Kept out of `Slot` so `Slot`
+    /// stays ≤ 192 bytes.
+    self_touched: Vec<u64>,
     /// Bumped on every mutable node access (tree links, attributes, data), so
     /// an unchanged value proves cached tree reads are still current.
     version: u64,
@@ -834,9 +835,21 @@ impl Document {
                     let _ = self.detach_with_observers(orphan, false);
                 }
             }
+            let mut dirty_blocks: Vec<usize> = Vec::new();
             for &id in &nodes {
-                self.free_node(id);
+                if let Some(block) = self.free_node_deferred_summary(id)
+                    && dirty_blocks.last() != Some(&block)
+                {
+                    dirty_blocks.push(block);
+                }
                 freed += 1;
+            }
+            if !dirty_blocks.is_empty() {
+                dirty_blocks.sort_unstable();
+                dirty_blocks.dedup();
+                for block in dirty_blocks {
+                    self.recompute_summary_block(block);
+                }
             }
         }
         freed
@@ -916,7 +929,7 @@ impl Document {
     }
 
     #[cfg_attr(not(feature = "script"), allow(dead_code))]
-    fn free_node(&mut self, id: NodeId) {
+    fn free_node_deferred_summary(&mut self, id: NodeId) -> Option<usize> {
         let index = id.index as usize;
         let id_value = match self.get(id).map(|n| &n.kind) {
             Some(NodeKind::Element(element)) => element.attr("id").map(str::to_owned),
@@ -925,21 +938,42 @@ impl Document {
         if let Some(value) = id_value {
             self.index_id(id, Some(&value), None);
         }
-        self.owners.remove(&id);
-        self.scroll_offsets.remove(&id);
-        self.template_contents.remove(&id);
+        if !self.owners.is_empty() {
+            self.owners.remove(&id);
+        }
+        if !self.scroll_offsets.is_empty() {
+            self.scroll_offsets.remove(&id);
+        }
+        if !self.template_contents.is_empty() {
+            self.template_contents.remove(&id);
+        }
         self.forget_shadow_state(id);
         #[cfg(feature = "script")]
-        self.disabled_styles.remove(&id);
-        if index < self.summaries.len() {
-            self.set_summary(index, 0);
+        if !self.disabled_styles.is_empty() {
+            self.disabled_styles.remove(&id);
         }
+        let dirty_block = if index < self.summaries.len() {
+            let old = std::mem::replace(&mut self.summaries[index], 0);
+            (old != 0).then_some(index / SUMMARY_BLOCK)
+        } else {
+            None
+        };
         let slot = &mut self.slots[index];
         slot.node = None;
         // A slot whose generations ran out stays empty.
         if let Some(next) = slot.generation.checked_add(1) {
             slot.generation = next;
             self.free.push(id.index);
+        }
+        dirty_block
+    }
+
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    fn recompute_summary_block(&mut self, block: usize) {
+        if block < self.summary_blocks.len() {
+            let start = block * SUMMARY_BLOCK;
+            let end = (start + SUMMARY_BLOCK).min(self.summaries.len());
+            self.summary_blocks[block] = self.summaries[start..end].iter().fold(0, |a, &b| a | b);
         }
     }
 
@@ -1084,6 +1118,7 @@ impl Document {
         let mut doc = Self {
             id,
             slots: Vec::new(),
+            self_touched: Vec::new(),
             version: 0,
             connected_version: 0,
             flat_epoch: 0,
@@ -1209,52 +1244,33 @@ impl Document {
     }
 
     pub fn create(&mut self, kind: NodeKind) -> NodeId {
-        if let NodeKind::Element(element) = &kind
-            && matches!(&*element.name.local, "input" | "option")
-            && element.name.ns == html5ever::ns!(html)
-        {
-            self.form_controls = true;
-        }
-        if let NodeKind::Element(element) = &kind
-            && &*element.name.local == "base"
-            && element.name.ns == html5ever::ns!(html)
-        {
-            self.base_elements = true;
-        }
-        if let NodeKind::Element(element) = &kind
-            && &*element.name.local == "img"
-            && element.name.ns == html5ever::ns!(html)
-        {
-            self.img_elements = true;
-        }
-        if let NodeKind::Element(element) = &kind
-            && matches!(&*element.name.local, "video" | "audio")
-            && element.name.ns == html5ever::ns!(html)
-        {
-            self.media_elements = true;
-        }
-        if let NodeKind::Element(element) = &kind
-            && &*element.name.local == "canvas"
-        {
-            self.canvas_elements = true;
-        }
         #[cfg(feature = "script")]
-        let frame = matches!(&kind, NodeKind::Element(element)
-            if &*element.name.local == "iframe" && element.name.ns == html5ever::ns!(html));
-        let template_content = match &kind {
-            NodeKind::Element(element) => element.template,
-            _ => None,
-        };
+        let mut frame = false;
+        let mut template_content = None;
+        let mut id_value = None;
+        let mut summary = 0u128;
+        if let NodeKind::Element(element) = &kind {
+            if element.name.ns == html5ever::ns!(html) {
+                match &*element.name.local {
+                    "input" | "option" => self.form_controls = true,
+                    "base" => self.base_elements = true,
+                    "img" => self.img_elements = true,
+                    "video" | "audio" => self.media_elements = true,
+                    "canvas" => self.canvas_elements = true,
+                    #[cfg(feature = "script")]
+                    "iframe" => frame = true,
+                    _ => {}
+                }
+            } else if &*element.name.local == "canvas" {
+                self.canvas_elements = true;
+            }
+            template_content = element.template;
+            id_value = element.attr("id").map(Box::<str>::from);
+            summary = attribute_summary(element);
+        }
         let reused = self.free.pop();
         let index =
             reused.unwrap_or_else(|| u32::try_from(self.slots.len()).expect("DOM arena exhausted"));
-        let (id_value, summary) = match &kind {
-            NodeKind::Element(element) => (
-                element.attr("id").map(Box::<str>::from),
-                attribute_summary(element),
-            ),
-            _ => (None, 0),
-        };
         if self.summaries.len() < self.slots.len() {
             self.summaries.resize(self.slots.len(), 0);
         }
@@ -1273,10 +1289,10 @@ impl Document {
                 let render_gen = *self.render_gen.get_mut();
                 let slot = &mut self.slots[index as usize];
                 slot.touched = self.version;
-                slot.self_touched = self.version;
                 slot.desc_gen = render_gen;
                 slot.node = Some(node);
                 let generation = slot.generation;
+                self.self_touched[index as usize] = self.version;
                 self.set_summary(index as usize, summary);
                 generation
             }
@@ -1284,10 +1300,10 @@ impl Document {
                 self.slots.push(Slot {
                     generation: FIRST_GENERATION,
                     touched: self.version,
-                    self_touched: self.version,
                     desc_gen: *self.render_gen.get_mut(),
                     node: Some(node),
                 });
+                self.self_touched.push(self.version);
                 self.summaries.push(0);
                 self.set_summary(self.summaries.len() - 1, summary);
                 FIRST_GENERATION
@@ -1339,7 +1355,7 @@ impl Document {
             .get_mut(index)
             .filter(|s| s.generation == id.generation)?;
         slot.touched = version;
-        slot.self_touched = version;
+        self.self_touched[index] = version;
         // Character data belongs to its parent's state (`:empty`, text runs):
         // stamp the parent too, so readers need not fold over children.
         let (is_sheet, is_image, parent) = match &slot.node {
@@ -1359,7 +1375,7 @@ impl Document {
             && slot.generation == parent.generation
         {
             slot.touched = version;
-            slot.self_touched = version;
+            self.self_touched[parent.index as usize] = version;
             if let Some(Node {
                 kind: NodeKind::Element(e),
                 ..
@@ -1454,10 +1470,11 @@ impl Document {
         if id.document != self.id {
             return u64::MAX;
         }
+        let index = id.index as usize;
         self.slots
-            .get(id.index as usize)
+            .get(index)
             .filter(|s| s.generation == id.generation)
-            .map_or(u64::MAX, |s| s.self_touched)
+            .map_or(u64::MAX, |_| self.self_touched[index])
     }
 
     /// See `flat_epoch`.
@@ -1515,21 +1532,34 @@ impl Document {
         }
     }
 
-    /// Stamps `sheet_epoch`, `image_epoch`, `svg_epoch`, and `id_epoch` if
-    /// `root`'s subtree contains any matching elements or shadow roots.
-    fn bump_subtree_epochs(&mut self, root: NodeId) {
-        let (mut sheet, mut image, mut svg, mut has_id) = self.node_epoch_flags(root);
-        if !(sheet && image && svg && has_id)
+    /// Accumulates `(sheet, image, svg, has_id)` flags over `root`'s subtree.
+    fn collect_subtree_epochs(
+        &self,
+        root: NodeId,
+        sheet: &mut bool,
+        image: &mut bool,
+        svg: &mut bool,
+        has_id: &mut bool,
+    ) {
+        if *sheet && *image && *svg && *has_id {
+            return;
+        }
+        let (s, i, v, h) = self.node_epoch_flags(root);
+        *sheet |= s;
+        *image |= i;
+        *svg |= v;
+        *has_id |= h;
+        if !(*sheet && *image && *svg && *has_id)
             && let Some(first) = self.get(root).and_then(|n| n.first_child)
         {
             let mut stack = vec![first];
             while let Some(id) = stack.pop() {
                 let (s, i, v, h) = self.node_epoch_flags(id);
-                sheet |= s;
-                image |= i;
-                svg |= v;
-                has_id |= h;
-                if sheet && image && svg && has_id {
+                *sheet |= s;
+                *image |= i;
+                *svg |= v;
+                *has_id |= h;
+                if *sheet && *image && *svg && *has_id {
                     break;
                 }
                 if let Some(node) = self.get(id) {
@@ -1542,6 +1572,9 @@ impl Document {
                 }
             }
         }
+    }
+
+    fn apply_epoch_flags(&mut self, sheet: bool, image: bool, svg: bool, has_id: bool) {
         let version = self.version;
         if sheet {
             self.sheet_epoch = version;
@@ -1555,6 +1588,14 @@ impl Document {
         if has_id {
             self.id_epoch = self.id_epoch.wrapping_add(1);
         }
+    }
+
+    /// Stamps `sheet_epoch`, `image_epoch`, `svg_epoch`, and `id_epoch` if
+    /// `root`'s subtree contains any matching elements or shadow roots.
+    fn bump_subtree_epochs(&mut self, root: NodeId) {
+        let (mut sheet, mut image, mut svg, mut has_id) = (false, false, false, false);
+        self.collect_subtree_epochs(root, &mut sheet, &mut image, &mut svg, &mut has_id);
+        self.apply_epoch_flags(sheet, image, svg, has_id);
     }
 
     /// Records a flat-tree or style change that no node access shows.
@@ -1597,7 +1638,7 @@ impl Document {
         {
             slot.touched = version;
             if bump_self {
-                slot.self_touched = version;
+                self.self_touched[id.index as usize] = version;
             }
             if self.shadow_data(id).is_some() {
                 self.sheet_epoch = version;
@@ -1907,6 +1948,59 @@ impl Document {
             self.insert_before(parent, child, before)
         }
     }
+    /// Detaches all direct children of `parent` in a single batch without
+    /// stamping `parent` (caller stamps `parent` once after any replacement).
+    #[cfg(feature = "script")]
+    fn detach_all_children_batch(&mut self, parent: NodeId) -> Vec<NodeId> {
+        let removed: Vec<NodeId> = self.children(parent).collect();
+        if removed.is_empty() {
+            return removed;
+        }
+        let disconnecting = self.records_reactions() && self.is_connected(parent);
+        if self.observers.active() {
+            let ancestors = self.ancestors(parent);
+            for &child in &removed {
+                self.observers.removing(child, &ancestors);
+            }
+        }
+        if !self.disabled_styles.is_empty() {
+            for &child in &removed {
+                self.reset_removed_stylesheets(child);
+            }
+        }
+        self.reset_style_owner(parent);
+        {
+            let p = self.node_link_mut(parent);
+            p.first_child = None;
+            p.last_child = None;
+        }
+        let (mut sheet, mut image, mut svg, mut has_id) = (false, false, false, false);
+        for &child in &removed {
+            let node = self.node_mut(child);
+            node.parent = None;
+            node.previous_sibling = None;
+            node.next_sibling = None;
+            self.detached.push(child);
+            if self.recent_detached.len() < 1024 {
+                self.recent_detached.push((self.version, child));
+            } else {
+                self.recent_detached.clear();
+                self.recent_detached_overflow = self.version;
+            }
+            self.collect_subtree_epochs(child, &mut sheet, &mut image, &mut svg, &mut has_id);
+        }
+        self.apply_epoch_flags(sheet, image, svg, has_id);
+        self.slot_children_changed_batch(parent, &removed);
+        self.clear_select_unselected(parent);
+        self.frames_tree_changed();
+        if disconnecting {
+            for &child in &removed {
+                self.record_tree_reactions(child, false);
+            }
+        }
+        removed
+    }
+
     #[cfg(feature = "script")]
     fn insert_fragment(
         &mut self,
@@ -1916,14 +2010,80 @@ impl Document {
         notify: bool,
     ) -> Result<(), &'static str> {
         let children: Vec<_> = self.children(fragment).collect();
+        if children.is_empty() {
+            return Ok(());
+        }
+        if before.is_some_and(|id| self.get(id).is_none_or(|n| n.parent != Some(parent))) {
+            return Err("reference is not a child");
+        }
         let previous = before.map_or(self.node(parent).last_child, |n| {
             self.node(n).previous_sibling
         });
-        for child in &children {
-            self.detach_with_observers(*child, false)?;
-            self.insert_with_observers(parent, *child, before, false)?;
+        let was_non_empty = self.has_non_comment_child(parent);
+        let frag_was_non_empty = self.has_non_comment_child(fragment);
+
+        // Detach all children from `fragment` in one batch.
+        if self.observers.active() {
+            let ancestors = self.ancestors(fragment);
+            for &child in &children {
+                self.observers.removing(child, &ancestors);
+            }
         }
-        if !children.is_empty() && self.observers.active() {
+        {
+            let f = self.node_link_mut(fragment);
+            f.first_child = None;
+            f.last_child = None;
+        }
+        self.stamp_child_list(fragment, frag_was_non_empty);
+
+        // Splice the doubly-linked child chain directly into `parent`.
+        let first = children[0];
+        let last = children[children.len() - 1];
+        for &child in &children {
+            self.node_mut(child).parent = Some(parent);
+        }
+        self.node_link_mut(first).previous_sibling = previous;
+        self.node_link_mut(last).next_sibling = before;
+        if let Some(prev) = previous {
+            self.node_link_mut(prev).next_sibling = Some(first);
+        } else {
+            self.node_link_mut(parent).first_child = Some(first);
+        }
+        if let Some(next) = before {
+            self.node_link_mut(next).previous_sibling = Some(last);
+        } else {
+            self.node_link_mut(parent).last_child = Some(last);
+        }
+
+        let is_non_empty = self.has_non_comment_child(parent);
+        let bump_self = was_non_empty != is_non_empty || self.shadow_data(parent).is_some();
+        self.stamp_child_list(parent, bump_self);
+
+        let (mut sheet, mut image, mut svg, mut has_id) = (false, false, false, false);
+        for &child in &children {
+            self.collect_subtree_epochs(child, &mut sheet, &mut image, &mut svg, &mut has_id);
+        }
+        self.apply_epoch_flags(sheet, image, svg, has_id);
+        self.slot_children_changed_batch(parent, &children);
+        if !self.owners.is_empty() || matches!(self.node(parent).kind, NodeKind::Document) {
+            for &child in &children {
+                self.adopt_inserted(parent, child);
+            }
+        }
+        if self.form_controls {
+            self.clear_select_unselected(parent);
+            for &child in &children {
+                self.form_tree_changed(parent, child, true);
+            }
+        }
+        self.reset_style_owner(parent);
+        self.frames_tree_changed();
+        if self.records_reactions() && self.is_connected(parent) {
+            for &child in &children {
+                self.record_tree_reactions(child, true);
+            }
+        }
+        if self.observers.active() {
             self.queue_mutation(Mutation::tree(
                 fragment,
                 Vec::new(),
@@ -1943,21 +2103,180 @@ impl Document {
         }
         Ok(())
     }
+
+    /// Replaces all children of `parent` by building a fast-parser `plan`
+    /// directly under `parent` (no temporary fragment, single batch detach &
+    /// single epoch/observer/form pass).
+    #[cfg(feature = "script")]
+    pub(crate) fn replace_children_with_plan(
+        &mut self,
+        parent: NodeId,
+        plan: Vec<(NodeKind, u32)>,
+    ) -> Result<(), &'static str> {
+        let was_non_empty = self.has_non_comment_child(parent);
+        let records = self.records_reactions();
+        let owner = if !self.owners.is_empty() || matches!(self.node(parent).kind, NodeKind::Document) {
+            let o = self.inserted_owner(parent);
+            (o != self.root).then_some(o)
+        } else {
+            None
+        };
+        let record_created = records && owner.is_none() && !self.in_template_contents(parent);
+        let record_connected = records && self.is_connected(parent);
+        let reactions_before_detach = if record_created {
+            self.script_state.reactions.len()
+        } else {
+            0
+        };
+
+        let removed = self.detach_all_children_batch(parent);
+        let observers_active = self.observers.active();
+        let has_shadows = self.has_shadow_trees();
+        let mut top_level = Vec::new();
+        let mut added_non_comment = false;
+
+        if !plan.is_empty() {
+            let mut nodes = Vec::with_capacity(plan.len());
+            let (mut sheet, mut image, mut svg, mut has_id) = (false, false, false, false);
+            let mut form_nodes: Vec<(NodeId, bool)> = Vec::new();
+            let mut created_candidates: Vec<NodeId> = Vec::new();
+
+            for (kind, parent_idx) in plan {
+                let form_check = match &kind {
+                    NodeKind::Element(el) if el.name.ns == html5ever::ns!(html) => {
+                        if el.name.local == html5ever::local_name!("input") {
+                            el.attr("checked").is_some().then_some(true)
+                        } else if el.name.local == html5ever::local_name!("option") {
+                            el.attr("selected").is_some().then_some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let is_custom = if record_created || record_connected {
+                    matches!(&kind, NodeKind::Element(el)
+                        if el.name.ns == html5ever::ns!(html)
+                            && self.script_state.defined.contains(&*el.name.local))
+                } else {
+                    false
+                };
+                let is_non_comment = matches!(kind, NodeKind::Element(_) | NodeKind::Text(_));
+
+                let id = self.create(kind);
+                let target_parent = if parent_idx == u32::MAX {
+                    if observers_active || has_shadows {
+                        top_level.push(id);
+                    }
+                    added_non_comment |= is_non_comment;
+                    parent
+                } else {
+                    nodes[parent_idx as usize]
+                };
+
+                let prev = self.node(target_parent).last_child;
+                {
+                    let n = self.node_link_mut(id);
+                    n.parent = Some(target_parent);
+                    n.previous_sibling = prev;
+                    n.next_sibling = None;
+                }
+                if let Some(prev) = prev {
+                    self.node_link_mut(prev).next_sibling = Some(id);
+                } else {
+                    self.node_link_mut(target_parent).first_child = Some(id);
+                }
+                self.node_link_mut(target_parent).last_child = Some(id);
+
+                if !(sheet && image && svg && has_id) {
+                    let (s, i, v, h) = self.node_epoch_flags(id);
+                    sheet |= s;
+                    image |= i;
+                    svg |= v;
+                    has_id |= h;
+                }
+                if let Some(o) = owner {
+                    self.owners.insert(id, o);
+                }
+                if let Some(is_input) = form_check {
+                    form_nodes.push((id, is_input));
+                }
+                if is_custom {
+                    created_candidates.push(id);
+                }
+                nodes.push(id);
+            }
+
+            let bump_self = was_non_empty != added_non_comment || self.shadow_data(parent).is_some();
+            self.stamp_child_list(parent, bump_self);
+            self.apply_epoch_flags(sheet, image, svg, has_id);
+            if has_shadows {
+                self.slot_children_changed_batch(parent, &top_level);
+            }
+            if self.form_controls {
+                self.clear_select_unselected(parent);
+                for (node, is_input) in form_nodes {
+                    self.form_control_inserted(node, is_input);
+                }
+            }
+            self.reset_style_owner(parent);
+            self.frames_tree_changed();
+
+            if !created_candidates.is_empty() {
+                if record_created {
+                    // Preserve spec order: Created (from parsing) before Disconnected.
+                    let created_iter = created_candidates
+                        .iter()
+                        .copied()
+                        .map(crate::dom::custom::Reaction::Created);
+                    self.script_state
+                        .reactions
+                        .splice(reactions_before_detach..reactions_before_detach, created_iter);
+                }
+                if record_connected {
+                    self.script_state.reactions.extend(
+                        created_candidates
+                            .into_iter()
+                            .map(crate::dom::custom::Reaction::Connected),
+                    );
+                }
+            }
+        } else if !removed.is_empty() {
+            let bump_self = was_non_empty || self.shadow_data(parent).is_some();
+            self.stamp_child_list(parent, bump_self);
+        }
+
+        if observers_active && (!removed.is_empty() || !top_level.is_empty()) {
+            self.queue_mutation(Mutation::tree(parent, top_level, removed, None, None));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "script")]
     pub(crate) fn replace_children_with_fragment(
         &mut self,
         parent: NodeId,
         fragment: Option<NodeId>,
     ) -> Result<(), &'static str> {
-        let removed: Vec<_> = self.children(parent).collect();
+        let was_non_empty = self.has_non_comment_child(parent);
+        let removed = self.detach_all_children_batch(parent);
         let added: Vec<_> = fragment
             .map(|fragment| self.children(fragment).collect())
             .unwrap_or_default();
-        for child in &removed {
-            self.detach_with_observers(*child, false)?;
-        }
         if let Some(fragment) = fragment {
-            self.insert_fragment(parent, fragment, None, false)?;
+            if !added.is_empty() {
+                self.insert_fragment(parent, fragment, None, false)?;
+                // `insert_fragment` compared `was_non_empty` against empty `parent`;
+                // ensure `self_touched` reflects the overall empty transition too.
+                let is_non_empty = self.has_non_comment_child(parent);
+                if was_non_empty != is_non_empty {
+                    self.stamp_child_list(parent, true);
+                }
+            } else if !removed.is_empty() {
+                self.stamp_child_list(parent, was_non_empty || self.shadow_data(parent).is_some());
+            }
+        } else if !removed.is_empty() {
+            self.stamp_child_list(parent, was_non_empty || self.shadow_data(parent).is_some());
         }
         if self.observers.active() && (!removed.is_empty() || !added.is_empty()) {
             self.queue_mutation(Mutation::tree(parent, added, removed, None, None));

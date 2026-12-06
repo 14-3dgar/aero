@@ -325,6 +325,40 @@ fn cloned_kind(mut kind: NodeKind, started: bool) -> NodeKind {
     kind
 }
 
+/// Fast-path fragment parse for `MarkupChange::Children` (innerHTML): returns
+/// `Ok(Some((plan, bytes)))` ready for `Document::replace_children_with_plan`
+/// (with no temporary `DocumentFragment`), or `Ok(None)` when html5ever is
+/// required.
+pub(super) fn try_fast_fragment_plan(
+    document: &Document,
+    context: NodeId,
+    text: &str,
+    body_context: bool,
+    byte_budget: usize,
+    max_nodes: usize,
+) -> Result<Option<(Vec<(NodeKind, u32)>, usize)>> {
+    let Some(mut plan) = crate::parser::fast_fragment_plan(document, context, text, body_context)
+    else {
+        return Ok(None);
+    };
+    if plan.is_empty() {
+        return Ok(Some((plan, 0)));
+    }
+    let bytes = check_budget(
+        plan.iter().map(|(kind, _)| kind),
+        max_nodes.saturating_sub(document.len()),
+        byte_budget,
+    )?;
+    for (kind, _) in &mut plan {
+        if let NodeKind::Element(element) = kind {
+            element.script = element.script.cloned();
+            element.parser_stylesheet = false;
+            element.stylesheet_disabled = false;
+        }
+    }
+    Ok(Some((plan, bytes)))
+}
+
 /// Parses `text` in `context` (innerHTML, outerHTML, insertAdjacentHTML) into a
 /// new fragment of `document`, or `None` if it holds no nodes; also returns the
 /// bytes charged. The same result and budget checks as `parse_fragment_context`
