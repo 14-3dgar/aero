@@ -843,7 +843,18 @@ impl<'a> Snapshot<'a> {
     /// are its inclusive ancestors and their preceding siblings; those that
     /// match an anchor compound restyle themselves and, within the rule's
     /// reach, the elements that match its subject compound.
-    fn mark_has_changes(&mut self, version: u64, anchors: &[HasAnchor], quirks: bool) -> bool {
+    /// Evaluates each matching anchor's `:has(...)` predicate against `doc` and
+    /// compares with `prior_has_cache` so anchors whose truth value did not
+    /// change do not invalidate descendants or bail out of subtree skipping.
+    fn mark_has_changes(
+        &mut self,
+        doc: &Document,
+        version: u64,
+        anchors: &[HasAnchor],
+        quirks: bool,
+        prior_has_cache: &aero_style::FxHashMap<(NodeId, u32), bool>,
+        has_updates: &mut Vec<((NodeId, u32), bool)>,
+    ) -> bool {
         let n = self.nodes.len();
         let cx = aero_style::selector::MatchContext {
             quirks,
@@ -859,10 +870,12 @@ impl<'a> Snapshot<'a> {
                      only_siblings: bool,
                      snap: &Snapshot<'a>,
                      changed: &mut Vec<bool>,
-                     reaches: &mut aero_style::FxHashMap<u32, Vec<u32>>| {
+                     reaches: &mut aero_style::FxHashMap<u32, Vec<u32>>,
+                     has_updates: &mut Vec<((NodeId, u32), bool)>| {
             let Some(element) = snap.element(i as u32) else {
                 return;
             };
+            let node_id = snap.nodes[i].node;
             for (a, anchor) in anchors.iter().enumerate() {
                 if only_siblings && !anchor.looks_at_siblings {
                     continue;
@@ -870,6 +883,13 @@ impl<'a> Snapshot<'a> {
                 if !anchor.selector.matches(element, &cx) {
                     continue;
                 }
+                let now = DomElement::new(doc, node_id)
+                    .is_some_and(|dom_el| anchor.has_selector.matches(dom_el, &cx));
+                let key = (node_id, a as u32);
+                if prior_has_cache.get(&key) == Some(&now) {
+                    continue;
+                }
+                has_updates.push((key, now));
                 changed[i] = true;
                 match anchor.reach {
                     HasReach::Anchor => {}
@@ -894,7 +914,7 @@ impl<'a> Snapshot<'a> {
             let mut a = i as u32;
             while a != NONE && !visited_ancestor[a as usize] {
                 visited_ancestor[a as usize] = true;
-                check(a as usize, false, self, &mut changed, &mut reaches);
+                check(a as usize, false, self, &mut changed, &mut reaches, has_updates);
                 if any_sibling_has {
                     let mut prev = self.nodes[a as usize].prev;
                     while prev != NONE
@@ -902,7 +922,7 @@ impl<'a> Snapshot<'a> {
                         && !visited_sibling[prev as usize]
                     {
                         visited_sibling[prev as usize] = true;
-                        check(prev as usize, true, self, &mut changed, &mut reaches);
+                        check(prev as usize, true, self, &mut changed, &mut reaches, has_updates);
                         prev = self.nodes[prev as usize].prev;
                     }
                 }
@@ -1472,11 +1492,13 @@ fn style_snapshot<'a>(
 }
 
 /// A cascade's styles, the style table (for O(1) lookup & O(dirty) reuse),
-/// whether any styled element uses CSS counters, and the skipped subtree roots.
+/// whether any styled element uses CSS counters, `:has()` predicate cache
+/// updates, and the skipped subtree roots.
 type Restyled<'a> = (
     StyleTree<DomElement<'a>>,
     Option<StyleTable>,
     bool,
+    Vec<((NodeId, u32), bool)>,
     Unchanged,
 );
 
@@ -1700,6 +1722,8 @@ pub(crate) struct StylePrior {
     styles: StyleTable,
     /// True if any element or pseudo-element in `styles` uses CSS counters.
     uses_counters: bool,
+    /// Cached `:has(...)` predicate truth values per `(anchor_node, anchor_idx)`.
+    has_cache: Arc<aero_style::FxHashMap<(NodeId, u32), bool>>,
     /// The query container sizes the styles were computed with, and the
     /// sizes the layout after the cascade measured (the next cascade's).
     container_sizes: Arc<ContainerSizes>,
@@ -1961,11 +1985,19 @@ fn style_snapshot_pass<'a>(
     let siblings = prior.is_some()
         && (stylist.uses_sibling_combinators() || (skip && stylist.uses_has()));
     let mut snap = Snapshot::new(root, scopes, prior, skip, siblings);
+    let mut has_updates = Vec::new();
     if let Some(prior) = prior
         && stylist.uses_has()
         && let Some(anchors) = stylist.has_anchors()
     {
-        let skipped_reached = snap.mark_has_changes(prior.version, &anchors, stylist.quirks_mode);
+        let skipped_reached = snap.mark_has_changes(
+            root.doc,
+            prior.version,
+            &anchors,
+            stylist.quirks_mode,
+            &prior.has_cache,
+            &mut has_updates,
+        );
         if skip && skipped_reached {
             return None;
         }
@@ -2121,7 +2153,7 @@ fn style_snapshot_pass<'a>(
             || tree.pseudo_styles.values().any(|s| pseudo_uses_counters(s));
     }
     let out = snap.dom_tree(root.doc, tree);
-    Some((out, table, uses_counters, unchanged))
+    Some((out, table, uses_counters, has_updates, unchanged))
 }
 
 /// A set of skipped unchanged subtree root elements by arena index.
@@ -2496,19 +2528,20 @@ pub(crate) fn style_document_kept<'a>(
     let prior_cooldown = prior
         .filter(|prior| prior.interaction == doc.interaction)
         .map_or(0, |prior| prior.skip_has_cooldown);
-    let ((tree, table, uses_counters, unchanged), next_cooldown) = style_snapshot_reusing(
-        &mut stylist,
-        root,
-        &scopes,
-        |id| container_sizes.get(&id).copied(),
-        None,
-        prior,
-        &prior
-            .map(|prior| changed_containers(&prior.container_sizes, &container_sizes))
-            .unwrap_or_default(),
-        keep,
-        prior_cooldown,
-    );
+    let ((tree, table, uses_counters, has_updates, unchanged), next_cooldown) =
+        style_snapshot_reusing(
+            &mut stylist,
+            root,
+            &scopes,
+            |id| container_sizes.get(&id).copied(),
+            None,
+            prior,
+            &prior
+                .map(|prior| changed_containers(&prior.container_sizes, &container_sizes))
+                .unwrap_or_default(),
+            keep,
+            prior_cooldown,
+        );
     let font_faces = stylist
         .stylesheets()
         .filter(|(origin, _)| *origin == Origin::Author)
@@ -2517,6 +2550,19 @@ pub(crate) fn style_document_kept<'a>(
     let has_container_rules = stylist
         .stylesheets()
         .any(|(_, sheet)| sheet.has_container_rules());
+    let has_cache = if keep {
+        match (prior, has_updates.is_empty()) {
+            (Some(p), true) => Arc::clone(&p.has_cache),
+            (Some(p), false) => {
+                let mut map = (*p.has_cache).clone();
+                map.extend(has_updates);
+                Arc::new(map)
+            }
+            (None, _) => Arc::new(Default::default()),
+        }
+    } else {
+        Arc::new(Default::default())
+    };
     let kept = if keep {
         table.clone().map(|styles| StylePrior {
             version: doc.version(),
@@ -2535,6 +2581,7 @@ pub(crate) fn style_document_kept<'a>(
             interaction: doc.interaction,
             styles,
             uses_counters,
+            has_cache,
             container_sizes: container_sizes.clone(),
             measured: None,
             skip_has_cooldown: next_cooldown,

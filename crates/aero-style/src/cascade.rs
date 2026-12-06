@@ -1075,10 +1075,11 @@ impl Stylist {
                         return None;
                     }
                     for anchor in one.drain(..) {
-                        match all
-                            .iter_mut()
-                            .find(|a| a.selector == anchor.selector && a.subject == anchor.subject)
-                        {
+                        match all.iter_mut().find(|a| {
+                            a.selector == anchor.selector
+                                && a.subject == anchor.subject
+                                && a.has_selector == anchor.has_selector
+                        }) {
                             Some(known) => known.reach = known.reach.max(anchor.reach),
                             None => all.push(anchor),
                         }

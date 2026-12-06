@@ -216,6 +216,10 @@ pub struct HasAnchor {
     pub selector: Selector,
     pub reach: HasReach,
     pub subject: Selector,
+    /// The `:has(...)` predicate itself (as a single-simple compound selector),
+    /// so incremental cascades can evaluate whether its truth value changed on
+    /// an anchor element instead of invalidating on every descendant mutation.
+    pub has_selector: Selector,
     /// True if the `:has()` argument uses a sibling combinator (`+` or `~`),
     /// so changes to following siblings (not just descendants) can affect it.
     pub looks_at_siblings: bool,
@@ -235,11 +239,17 @@ fn compound_selector(simples: Vec<Simple>) -> Selector {
 }
 
 impl HasAnchor {
-    fn new(simples: Vec<Simple>, reach: HasReach, looks_at_siblings: bool) -> Self {
+    fn new(
+        simples: Vec<Simple>,
+        reach: HasReach,
+        has_selector: Selector,
+        looks_at_siblings: bool,
+    ) -> Self {
         HasAnchor {
             selector: compound_selector(simples),
             reach,
             subject: compound_selector(Vec::new()),
+            has_selector,
             looks_at_siblings,
         }
     }
@@ -331,7 +341,12 @@ impl Selector {
                         let looks_at_siblings = list.iter().any(|(c, _)| {
                             matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling)
                         });
-                        out.push(HasAnchor::new(stripped(), reach, looks_at_siblings));
+                        out.push(HasAnchor::new(
+                            stripped(),
+                            reach,
+                            compound_selector(vec![simple.clone()]),
+                            looks_at_siblings,
+                        ));
                     }
                     Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
                         for inner in list.iter().filter(|s| s.uses_has()) {
@@ -345,7 +360,12 @@ impl Selector {
                                     // matters only where the rest of both match.
                                     let mut simples = stripped();
                                     simples.extend(anchor.simples().iter().cloned());
-                                    HasAnchor::new(simples, reach, anchor.looks_at_siblings)
+                                    HasAnchor::new(
+                                        simples,
+                                        reach,
+                                        anchor.has_selector,
+                                        anchor.looks_at_siblings,
+                                    )
                                 } else {
                                     HasAnchor {
                                         reach: anchor.reach.max(reach),
