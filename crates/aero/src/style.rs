@@ -1924,11 +1924,7 @@ fn style_snapshot_reusing<'a>(
     if skip && prior.is_some() && std::env::var_os("AERO_STYLE_TIMINGS").is_some() {
         eprintln!("style skip pass fell back");
     }
-    let next_cooldown = if skip && prior.is_some() {
-        3
-    } else {
-        skip_has_cooldown.saturating_sub(1)
-    };
+    let next_cooldown = 0;
     let styled = style_snapshot_pass(
         stylist,
         root,

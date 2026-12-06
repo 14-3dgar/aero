@@ -287,7 +287,10 @@ pub(crate) struct KeptLayout {
     /// The cascade's styles (`None` when they may not be reused).
     styles: Option<crate::style::StylePrior>,
     doc_images: Option<render::DocImagesMemo>,
-    css_images: Option<(u64, aero_style::FxHashMap<String, std::sync::Arc<render::ImageData>>)>,
+    css_images: Option<(
+        u64,
+        std::sync::Arc<aero_style::FxHashMap<String, std::sync::Arc<render::ImageData>>>,
+    )>,
     svgs: Option<render::SvgMemo>,
     web_fonts: Option<render::WebFontsMemo>,
     /// (document root, width, height, resource generation, web face generation).

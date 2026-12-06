@@ -172,11 +172,11 @@ const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct ImageCache {
-    by_node: HashMap<NodeId, Arc<ImageData>>,
+    by_node: Arc<HashMap<NodeId, Arc<ImageData>>>,
     /// CSS images keyed by the URL string as it appears in computed styles.
-    by_url: HashMap<String, Arc<ImageData>>,
+    by_url: Arc<HashMap<String, Arc<ImageData>>>,
     /// Inline `<svg>` roots and their rasterizations by used size.
-    svgs: HashMap<NodeId, SvgImage>,
+    svgs: Arc<HashMap<NodeId, SvgImage>>,
     rasterized: std::sync::Mutex<HashMap<(NodeId, u32, u32), Arc<ImageData>>>,
     /// Elements whose image failed to load or decode (they render as broken images).
     pub broken: Vec<NodeId>,
@@ -187,12 +187,12 @@ impl ImageCache {
         self.by_node.get(&node)
     }
 
-    pub(crate) fn seed_urls(&mut self, urls: &HashMap<String, Arc<ImageData>>) {
-        self.by_url.clone_from(urls);
+    pub(crate) fn seed_urls(&mut self, urls: &Arc<HashMap<String, Arc<ImageData>>>) {
+        self.by_url = Arc::clone(urls);
     }
 
-    pub(crate) fn clone_urls(&self) -> HashMap<String, Arc<ImageData>> {
-        self.by_url.clone()
+    pub(crate) fn clone_urls(&self) -> Arc<HashMap<String, Arc<ImageData>>> {
+        Arc::clone(&self.by_url)
     }
 
     pub fn css(&self, url: &str) -> Option<&Arc<ImageData>> {
@@ -280,10 +280,16 @@ fn load_css_images_impl(
             visit(style);
         }
     }
-    let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
-    for (url, image) in urls.into_iter().zip(load_all_cached(&inputs)) {
-        if let Some(image) = image {
-            cache.by_url.insert(url, image);
+    if !urls.is_empty() {
+        let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
+        let decoded = load_all_cached(&inputs);
+        if decoded.iter().any(Option::is_some) {
+            let map = Arc::make_mut(&mut cache.by_url);
+            for (url, image) in urls.into_iter().zip(decoded) {
+                if let Some(image) = image {
+                    map.insert(url, image);
+                }
+            }
         }
     }
 }
@@ -420,7 +426,7 @@ pub(crate) struct DocImagesMemo {
     viewport_width: u32,
     /// Image-bearing nodes whose resolved URL was not yet in `resources`.
     missing: Vec<(NodeId, url::Url)>,
-    by_node: HashMap<NodeId, Arc<ImageData>>,
+    by_node: Arc<HashMap<NodeId, Arc<ImageData>>>,
     broken: Vec<NodeId>,
 }
 
@@ -440,9 +446,11 @@ pub(crate) fn load_document_images_kept(
         && prior.image_epoch == image_epoch
         && prior.viewport_width == width_bits
     {
-        let mut cache = ImageCache::default();
-        cache.by_node.clone_from(&prior.by_node);
-        cache.broken.clone_from(&prior.broken);
+        let mut cache = ImageCache {
+            by_node: Arc::clone(&prior.by_node),
+            broken: prior.broken.clone(),
+            ..ImageCache::default()
+        };
         let mut next_missing: Vec<(NodeId, url::Url)> = Vec::new();
         if !prior.missing.is_empty() {
             let mut uses: Vec<(NodeId, usize)> = Vec::new();
@@ -466,10 +474,11 @@ pub(crate) fn load_document_images_kept(
             if !uses.is_empty() {
                 let inputs: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
                 let decoded = load_all_cached(&inputs);
+                let map = Arc::make_mut(&mut cache.by_node);
                 for (id, index) in uses {
                     match &decoded[index] {
                         Some(image) => {
-                            cache.by_node.insert(id, image.clone());
+                            map.insert(id, image.clone());
                         }
                         None => cache.broken.push(id),
                     }
@@ -480,7 +489,7 @@ pub(crate) fn load_document_images_kept(
             image_epoch,
             viewport_width: width_bits,
             missing: next_missing,
-            by_node: cache.by_node.clone(),
+            by_node: Arc::clone(&cache.by_node),
             broken: cache.broken.clone(),
         };
         return (cache, Some(memo));
@@ -490,7 +499,7 @@ pub(crate) fn load_document_images_kept(
         image_epoch,
         viewport_width: width_bits,
         missing,
-        by_node: cache.by_node.clone(),
+        by_node: Arc::clone(&cache.by_node),
         broken: cache.broken.clone(),
     });
     (cache, memo)
@@ -576,7 +585,7 @@ fn load_document_images_with_missing(
     for (id, index) in uses {
         match &decoded[index] {
             Some(image) => {
-                cache.by_node.insert(id, image.clone());
+                Arc::make_mut(&mut cache.by_node).insert(id, image.clone());
             }
             None => cache.broken.push(id),
         }
@@ -1046,7 +1055,8 @@ pub(crate) struct SvgMemo {
     svg_nodes: Arc<Vec<NodeId>>,
     /// Every inline SVG got an entry.
     complete: bool,
-    entries: HashMap<NodeId, SvgEntry>,
+    entries: Arc<HashMap<NodeId, SvgEntry>>,
+    images: Arc<HashMap<NodeId, SvgImage>>,
 }
 
 /// The computed styles of an SVG subtree's elements, in tree order.
@@ -1184,8 +1194,8 @@ fn resolve_inline_svg(
         && subtree_styles_match(doc, styled, id, None, &entry.styles, walk)
         && entry_deps_match(entry, prior, id_epoch, doc, styled, None, walk)
     {
-        cache.svgs.insert(id, entry.image.clone());
-        memo.entries.insert(id, entry.clone());
+        Arc::make_mut(&mut cache.svgs).insert(id, entry.image.clone());
+        Arc::make_mut(&mut memo.entries).insert(id, entry.clone());
         return;
     }
 
@@ -1236,8 +1246,8 @@ fn resolve_inline_svg(
                 eprintln!("svg memo mismatch: {id:?}");
             }
         }
-        cache.svgs.insert(id, entry.image.clone());
-        memo.entries.insert(id, entry.clone());
+        Arc::make_mut(&mut cache.svgs).insert(id, entry.image.clone());
+        Arc::make_mut(&mut memo.entries).insert(id, entry.clone());
         return;
     }
 
@@ -1321,8 +1331,8 @@ fn resolve_inline_svg(
         has_sprites,
         image: image.clone(),
     };
-    memo.entries.insert(id, entry);
-    cache.svgs.insert(id, image);
+    Arc::make_mut(&mut memo.entries).insert(id, entry);
+    Arc::make_mut(&mut cache.svgs).insert(id, image);
 }
 
 /// `load_inline_svgs` reusing `prior`'s images where they still hold; returns
@@ -1347,6 +1357,30 @@ pub(crate) fn load_inline_svgs_kept(
     let mut walk: Vec<NodeId> = Vec::new();
 
     if let Some(p) = reuse_nodes {
+        // Fast path: if every known SVG is unchanged and prunable, share both
+        // `images` and `entries` in O(1) with zero HashMap allocations.
+        if !verify
+            && let Some(prior) = pruned
+            && p.svg_nodes.iter().all(|&id| {
+                styled.is_unchanged(doc, id)
+                    && prior
+                        .entries
+                        .get(&id)
+                        .is_some_and(|e| entry_can_prune(e, prior, id_epoch, doc, styled))
+            })
+        {
+            cache.svgs = Arc::clone(&prior.images);
+            return SvgMemo {
+                version: doc.version(),
+                generation: styled.generation,
+                svg_epoch,
+                id_epoch,
+                svg_nodes: Arc::clone(&p.svg_nodes),
+                complete: true,
+                entries: Arc::clone(&prior.entries),
+                images: Arc::clone(&prior.images),
+            };
+        }
         let mut memo = SvgMemo {
             version: doc.version(),
             generation: styled.generation,
@@ -1354,18 +1388,22 @@ pub(crate) fn load_inline_svgs_kept(
             id_epoch,
             svg_nodes: Arc::clone(&p.svg_nodes),
             complete: true,
-            entries: HashMap::with_capacity_and_hasher(p.svg_nodes.len(), Default::default()),
+            entries: Arc::new(HashMap::with_capacity_and_hasher(
+                p.svg_nodes.len(),
+                Default::default(),
+            )),
+            images: Arc::new(HashMap::default()),
         };
         if !p.svg_nodes.is_empty() {
-            cache.svgs.reserve(p.svg_nodes.len());
+            Arc::make_mut(&mut cache.svgs).reserve(p.svg_nodes.len());
             for &id in p.svg_nodes.iter() {
                 if let Some(prior) = pruned
                     && styled.is_unchanged(doc, id)
                     && let Some(entry) = prior.entries.get(&id)
                     && entry_can_prune(entry, prior, id_epoch, doc, styled)
                 {
-                    cache.svgs.insert(id, entry.image.clone());
-                    memo.entries.insert(id, entry.clone());
+                    Arc::make_mut(&mut cache.svgs).insert(id, entry.image.clone());
+                    Arc::make_mut(&mut memo.entries).insert(id, entry.clone());
                     continue;
                 }
                 if DomElement::new(doc, id).is_some() {
@@ -1376,6 +1414,7 @@ pub(crate) fn load_inline_svgs_kept(
                 }
             }
         }
+        memo.images = Arc::clone(&cache.svgs);
         if verify {
             let mut fresh_cache = ImageCache::default();
             let fresh = load_inline_svgs_kept(&mut fresh_cache, doc, styled, None);
@@ -1405,7 +1444,8 @@ pub(crate) fn load_inline_svgs_kept(
         id_epoch,
         svg_nodes: Arc::new(Vec::new()),
         complete: true,
-        entries: HashMap::default(),
+        entries: Arc::new(HashMap::default()),
+        images: Arc::new(HashMap::default()),
     };
     let mut pending = vec![doc.root];
     while let Some(id) = pending.pop() {
@@ -1443,15 +1483,15 @@ pub(crate) fn load_inline_svgs_kept(
         }
     }
     if let Some(prior) = pruned {
-        for (&id, entry) in &prior.entries {
+        for (&id, entry) in prior.entries.iter() {
             if styled.is_unchanged(doc, id)
                 && doc.get(id).is_some()
                 && !memo.entries.contains_key(&id)
             {
                 discovered_nodes.push(id);
                 if entry_can_prune(entry, prior, id_epoch, doc, styled) {
-                    cache.svgs.insert(id, entry.image.clone());
-                    memo.entries.insert(id, entry.clone());
+                    Arc::make_mut(&mut cache.svgs).insert(id, entry.image.clone());
+                    Arc::make_mut(&mut memo.entries).insert(id, entry.clone());
                 } else {
                     resolve_inline_svg(
                         cache,
@@ -1489,6 +1529,7 @@ pub(crate) fn load_inline_svgs_kept(
         }
     }
     memo.svg_nodes = Arc::new(discovered_nodes);
+    memo.images = Arc::clone(&cache.svgs);
     memo
 }
 

@@ -248,14 +248,44 @@ impl Document {
     /// descendants of `root` named `name` (any defined name when None), for
     /// upgrades when a name is defined or a subtree is cloned.
     pub(crate) fn custom_candidates(&self, root: NodeId, name: Option<&str>) -> Vec<NodeId> {
-        self.shadow_including_preorder(root)
-            .into_iter()
-            .filter(|id| {
-                matches!(&self.node(*id).kind, NodeKind::Element(e)
-                    if e.name.ns == html5ever::ns!(html)
-                        && name.map_or_else(|| self.script_state.defined.contains(&*e.name.local), |name| &*e.name.local == name))
-            })
-            .collect()
+        if self.custom_tag_names.is_empty() {
+            return Vec::new();
+        }
+        if let Some(name) = name {
+            if !self
+                .custom_tag_names
+                .iter()
+                .any(|local| &**local == name)
+            {
+                return Vec::new();
+            }
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.get(id) else {
+                continue;
+            };
+            if let NodeKind::Element(e) = &node.kind
+                && e.name.ns == html5ever::ns!(html)
+                && e.name.local.contains('-')
+                && name.map_or_else(
+                    || self.script_state.defined.contains(&*e.name.local),
+                    |name| &*e.name.local == name,
+                )
+            {
+                out.push(id);
+            }
+            let mut child = node.last_child;
+            while let Some(c) = child {
+                stack.push(c);
+                child = self.node(c).previous_sibling;
+            }
+            if let Some(shadow) = self.shadow_root(id) {
+                stack.push(shadow);
+            }
+        }
+        out
     }
 
     pub(crate) fn set_adopted_sheets(&mut self, root: NodeId, sheets: Vec<Arc<str>>) {

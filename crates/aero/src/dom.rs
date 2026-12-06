@@ -186,6 +186,10 @@ pub struct Document {
     /// it paints without touching it).
     canvas_elements: bool,
     /// Every element of the arena (connected or not) by its `id` attribute.
+    /// Local names of HTML elements containing `-` ever created in this arena,
+    /// so `custom_candidates(root, Some(name))` returns empty in O(1) when
+    /// `name` has never appeared in the document.
+    custom_tag_names: aero_style::FxHashSet<html5ever::LocalName>,
     ids: aero_style::FxHashMap<Box<str>, Vec<NodeId>>,
     /// Per slot, a 128-bit Bloom summary of the element's attribute names,
     /// attribute name/value pairs and class tokens (`attribute_summary`), so
@@ -1147,6 +1151,7 @@ impl Document {
             img_elements: false,
             media_elements: false,
             canvas_elements: false,
+            custom_tag_names: Default::default(),
             ids: Default::default(),
             summaries: Vec::new(),
             summary_blocks: Vec::new(),
@@ -1259,6 +1264,11 @@ impl Document {
                     "canvas" => self.canvas_elements = true,
                     #[cfg(feature = "script")]
                     "iframe" => frame = true,
+                    local if local.contains('-') => {
+                        if !self.custom_tag_names.contains(&element.name.local) {
+                            self.custom_tag_names.insert(element.name.local.clone());
+                        }
+                    }
                     _ => {}
                 }
             } else if &*element.name.local == "canvas" {
