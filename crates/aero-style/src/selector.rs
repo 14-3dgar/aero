@@ -397,6 +397,53 @@ impl Selector {
         true
     }
 
+    /// Whether this selector uses `:nth-*` / `:first-child` / `:last-child` / etc.
+    pub fn uses_nth(&self) -> bool {
+        fn simple(s: &Simple) -> bool {
+            match s {
+                Simple::Nth { .. } => true,
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                    list.iter().any(Selector::uses_nth)
+                }
+                Simple::Has(list) => list.iter().any(|(_, s)| s.uses_nth()),
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => arg.uses_nth(),
+                _ => false,
+            }
+        }
+        self.compounds.iter().any(|c| c.simples.iter().any(simple))
+    }
+
+    /// Collects stripped non-subject compounds that contain a `:nth-*` pseudo-class
+    /// (e.g. `.item:last-child .desc` -> `.item`), so incremental cascades only
+    /// invalidate descendants when a direct child of a modified parent actually
+    /// matches one of these compounds.
+    pub fn nth_ancestor_compounds(&self, out: &mut Vec<Selector>) {
+        fn simple_uses_nth(s: &Simple) -> bool {
+            match s {
+                Simple::Nth { .. } => true,
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                    list.iter().any(Selector::uses_nth)
+                }
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => arg.uses_nth(),
+                _ => false,
+            }
+        }
+        for compound in self.compounds.iter().skip(1) {
+            if compound.simples.iter().any(simple_uses_nth) {
+                let simples: Vec<Simple> = compound
+                    .simples
+                    .iter()
+                    .filter(|s| !simple_uses_nth(s) && !s.uses_has())
+                    .cloned()
+                    .collect();
+                let sel = compound_selector(simples);
+                if !out.contains(&sel) {
+                    out.push(sel);
+                }
+            }
+        }
+    }
+
     /// Whether the selector has a `+` or `~` combinator (at any depth), so an
     /// element's match can depend on its earlier siblings' attributes and state.
     pub fn uses_sibling_combinators(&self) -> bool {

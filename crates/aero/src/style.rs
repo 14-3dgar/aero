@@ -774,6 +774,9 @@ struct SnapNode<'a> {
     /// `Document::touched` of the element (child list changes and edits of
     /// its character data children stamp it too, `:empty`).
     touched: u64,
+    /// `Document::self_touched` of the element (attributes, text/`:empty`,
+    /// interaction state; not bumped on non-empty child-list changes).
+    self_touched: u64,
     /// The latest `touched` among the preceding sibling elements, which `+`,
     /// `~` and `:nth-child(… of S)` look at (adding or removing siblings
     /// touches the parent).
@@ -824,13 +827,30 @@ impl<'a> Snapshot<'a> {
     /// of shadow trees it is in) were not touched since `version`, nor
     /// (`siblings`) their preceding siblings: selectors other than `:has()`
     /// match its descendants as they did then.
-    fn matched_alike(&self, version: u64, siblings: bool) -> Vec<bool> {
+    fn matched_alike(
+        &self,
+        version: u64,
+        siblings: bool,
+        nth_ancestors: &[aero_style::selector::Selector],
+        quirks: bool,
+    ) -> Vec<bool> {
         let mut alike = vec![false; self.nodes.len()];
+        let cx = aero_style::selector::MatchContext {
+            quirks,
+            scope: None,
+        };
         // Tree parents and shadow hosts come before the element.
         for (i, node) in self.nodes.iter().enumerate() {
             let up = |link: u32| link == NONE || alike[link as usize];
-            alike[i] = node.touched <= version
+            let parent_changed_nth = !nth_ancestors.is_empty()
+                && node.parent != NONE
+                && self.nodes[node.parent as usize].touched > version
+                && self
+                    .element(i as u32)
+                    .is_some_and(|e| nth_ancestors.iter().any(|s| s.matches(e, &cx)));
+            alike[i] = node.self_touched <= version
                 && (!siblings || node.before_touched <= version)
+                && !parent_changed_nth
                 && up(node.parent)
                 && up(node.shadow_host);
         }
@@ -1108,6 +1128,7 @@ impl<'a> Snapshot<'a> {
                 // text child (`:empty`), stamps the element itself; element
                 // children matter only to `:has()`, whose documents never reuse.
                 let mut touched = doc.touched(e.id);
+                let mut self_touched = doc.self_touched(e.id);
                 if interaction_changed
                     && let Some(p) = prior
                 {
@@ -1116,14 +1137,18 @@ impl<'a> Snapshot<'a> {
                         .get(e.id)
                         .is_none_or(|kept| kept.state != state);
                     if state_changed {
-                        touched = touched.max(p.version.saturating_add(1));
+                        let bump = p.version.saturating_add(1);
+                        touched = touched.max(bump);
+                        self_touched = self_touched.max(bump);
                     }
                 }
                 let mut shadow_scope = NONE;
                 if let Some(shadow) = doc.shadow_root(e.id) {
                     // A change to the shadow root's child list (which stamps the
                     // root) restyles the host and so its whole shadow tree.
-                    touched = touched.max(doc.touched(shadow));
+                    let st = doc.touched(shadow);
+                    touched = touched.max(st);
+                    self_touched = self_touched.max(st);
                     shadow_scope = scopes.get(&shadow).copied().unwrap_or(NO_RULES_SCOPE);
                 }
                 snap.nodes.push(SnapNode {
@@ -1155,6 +1180,7 @@ impl<'a> Snapshot<'a> {
                         .as_ref()
                         .map(|block| block.declarations.as_slice()),
                     touched,
+                    self_touched,
                     before_touched: if prev == NONE {
                         0
                     } else {
@@ -1170,8 +1196,9 @@ impl<'a> Snapshot<'a> {
                 let kept = skip.is_some_and(|prior| {
                     let node = &snap.nodes[index as usize];
                     parent_kept
-                        && node.touched <= prior.version
+                        && node.self_touched <= prior.version
                         && (!siblings || node.before_touched <= prior.version)
+                        && (parent == NONE || snap.nodes[parent as usize].touched <= prior.version)
                         && prior
                             .styles
                             .get(e.id)
@@ -1933,7 +1960,7 @@ impl<'s, 'a> aero_style::ReuseStyles<SnapElement<'s, 'a>> for PriorReuse<'_, 's,
     ) -> Option<(Arc<aero_style::ComputedStyle>, aero_style::Pseudos)> {
         let version = self.prior.version;
         let node = e.node();
-        if node.touched > version
+        if node.self_touched > version
             || node.has_changed
             || (self.siblings && node.before_touched > version)
             || self
@@ -2020,7 +2047,15 @@ fn style_snapshot_pass<'a>(
     let first = snap.element(0).expect("the root is snapshotted");
     let hints = |e: SnapElement<'_, '_>| presentational_hints_of(e);
     let sizes = |e: SnapElement<'_, '_>| container_size(e.node().node);
-    let matched_alike = prior.map(|prior| snap.matched_alike(prior.version, siblings));
+    let nth_ancestors = prior.map(|_| stylist.nth_ancestor_compounds());
+    let matched_alike = prior.map(|prior| {
+        snap.matched_alike(
+            prior.version,
+            siblings,
+            nth_ancestors.as_deref().unwrap_or(&[]),
+            stylist.quirks_mode,
+        )
+    });
     let reuse = prior.map(|prior| PriorReuse {
         prior,
         snap: &snap,

@@ -110,6 +110,10 @@ struct Slot {
     node: Option<Node>,
     /// `Document::version` right after the node was last mutably accessed.
     touched: u64,
+    /// `Document::version` right after the node's own attributes/text/`:empty`
+    /// state changed (not bumped on child-list appends/removals that preserve
+    /// `:empty`).
+    self_touched: u64,
     /// The render generation (`Document::begin_render`) of the latest
     /// mutable access to the node or a descendant (shadow trees count for
     /// their host): a subtree whose stamp is no newer than a render's is
@@ -1269,6 +1273,7 @@ impl Document {
                 let render_gen = *self.render_gen.get_mut();
                 let slot = &mut self.slots[index as usize];
                 slot.touched = self.version;
+                slot.self_touched = self.version;
                 slot.desc_gen = render_gen;
                 slot.node = Some(node);
                 let generation = slot.generation;
@@ -1279,6 +1284,7 @@ impl Document {
                 self.slots.push(Slot {
                     generation: FIRST_GENERATION,
                     touched: self.version,
+                    self_touched: self.version,
                     desc_gen: *self.render_gen.get_mut(),
                     node: Some(node),
                 });
@@ -1333,6 +1339,7 @@ impl Document {
             .get_mut(index)
             .filter(|s| s.generation == id.generation)?;
         slot.touched = version;
+        slot.self_touched = version;
         // Character data belongs to its parent's state (`:empty`, text runs):
         // stamp the parent too, so readers need not fold over children.
         let (is_sheet, is_image, parent) = match &slot.node {
@@ -1352,6 +1359,7 @@ impl Document {
             && slot.generation == parent.generation
         {
             slot.touched = version;
+            slot.self_touched = version;
             if let Some(Node {
                 kind: NodeKind::Element(e),
                 ..
@@ -1437,6 +1445,19 @@ impl Document {
             .get(id.index as usize)
             .filter(|s| s.generation == id.generation)
             .map_or(u64::MAX, |s| s.touched)
+    }
+
+    /// Document version of the latest mutation to `id`'s own attributes, text,
+    /// or `:empty` state (not bumped when children are added/removed without
+    /// changing `:empty`).
+    pub fn self_touched(&self, id: NodeId) -> u64 {
+        if id.document != self.id {
+            return u64::MAX;
+        }
+        self.slots
+            .get(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .map_or(u64::MAX, |s| s.self_touched)
     }
 
     /// See `flat_epoch`.
@@ -1563,6 +1584,39 @@ impl Document {
             .expect("valid owned node")
     }
 
+    /// Stamps a parent's child-list mutation (`touched` + `desc_gen` +
+    /// `connected_version`), bumping `self_touched` only when `bump_self` is
+    /// true (`:empty` transitioned or `parent` is a shadow root).
+    fn stamp_child_list(&mut self, id: NodeId, bump_self: bool) {
+        self.version = self.version.wrapping_add(1);
+        let version = self.version;
+        if let Some(slot) = self
+            .slots
+            .get_mut(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+        {
+            slot.touched = version;
+            if bump_self {
+                slot.self_touched = version;
+            }
+            if self.shadow_data(id).is_some() {
+                self.sheet_epoch = version;
+            }
+        }
+        self.mark_descendant_change(id);
+    }
+
+    fn has_non_comment_child(&self, parent: NodeId) -> bool {
+        let mut c = self.node(parent).first_child;
+        while let Some(n) = c {
+            if matches!(self.node(n).kind, NodeKind::Element(_) | NodeKind::Text(_)) {
+                return true;
+            }
+            c = self.node(n).next_sibling;
+        }
+        false
+    }
+
     fn ancestors(&self, node: NodeId) -> Vec<NodeId> {
         let mut ancestors = Vec::new();
         let mut current = Some(node);
@@ -1655,15 +1709,16 @@ impl Document {
             self.reset_removed_stylesheets(id);
             self.reset_style_owner(parent);
         }
+        let was_non_empty = parent.map(|p| self.has_non_comment_child(p));
         if let Some(prev) = prev {
-            self.node_mut(prev).next_sibling = next;
+            self.node_link_mut(prev).next_sibling = next;
         } else if let Some(parent) = parent {
-            self.node_mut(parent).first_child = next;
+            self.node_link_mut(parent).first_child = next;
         }
         if let Some(next) = next {
             self.node_link_mut(next).previous_sibling = prev;
         } else if let Some(parent) = parent {
-            self.node_mut(parent).last_child = prev;
+            self.node_link_mut(parent).last_child = prev;
         }
         let node = self.node_mut(id);
         node.parent = None;
@@ -1680,9 +1735,9 @@ impl Document {
         }
         if let Some(parent) = parent {
             self.bump_subtree_epochs(id);
-            // Every child list change stamps the parent (`touched`), wherever
-            // in the list it happened.
-            self.node_mut(parent);
+            let is_non_empty = self.has_non_comment_child(parent);
+            let bump_self = was_non_empty != Some(is_non_empty) || self.shadow_data(parent).is_some();
+            self.stamp_child_list(parent, bump_self);
             self.slot_children_changed(parent, id);
             self.form_tree_changed(parent, id, false);
             #[cfg(feature = "script")]
@@ -1745,6 +1800,7 @@ impl Document {
             return Ok(());
         }
         self.detach(child)?;
+        let was_non_empty = self.has_non_comment_child(parent);
         let prev = before.map_or(self.node(parent).last_child, |id| {
             self.node(id).previous_sibling
         });
@@ -1755,14 +1811,16 @@ impl Document {
         if let Some(prev) = prev {
             self.node_link_mut(prev).next_sibling = Some(child);
         } else {
-            self.node_mut(parent).first_child = Some(child);
+            self.node_link_mut(parent).first_child = Some(child);
         }
         if let Some(next) = before {
             self.node_link_mut(next).previous_sibling = Some(child);
         } else {
-            self.node_mut(parent).last_child = Some(child);
+            self.node_link_mut(parent).last_child = Some(child);
         }
-        self.node_mut(parent);
+        let is_non_empty = self.has_non_comment_child(parent);
+        let bump_self = was_non_empty != is_non_empty || self.shadow_data(parent).is_some();
+        self.stamp_child_list(parent, bump_self);
         self.bump_subtree_epochs(child);
         self.slot_children_changed(parent, child);
         self.adopt_inserted(parent, child);
