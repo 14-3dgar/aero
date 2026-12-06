@@ -724,6 +724,10 @@ impl ScriptClient {
     pub fn take_console(&mut self) -> Vec<super::ConsoleMessage> {
         std::mem::take(&mut self.console)
     }
+    pub fn precompile(&mut self, url: String, source: String) -> Result<()> {
+        let _ = self.send(Command::Precompile { url, source })?;
+        Ok(())
+    }
     pub fn close(&mut self) -> Result<()> {
         match self.send(Command::Close)? {
             Reply::Closed => {

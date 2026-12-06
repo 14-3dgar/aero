@@ -74,9 +74,35 @@ pub(crate) fn load_web_fonts_kept(
                 break;
             }
         }
-        if all_known && (prior.chars.is_none() || doc.subtree_generation(doc.root) <= prior.chars_gen)
-        {
-            return prior.clone();
+        if all_known {
+            if prior.chars.is_none() || doc.subtree_generation(doc.root) <= prior.chars_gen {
+                return prior.clone();
+            }
+            // Only update `chars` incrementally over dirty subtrees and check
+            // whether any newly-added character activates an unloaded
+            // `unicode-range` face — never re-scan all document styles!
+            if let Some(prev) = &prior.chars {
+                let mut chars = prev.clone();
+                chars.update_incremental(doc, prior.chars_gen);
+                let any_new_rule = styled
+                    .font_faces
+                    .iter()
+                    .enumerate()
+                    .any(|(i, rule)| {
+                        !prior.needed_rules.get(i).copied().unwrap_or(false)
+                            && !rule.unicode_range.is_empty()
+                            && rule
+                                .unicode_range
+                                .iter()
+                                .any(|&(a, b)| chars.any_in(a, b))
+                    });
+                if !any_new_rule {
+                    let mut next = prior.clone();
+                    next.chars_gen = styled.generation;
+                    next.chars = Some(chars);
+                    return next;
+                }
+            }
         }
     }
     // (family, weight, italic) combinations in use; only their best-matching faces are fetched.

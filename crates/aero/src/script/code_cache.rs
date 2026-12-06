@@ -172,6 +172,54 @@ pub(super) fn compile_digested(
     script
 }
 
+/// Speculatively compiles `code` for `url` (line 1, classic script) into the
+/// stencil cache without instantiating or executing it. Used by an idle
+/// prespawned renderer while the page's HTML is still streaming in.
+pub(super) fn precompile(cx: &mut JSContext, url: &str, code: &str) {
+    if code.len() < MIN_SOURCE_BYTES {
+        return;
+    }
+    let Ok(name) = std::ffi::CString::new(url.replace('\0', "%00")) else {
+        return;
+    };
+    let options = CompileOptionsWrapper::new(cx, name, 1);
+    let digest = digest(code);
+    let key = Key {
+        digest,
+        name: url.to_owned(),
+        line: 1,
+        muted: false,
+        eager: false,
+    };
+    let already = CACHE.with(|cache| cache.borrow().entries.contains_key(&key));
+    if already {
+        return;
+    }
+    let mut source = mozjs::rust::transform_str_to_source_text(code);
+    let compiled = unsafe { CompileGlobalScriptToStencil(cx, options.ptr, &mut source) };
+    let Some(stencil) = NonNull::new(compiled.mRawPtr) else {
+        unsafe { jsapi::JS_ClearPendingException(cx.raw_cx()) };
+        return;
+    };
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.clock += 1;
+        let used = cache.clock;
+        cache.bytes += code.len();
+        if let Some(old) = cache.entries.insert(
+            key,
+            Entry {
+                stencil,
+                bytes: code.len(),
+                used,
+            },
+        ) {
+            cache.bytes -= old.bytes;
+        }
+        cache.evict();
+    });
+}
+
 /// Drops every cached stencil; the script engine calls it before
 /// SpiderMonkey shuts down.
 pub(super) fn clear() {

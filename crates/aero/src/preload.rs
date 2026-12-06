@@ -27,6 +27,14 @@ const WORKERS: usize = 6;
 /// parser-blocking scripts, then other scripts, then images (document
 /// order within each).
 pub fn scan(html: &[u8], document_url: &str) -> Vec<String> {
+    scan_classified(html, document_url)
+        .into_iter()
+        .map(|(_, url)| url)
+        .collect()
+}
+
+/// Like [`scan`], returning `(is_script, url)` for each discovered subresource.
+pub fn scan_classified(html: &[u8], document_url: &str) -> Vec<(bool, String)> {
     let Ok(base) = url::Url::parse(document_url) else {
         return Vec::new();
     };
@@ -47,7 +55,12 @@ pub fn scan(html: &[u8], document_url: &str) -> Vec<String> {
     found
         .into_iter()
         .take(MAX_PRELOADS)
-        .map(|(_, url)| url)
+        .map(|(priority, url)| {
+            (
+                matches!(priority, Priority::BlockingScript | Priority::Script),
+                url,
+            )
+        })
         .collect()
 }
 

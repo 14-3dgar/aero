@@ -86,6 +86,23 @@ pub fn prespawn(executable: PathBuf, benchmark: bool) {
         .ok();
 }
 
+/// Speculatively compiles a large classic script on the idle prespawned
+/// renderer (`SPARE`) while the page's HTML is still streaming in, so its
+/// stencil is already in `code_cache` when the parser reaches `<script src>`.
+pub(crate) fn precompile_on_spare(url: String, bytes: Vec<u8>) {
+    if bytes.len() < 32 * 1024 {
+        return;
+    }
+    let Ok(source) = String::from_utf8(bytes) else {
+        return;
+    };
+    if let Ok(mut spare) = SPARE.lock()
+        && let Some(spare) = spare.as_mut()
+    {
+        let _ = spare.client.precompile(url, source);
+    }
+}
+
 /// Shortest time between two paints (one 60 Hz display frame).
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_000);
 /// How often a loading page is polled for resource completions.

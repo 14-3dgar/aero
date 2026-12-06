@@ -108,6 +108,7 @@ impl LoadedDocument {
                 let page_url = response.url.clone();
                 let preloads = crate::preload::Preloads::new(Arc::new({
                     let page = page_url.clone();
+                    let fetcher = Arc::clone(&fetcher);
                     move |u: &str| fetcher.fetch_resource_from(u, Some(&page))
                 }));
                 let mut seen: std::collections::HashSet<String> = Default::default();
@@ -128,12 +129,38 @@ impl LoadedDocument {
                     if saw_head_end {
                         head_done = true;
                     }
-                    let discovered: Vec<String> = crate::preload::scan(prefix, &page_url)
-                        .into_iter()
-                        .filter(|u| seen.insert(u.clone()))
-                        .collect();
-                    if !discovered.is_empty() {
+                    let classified: Vec<(bool, String)> =
+                        crate::preload::scan_classified(prefix, &page_url)
+                            .into_iter()
+                            .filter(|(_, u)| seen.insert(u.clone()))
+                            .collect();
+                    if !classified.is_empty() {
+                        #[cfg(feature = "script")]
+                        let scripts: Vec<String> = classified
+                            .iter()
+                            .filter(|(is_script, _)| *is_script)
+                            .map(|(_, u)| u.clone())
+                            .collect();
+                        let discovered: Vec<String> =
+                            classified.into_iter().map(|(_, u)| u).collect();
                         preloads.start(discovered);
+                        #[cfg(feature = "script")]
+                        if !scripts.is_empty() {
+                            let fetcher = Arc::clone(&fetcher);
+                            let page = page_url.clone();
+                            std::thread::Builder::new()
+                                .name("aero-precompile".into())
+                                .spawn(move || {
+                                    for url in scripts {
+                                        if let Some(bytes) =
+                                            fetcher.fetch_resource_from(&url, Some(&page))
+                                        {
+                                            crate::live::precompile_on_spare(url, bytes);
+                                        }
+                                    }
+                                })
+                                .ok();
+                        }
                     }
                 })?;
             } else {

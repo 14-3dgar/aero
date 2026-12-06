@@ -85,6 +85,12 @@ pub enum Command {
     },
     /// Trusted user input; the reply is `Input`.
     Input(InputEvent),
+    /// Speculatively compiles a classic script into the renderer's stencil
+    /// cache while the document HTML is still streaming in.
+    Precompile {
+        url: String,
+        source: String,
+    },
     Close,
 }
 
@@ -1176,6 +1182,11 @@ fn serve_with(
                     true,
                     true,
                 ),
+                Command::Precompile { url, source } => {
+                    engine.precompile(&url, &source);
+                    respond(output, request.request_id, Ok(Reply::Closed))?;
+                    continue;
+                }
                 _ => {
                     respond(
                         output,
@@ -1313,6 +1324,9 @@ fn serve_with(
                             "close the current document before opening another"
                         )),
                     )?,
+                    Command::Precompile { .. } => {
+                        respond(output, id, Ok(Reply::Closed))?;
+                    }
                     Command::Close => {
                         pending.set(Some(id));
                         close = Some(id);

@@ -120,6 +120,14 @@ impl ScriptEngine {
         }))
     }
 
+    /// Speculatively compiles a classic script into the process stencil cache
+    /// before any document is opened.
+    pub(crate) fn precompile(&self, url: &str, code: &str) {
+        if let Ok(mut runtime) = self.runtime() {
+            code_cache::precompile(runtime.cx(), url, code);
+        }
+    }
+
     pub fn limits(&self) -> ScriptLimits {
         self.limits
     }
