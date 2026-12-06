@@ -831,9 +831,11 @@ impl<'a> Snapshot<'a> {
         &self,
         version: u64,
         siblings: bool,
-        nth_ancestors: &[aero_style::selector::Selector],
+        pure_append: bool,
+        nth_ancestors: &[(aero_style::selector::Selector, u8)],
         quirks: bool,
     ) -> Vec<bool> {
+        use aero_style::selector::{NTH_BACKWARD, NTH_FIRST_CHILD, NTH_FORWARD, NTH_LAST_CHILD};
         let mut alike = vec![false; self.nodes.len()];
         let cx = aero_style::selector::MatchContext {
             quirks,
@@ -842,12 +844,46 @@ impl<'a> Snapshot<'a> {
         // Tree parents and shadow hosts come before the element.
         for (i, node) in self.nodes.iter().enumerate() {
             let up = |link: u32| link == NONE || alike[link as usize];
-            let parent_changed_nth = !nth_ancestors.is_empty()
+            let parent_changed_nth = if !nth_ancestors.is_empty()
                 && node.parent != NONE
                 && self.nodes[node.parent as usize].touched > version
-                && self
-                    .element(i as u32)
-                    .is_some_and(|e| nth_ancestors.iter().any(|s| s.matches(e, &cx)));
+            {
+                let mut changed_mask = NTH_BACKWARD;
+                if !(pure_append && node.before_touched <= version) {
+                    changed_mask |= NTH_FORWARD;
+                    let mut has_untouched_prev = false;
+                    let mut p = node.prev;
+                    while p != NONE {
+                        if self.nodes[p as usize].touched <= version {
+                            has_untouched_prev = true;
+                            break;
+                        }
+                        p = self.nodes[p as usize].prev;
+                    }
+                    if !has_untouched_prev {
+                        changed_mask |= NTH_FIRST_CHILD;
+                    }
+                }
+                let mut has_untouched_next = false;
+                let mut n = node.next;
+                while n != NONE {
+                    if self.nodes[n as usize].touched <= version {
+                        has_untouched_next = true;
+                        break;
+                    }
+                    n = self.nodes[n as usize].next;
+                }
+                if !has_untouched_next {
+                    changed_mask |= NTH_LAST_CHILD;
+                }
+                self.element(i as u32).is_some_and(|e| {
+                    nth_ancestors
+                        .iter()
+                        .any(|(s, m)| (*m & changed_mask) != 0 && s.matches(e, &cx))
+                })
+            } else {
+                false
+            };
             alike[i] = node.self_touched <= version
                 && (!siblings || node.before_touched <= version)
                 && !parent_changed_nth
@@ -2064,9 +2100,11 @@ fn style_snapshot_pass<'a>(
     let sizes = |e: SnapElement<'_, '_>| container_size(e.node().node);
     let nth_ancestors = prior.map(|_| stylist.nth_ancestor_compounds());
     let matched_alike = prior.map(|prior| {
+        let pure_append = root.doc.child_removed_epoch() <= prior.version;
         snap.matched_alike(
             prior.version,
             siblings,
+            pure_append,
             nth_ancestors.as_deref().unwrap_or(&[]),
             stylist.quirks_mode,
         )

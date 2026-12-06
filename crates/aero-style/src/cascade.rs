@@ -884,7 +884,7 @@ struct RuleData {
     uses_has: std::sync::OnceLock<bool>,
     uses_sibling_combinators: std::sync::OnceLock<bool>,
     has_anchors: std::sync::OnceLock<Option<Arc<[crate::selector::HasAnchor]>>>,
-    nth_ancestor_compounds: std::sync::OnceLock<Arc<[crate::selector::Selector]>>,
+    nth_ancestor_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u8)]>>,
 }
 
 /// The rules of the sheets of one shadow tree scope (CSS Scoping 1).
@@ -1092,7 +1092,7 @@ impl Stylist {
     }
 
     /// Non-subject compounds in this stylist that use `:nth-*` / `:last-child` etc.
-    pub fn nth_ancestor_compounds(&mut self) -> Arc<[crate::selector::Selector]> {
+    pub fn nth_ancestor_compounds(&mut self) -> Arc<[(crate::selector::Selector, u8)]> {
         self.rebuild();
         let rules = &self.rules;
         rules

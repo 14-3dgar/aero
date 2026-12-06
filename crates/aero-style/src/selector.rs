@@ -21,6 +21,13 @@ thread_local! {
     static COPIED: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Bitmask describing which child-index pseudo-classes appear in a non-subject
+/// ancestor compound (used for incremental style reuse on child-list edits).
+pub const NTH_FIRST_CHILD: u8 = 1;
+pub const NTH_LAST_CHILD: u8 = 2;
+pub const NTH_FORWARD: u8 = 4;
+pub const NTH_BACKWARD: u8 = 8;
+
 /// Most simple selectors (counted through `:is()` and similar arguments) a nested
 /// rule's selector may hold. Each `&` copies the parent's selectors, so
 /// `& & { & & { …` would double the size at every level; larger selectors are invalid.
@@ -417,28 +424,59 @@ impl Selector {
     /// (e.g. `.item:last-child .desc` -> `.item`), so incremental cascades only
     /// invalidate descendants when a direct child of a modified parent actually
     /// matches one of these compounds.
-    pub fn nth_ancestor_compounds(&self, out: &mut Vec<Selector>) {
-        fn simple_uses_nth(s: &Simple) -> bool {
+    /// Non-subject compounds of `self` that use `:nth-*` / `:first-child` /
+    /// `:last-child` / `:only-child` / `*-of-type`, stripped of `:nth-*` and
+    /// `:has()`, paired with a bitmask of `NTH_*` flags describing which
+    /// child-index dependencies that compound has.
+    pub fn nth_ancestor_compounds(&self, out: &mut Vec<(Selector, u8)>) {
+        fn selector_nth_mask(sel: &Selector) -> u8 {
+            sel.compounds
+                .iter()
+                .flat_map(|c| c.simples.iter())
+                .fold(0, |acc, s| acc | simple_nth_mask(s))
+        }
+        fn simple_nth_mask(s: &Simple) -> u8 {
             match s {
-                Simple::Nth { .. } => true,
+                Simple::Nth {
+                    a: 0,
+                    b: 1,
+                    from_end: false,
+                    of_type: false,
+                } => NTH_FIRST_CHILD,
+                Simple::Nth {
+                    a: 0,
+                    b: 1,
+                    from_end: true,
+                    of_type: false,
+                } => NTH_LAST_CHILD,
+                Simple::Nth {
+                    from_end: false, ..
+                } => NTH_FORWARD,
+                Simple::Nth { from_end: true, .. } => NTH_BACKWARD,
                 Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
-                    list.iter().any(Selector::uses_nth)
+                    list.iter().fold(0, |acc, sel| acc | selector_nth_mask(sel))
                 }
-                Simple::Host(Some(arg)) | Simple::HostContext(arg) => arg.uses_nth(),
-                _ => false,
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => selector_nth_mask(arg),
+                _ => 0,
             }
         }
         for compound in self.compounds.iter().skip(1) {
-            if compound.simples.iter().any(simple_uses_nth) {
+            let mask = compound
+                .simples
+                .iter()
+                .fold(0, |acc, s| acc | simple_nth_mask(s));
+            if mask != 0 {
                 let simples: Vec<Simple> = compound
                     .simples
                     .iter()
-                    .filter(|s| !simple_uses_nth(s) && !s.uses_has())
+                    .filter(|s| simple_nth_mask(s) == 0 && !s.uses_has())
                     .cloned()
                     .collect();
                 let sel = compound_selector(simples);
-                if !out.contains(&sel) {
-                    out.push(sel);
+                if let Some(existing) = out.iter_mut().find(|(s, _)| *s == sel) {
+                    existing.1 |= mask;
+                } else {
+                    out.push((sel, mask));
                 }
             }
         }

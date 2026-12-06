@@ -140,6 +140,10 @@ pub struct Document {
     /// does not go through a node (shadow attachment, manual slot assignment,
     /// sheet edits): layout results kept across versions are all stale then.
     flat_epoch: u64,
+    /// Document version of the latest node detachment (`detach` /
+    /// `detach_all_children_batch`), so pure appends can keep forward
+    /// `:nth-child` / `:first-child` invariants without re-cascading earlier siblings.
+    child_removed_epoch: u64,
     /// Document version of the latest stylesheet, `<base>` or shadow-root
     /// change that can alter the document's `Stylist`.
     sheet_epoch: u64,
@@ -1132,6 +1136,7 @@ impl Document {
             version: 0,
             connected_version: 0,
             flat_epoch: 0,
+            child_removed_epoch: 0,
             sheet_epoch: 0,
             image_epoch: 0,
             svg_epoch: 0,
@@ -1529,6 +1534,11 @@ impl Document {
         self.flat_epoch
     }
 
+    /// See `child_removed_epoch`.
+    pub fn child_removed_epoch(&self) -> u64 {
+        self.child_removed_epoch
+    }
+
     /// See `sheet_epoch`.
     pub fn sheet_epoch(&self) -> u64 {
         self.sheet_epoch
@@ -1813,6 +1823,7 @@ impl Document {
         node.previous_sibling = None;
         node.next_sibling = None;
         if parent.is_some() {
+            self.child_removed_epoch = self.version;
             self.detached.push(id);
             if self.recent_detached.len() < 1024 {
                 self.recent_detached.push((self.version, id));
@@ -2021,6 +2032,7 @@ impl Document {
             p.first_child = None;
             p.last_child = None;
         }
+        self.child_removed_epoch = self.version;
         let (mut sheet, mut image, mut svg, mut has_id) = (false, false, false, false);
         for &child in &removed {
             let node = self.node_mut(child);
