@@ -2,7 +2,7 @@
 // input and related/touch target retargeting are still pending. The UI event
 // interfaces, createEvent and the event handler IDL attributes are in ui_events.js.
 // Algorithm reference: https://dom.spec.whatwg.org/#concept-event-dispatch
-const eventStates = K.slots('events'), targetStates = K.table('targets');
+const eventStates = K.slots('events'), targetStates = K.slots('targets');
 const eventState = event => {
   const state = eventStates.get(event);
   if (!state) throw new TypeError('Illegal Event invocation');

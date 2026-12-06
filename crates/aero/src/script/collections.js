@@ -2,7 +2,7 @@
 // the document's version changes (any node mutation), so indexed loops stay
 // linear; querySelectorAll stores handles once and retains its snapshot across
 // mutations. Snapshots are shared and never modified.
-const collectionSlots = K.table('collections'), childLists = K.table('childLists'), elementLists = K.table('elementLists');
+const collectionSlots = K.table('collections'), childLists = K.slots('childLists'), elementLists = K.slots('elementLists');
 const collectionString = String, collectionNumber = Number;
 const collectionApply = Reflect.apply;
 const collectionState = (object, html) => {
@@ -10,7 +10,14 @@ const collectionState = (object, html) => {
   if (!state || state.html !== html) throw new TypeError('Illegal invocation');
   return state;
 };
-const collectionIndex = key => typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) && collectionNumber(key) < 4294967295;
+const collectionIndex = key => {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const c0 = key.charCodeAt(0);
+  if (c0 < 48 || c0 > 57) return false;
+  if (c0 === 48) return key.length === 1;
+  const n = +key;
+  return n < 4294967295 && (n >>> 0) === n && '' + n === key;
+};
 const collectionUnsigned = value => {
   if (typeof value === 'bigint') throw new TypeError('cannot convert BigInt to an index');
   return +value >>> 0;
@@ -92,7 +99,8 @@ const makeCollection = (read, names = null, prototype = null) => {
     ? names().find(([name]) => name === key)?.[1] : undefined;
   const proxy = new Proxy(target, {
     get(target, key, receiver) {
-      if (collectionIndex(key)) { const handle = read()[collectionNumber(key)]; return handle === undefined ? undefined : wrap(handle); }
+      if (key === 'length') return read().length;
+      if (collectionIndex(key)) { const handle = read()[+key]; return handle === undefined ? undefined : wrap(handle); }
       const handle = named(key);
       return handle === undefined ? Reflect.get(target, key, receiver) : wrap(handle);
     },
@@ -130,7 +138,10 @@ const childrenFor = node => {
 };
 const queryNodes = (node, selector) => {
   const handle = id(node), text = collectionName(selector), handles = N.queryAll(handle, text);
-  return makeCollection(() => handles);
+  const target = Object.create(NodeList.prototype);
+  for (let i = 0; i < handles.length; i++) target[i] = wrap(handles[i]);
+  collectionSlots.set(target, {read: () => handles, names: null, html: false});
+  return target;
 };
 const queryFirst = (node, selector) => {
   const handle = id(node);

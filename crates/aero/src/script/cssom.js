@@ -1,4 +1,4 @@
-const styleSlots = K.table('styles'), styleWrappers = K.table('styleWrappers');
+const styleSlots = K.table('styles'), styleWrappers = K.slots('styleWrappers');
 const cssString = String, cssNumber = Number;
 const cssText = value => {
   if (typeof value === 'symbol') throw new TypeError('cannot convert a symbol to CSSOMString');

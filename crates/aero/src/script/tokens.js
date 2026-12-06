@@ -1,6 +1,6 @@
 // Live classList binding, following DOM Standard §7.1. This hand-written binding
 // does not replace the roadmap's generated WebIDL implementation.
-const tokenOwners = K.table('tokenOwners'), tokenLists = K.table('tokenLists');
+const tokenOwners = K.table('tokenOwners'), tokenLists = K.slots('tokenLists');
 const tokenOwner = list => {
   const owner = tokenOwners.get(list);
   if (!owner) throw new TypeError('Illegal DOMTokenList invocation');

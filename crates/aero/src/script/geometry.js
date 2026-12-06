@@ -1,6 +1,6 @@
 // Rectangle values are snapshots. Native observations share layout work, but
 // changing a returned DOMRect never changes the element or another observation.
-const rectSlots = K.table('rects'), rectListSlots = K.table('rectLists');
+const rectSlots = K.slots('rects'), rectListSlots = K.slots('rectLists');
 const rectMin = Math.min, rectMax = Math.max, rectNumber = Number;
 const rectApply = Reflect.apply, rectArrayIterator = Array.prototype[Symbol.iterator];
 const rectState = object => {

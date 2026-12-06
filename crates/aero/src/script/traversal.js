@@ -11,7 +11,7 @@
     SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80, SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_TYPE: 0x200,
     SHOW_DOCUMENT_FRAGMENT: 0x400, SHOW_NOTATION: 0x800};
   Object.freeze(NodeFilter);
-  const walkerSlots = K.table('walkers');
+  const walkerSlots = K.slots('walkers');
   const walkerState = (object, iterator) => {
     const state = walkerSlots.get(object);
     if (state === undefined || state.iterator !== iterator) throw new TypeError('Illegal invocation');
@@ -188,7 +188,7 @@
   });
 
   // Boundary points are [node wrapper, offset].
-  const rangeSlots = K.table('ranges');
+  const rangeSlots = K.slots('ranges');
   const rangeState = (object, live = true) => {
     const state = rangeSlots.get(object);
     if (state === undefined || (live && !state.live)) throw new TypeError('Illegal invocation');
@@ -531,7 +531,7 @@
 
   // Selection: at most one range per document; the anchor is its start
   // unless the selection was extended backwards.
-  const selectionSlots = K.table('selections');
+  const selectionSlots = K.slots('selections');
   const selectionState = object => {
     const state = selectionSlots.get(object);
     if (state === undefined) throw new TypeError('Illegal invocation');
