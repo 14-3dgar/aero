@@ -335,14 +335,15 @@ impl ObservationCache {
 
     /// The computed styles of `document` for reads that need no box metrics
     /// (`layout_independent`): the current snapshot's when it is up to date,
-    /// else those of a cascade without layout, resources or paint. Documents
-    /// with `@container` rules need layout for their final styles and get a
-    /// full snapshot.
-    pub fn styles(
+    /// else those of a cascade without layout, resources or paint. On documents
+    /// with `@container` rules, falls back to a full snapshot only when `node`
+    /// (or an ancestor) is a query container (`container-type != normal`).
+    pub fn styles_for(
         &mut self,
         document: &Document,
         view: &ViewState,
         epoch: u64,
+        node: Option<NodeId>,
     ) -> anyhow::Result<Styles<'_>> {
         let key = Key::new(document, view, epoch);
         let current = self.styles.as_ref().is_some_and(|(k, _)| *k == key);
@@ -355,7 +356,9 @@ impl ObservationCache {
         if self.key != Some(key)
             && !current
             && !self.mixed
-            && (self.container_rules != Some(document.root) || interaction_only)
+            && (self.container_rules != Some(document.root)
+                || interaction_only
+                || node.is_some())
         {
             let inputs = &view.inputs;
             let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
@@ -371,19 +374,23 @@ impl ObservationCache {
             {
                 self.style_builds += 1;
             }
-            match styled {
-                Some(styled) if styled.has_container_rules => {
-                    self.container_rules = Some(document.root);
-                }
-                styled => {
-                    self.container_rules = None;
-                    self.styles = Some((key, cached_styles(document, styled)));
-                }
+            let has_containers = styled.as_ref().is_some_and(|s| s.has_container_rules);
+            self.container_rules = has_containers.then_some(document.root);
+            if !has_containers || node.is_some() || interaction_only {
+                self.styles = Some((key, cached_styles(document, styled)));
             }
         }
         if self.styles.as_ref().is_some_and(|(k, _)| *k == key) {
-            let (_, styles) = self.styles.as_ref().expect("matching styles");
-            return Ok(Styles(styles.lookup()));
+            let needs_layout = self.container_rules == Some(document.root)
+                && !interaction_only
+                && node.is_none_or(|n| {
+                    let (_, styles) = self.styles.as_ref().expect("matching styles");
+                    has_query_container_ancestor(document, styles.lookup(), n)
+                });
+            if !needs_layout {
+                let (_, styles) = self.styles.as_ref().expect("matching styles");
+                return Ok(Styles(styles.lookup()));
+            }
         }
         self.snapshot(document, view, key)?;
         Ok(Styles(
@@ -393,6 +400,38 @@ impl ObservationCache {
                 .style_lookup(),
         ))
     }
+
+    #[cfg(test)]
+    pub fn styles(
+        &mut self,
+        document: &Document,
+        view: &ViewState,
+        epoch: u64,
+    ) -> anyhow::Result<Styles<'_>> {
+        self.styles_for(document, view, epoch, None)
+    }
+}
+
+fn has_query_container_ancestor(
+    document: &Document,
+    lookup: StyleLookup<'_>,
+    node: NodeId,
+) -> bool {
+    let flat = document.has_shadow_trees();
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if lookup
+            .get((id, None))
+            .is_some_and(|s| s.container_type != aero_style::ContainerType::Normal)
+        {
+            return true;
+        }
+        current = flat
+            .then(|| document.flat_parent(id))
+            .flatten()
+            .or_else(|| document.shadow_including_parent(id));
+    }
+    false
 }
 
 /// Whether a `getComputedStyle` read of `property` resolves from computed

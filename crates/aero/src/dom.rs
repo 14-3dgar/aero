@@ -186,6 +186,12 @@ pub struct Document {
     /// it paints without touching it).
     canvas_elements: bool,
     /// Every element of the arena (connected or not) by its `id` attribute.
+    /// All HTML `<img>` and `<video>` elements created in this arena (tracked
+    /// so image discovery never walks unrelated DOM nodes).
+    media_image_nodes: Vec<NodeId>,
+    /// All SVG `<svg>` elements created in this arena (tracked so inline SVG
+    /// discovery never walks unrelated DOM nodes).
+    svg_root_nodes: Vec<NodeId>,
     /// Local names of HTML elements containing `-` ever created in this arena,
     /// so `custom_candidates(root, Some(name))` returns empty in O(1) when
     /// `name` has never appeared in the document.
@@ -1151,6 +1157,8 @@ impl Document {
             img_elements: false,
             media_elements: false,
             canvas_elements: false,
+            media_image_nodes: Vec::new(),
+            svg_root_nodes: Vec::new(),
             custom_tag_names: Default::default(),
             ids: Default::default(),
             summaries: Vec::new(),
@@ -1254,13 +1262,22 @@ impl Document {
         let mut template_content = None;
         let mut id_value = None;
         let mut summary = 0u128;
+        let mut is_media_image = false;
+        let mut is_svg_root = false;
         if let NodeKind::Element(element) = &kind {
             if element.name.ns == html5ever::ns!(html) {
                 match &*element.name.local {
                     "input" | "option" => self.form_controls = true,
                     "base" => self.base_elements = true,
-                    "img" => self.img_elements = true,
-                    "video" | "audio" => self.media_elements = true,
+                    "img" => {
+                        self.img_elements = true;
+                        is_media_image = true;
+                    }
+                    "video" => {
+                        self.media_elements = true;
+                        is_media_image = true;
+                    }
+                    "audio" => self.media_elements = true,
                     "canvas" => self.canvas_elements = true,
                     #[cfg(feature = "script")]
                     "iframe" => frame = true,
@@ -1271,8 +1288,14 @@ impl Document {
                     }
                     _ => {}
                 }
-            } else if &*element.name.local == "canvas" {
-                self.canvas_elements = true;
+            } else {
+                if &*element.name.local == "canvas" {
+                    self.canvas_elements = true;
+                } else if &*element.name.local == "svg"
+                    && &*element.name.ns == "http://www.w3.org/2000/svg"
+                {
+                    is_svg_root = true;
+                }
             }
             template_content = element.template;
             id_value = element.attr("id").map(Box::<str>::from);
@@ -1324,6 +1347,12 @@ impl Document {
             index,
             generation,
         };
+        if is_media_image {
+            self.media_image_nodes.push(id);
+        }
+        if is_svg_root {
+            self.svg_root_nodes.push(id);
+        }
         if let Some(value) = id_value {
             self.id_epoch = self.id_epoch.wrapping_add(1);
             self.ids.entry(value).or_default().push(id);
@@ -1440,6 +1469,14 @@ impl Document {
     /// Whether a `canvas` element was ever created in this arena.
     pub fn has_canvas_elements(&self) -> bool {
         self.canvas_elements
+    }
+
+    pub(crate) fn media_image_nodes(&self) -> &[NodeId] {
+        &self.media_image_nodes
+    }
+
+    pub(crate) fn svg_root_nodes(&self) -> &[NodeId] {
+        &self.svg_root_nodes
     }
 
     /// Starts a render (a cascade and layout that keeps results for the next

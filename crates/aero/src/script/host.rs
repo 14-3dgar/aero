@@ -1477,7 +1477,9 @@ impl Agent {
         let entry = self.entry_mut(index)?;
         let view = Rc::clone(&entry.view);
         let view = view.borrow();
-        let styles = entry.observations.styles(document, &view, entry.epoch)?;
+        let styles = entry
+            .observations
+            .styles_for(document, &view, entry.epoch, Some(node))?;
         let [x, y] =
             ["overflow-x", "overflow-y"].map(|property| styles.resolved(node, "", property));
         let container = [&x, &y]
@@ -1678,7 +1680,7 @@ impl Agent {
         let (observations, epoch) = (&mut entry.observations, entry.epoch);
         Ok(if super::observation::layout_independent(property) {
             observations
-                .styles(document, &view, epoch)?
+                .styles_for(document, &view, epoch, Some(node))?
                 .resolved(node, pseudo, property)
         } else {
             observations
@@ -2909,7 +2911,9 @@ impl Agent {
                 );
                 let view = view_state.borrow();
                 let entry = self.entry_mut(index)?;
-                let styles = entry.observations.styles(&document, &view, entry.epoch)?;
+                let styles = entry
+                    .observations
+                    .styles_for(&document, &view, entry.epoch, Some(node))?;
                 Ok(json!(styles.names(node, request.text(0)?)))
             }
             "innerHTML" | "outerHTML" | "adjacentHTML" => {
