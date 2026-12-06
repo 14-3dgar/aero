@@ -440,7 +440,11 @@ pub(crate) fn prepare_layout_kept<'a>(
             // The next cascade styles query containers at the sizes measured now.
             let mut kept_styles = kept_styles;
             if let (Some(kept), Some(measured)) = (&mut kept_styles, measured) {
-                kept.set_measured(measured);
+                if let Some(restyled_doc) = &restyled {
+                    kept.update_after_container_restyle(doc, restyled_doc, measured);
+                } else {
+                    kept.set_measured(measured);
+                }
             }
             next_kept = Some(KeptLayout {
                 memo: memo.map(std::sync::Arc::new),

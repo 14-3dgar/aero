@@ -6606,12 +6606,12 @@ pub(crate) fn layout_document_memo<'a>(
         });
         sizes.extend(layout.container_sizes.iter().map(|(id, size)| (*id, *size)));
         if changed && let Some(restyled) = styled.restyle_with_container_sizes(document, &sizes) {
-            let (list, final_styles) =
-                layout_document_with_styles(document, &restyled, width, height, images)?;
+            let (list, final_styles, next_memo, _) =
+                layout_document_memo(document, &restyled, width, height, images, None, keep)?;
             return Ok((
                 list,
                 Some(final_styles.unwrap_or(restyled)),
-                None,
+                next_memo,
                 Some(std::sync::Arc::new(sizes)),
             ));
         }

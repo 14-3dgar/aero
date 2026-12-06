@@ -1563,6 +1563,65 @@ impl StylePrior {
         self.measured = Some(sizes);
     }
 
+    /// Updates cached styles and container sizes after a `@container` second
+    /// pass so the next cascade sees consistent `container_sizes` and styles.
+    pub(crate) fn update_after_container_restyle(
+        &mut self,
+        doc: &Document,
+        restyled: &StyledDocument<'_>,
+        sizes: Arc<ContainerSizes>,
+    ) {
+        let len = restyled
+            .tree
+            .styles
+            .keys()
+            .map(|e| e.id.arena_index() + 1)
+            .max()
+            .unwrap_or(0)
+            .max(self.styles.len());
+        if self.styles.len() < len {
+            self.styles.resize_with(len, || None);
+        }
+        let mut pseudos_by_idx: Vec<aero_style::Pseudos> = vec![Default::default(); len];
+        for ((e, p), style) in &restyled.tree.pseudo_styles {
+            let slot = match p {
+                aero_style::PseudoElement::Before => 0,
+                aero_style::PseudoElement::After => 1,
+                aero_style::PseudoElement::Placeholder => 2,
+                _ => continue,
+            };
+            let idx = e.id.arena_index();
+            if idx < len {
+                pseudos_by_idx[idx][slot] = Some(style.clone());
+            }
+        }
+        let flat = doc.has_shadow_trees();
+        for (e, style) in &restyled.tree.styles {
+            let idx = e.id.arena_index();
+            let parent_id = if flat {
+                doc.flat_parent(e.id)
+            } else {
+                doc.node(e.id).parent
+            };
+            let parent = parent_id
+                .and_then(|pid| DomElement::new(doc, pid))
+                .and_then(|pe| restyled.tree.styles.get(&pe).cloned());
+            let prev_state = self.styles[idx]
+                .as_ref()
+                .filter(|k| k.node == e.id)
+                .map_or_else(ElementState::default, |k| k.state);
+            self.styles[idx] = Some(PriorStyle {
+                node: e.id,
+                style: style.clone(),
+                pseudos: std::mem::take(&mut pseudos_by_idx[idx]),
+                parent,
+                state: prev_state,
+            });
+        }
+        self.container_sizes = sizes.clone();
+        self.measured = Some(sizes);
+    }
+
     /// O(1) lookup of an element's (or `::before`/`::after`) computed style by arena index.
     #[cfg(feature = "script")]
     pub(crate) fn style_for(
@@ -1943,14 +2002,23 @@ impl<'a> StyledDocument<'a> {
     ) -> Option<StyledDocument<'a>> {
         let root = document_element(doc)?;
         let mut stylist = self.stylist.borrow_mut();
-        // Styles computed without container sizes stay when no condition
-        // holds with the measured ones.
-        let any_applies = sizes.iter().any(|(id, &size)| {
+        // Skip restyling if none of the containers whose size changed match
+        // any `@container` condition at either their old or new size.
+        let any_changed_applies = sizes.iter().any(|(id, &size)| {
+            let old = self.container_sizes.get(id).copied();
+            if old.is_some_and(|o| same_size(o, size)) {
+                return false;
+            }
             DomElement::new(doc, *id)
                 .and_then(|e| self.tree.get(e))
-                .is_some_and(|s| stylist.container_condition_holds(&s.container_name, size))
+                .is_some_and(|s| {
+                    stylist.container_condition_holds(&s.container_name, size)
+                        || old.is_some_and(|o| {
+                            stylist.container_condition_holds(&s.container_name, o)
+                        })
+                })
         });
-        if !any_applies && self.container_sizes.is_empty() {
+        if !any_changed_applies {
             return None;
         }
         let tree = style_snapshot(
