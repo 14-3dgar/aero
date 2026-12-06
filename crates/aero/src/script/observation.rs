@@ -76,9 +76,73 @@ pub(super) struct ObservationCache {
     pub style_builds: usize,
 }
 
+enum BoxEntry {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+struct BoxIndex {
+    raw: Vec<BoxFragment>,
+    map: HashMap<Owner, BoxEntry>,
+}
+
+impl BoxIndex {
+    fn from_raw(raw: Vec<BoxFragment>) -> Self {
+        let mut map: HashMap<Owner, BoxEntry> =
+            HashMap::with_capacity_and_hasher(raw.len(), Default::default());
+        for (i, fragment) in raw.iter().enumerate() {
+            let idx = i as u32;
+            let owner = (fragment.metrics.node, fragment.metrics.pseudo);
+            match map.entry(owner) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(BoxEntry::One(idx));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut() {
+                    BoxEntry::One(first) => {
+                        let first = *first;
+                        *e.get_mut() = BoxEntry::Many(vec![first, idx]);
+                    }
+                    BoxEntry::Many(v) => v.push(idx),
+                },
+            }
+        }
+        Self { raw, map }
+    }
+
+    fn first(&self, owner: &Owner) -> Option<&BoxFragment> {
+        let idx = match self.map.get(owner)? {
+            BoxEntry::One(i) => *i,
+            BoxEntry::Many(v) => *v.first()?,
+        };
+        self.raw.get(idx as usize)
+    }
+
+    fn contains_key(&self, owner: &Owner) -> bool {
+        self.map.contains_key(owner)
+    }
+
+    fn for_each(&self, owner: &Owner, mut f: impl FnMut(&BoxFragment)) {
+        match self.map.get(owner) {
+            Some(BoxEntry::One(i)) => {
+                if let Some(frag) = self.raw.get(*i as usize) {
+                    f(frag);
+                }
+            }
+            Some(BoxEntry::Many(v)) => {
+                for &i in v {
+                    if let Some(frag) = self.raw.get(i as usize) {
+                        f(frag);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 pub(super) struct Snapshot {
     raw_boxes: std::sync::Mutex<Vec<BoxFragment>>,
-    boxes: std::sync::OnceLock<HashMap<Owner, Vec<BoxFragment>>>,
+    boxes: std::sync::OnceLock<BoxIndex>,
     /// Populated only when `kept.style_prior()` cannot answer lookups (e.g.
     /// `AERO_NO_MEMO`, `::marker` pseudo-styles, or container query restyles).
     styles: Option<StyleMap>,
@@ -518,7 +582,6 @@ impl Snapshot {
         });
         let can_use_prior = !verify
             && !has_marker
-            && !prepared.restyled_containers
             && kept.as_ref().and_then(|k| k.style_prior()).is_some();
         let styles = if can_use_prior {
             None
@@ -544,7 +607,7 @@ impl Snapshot {
         })
     }
 
-    fn boxes(&self) -> &HashMap<Owner, Vec<BoxFragment>> {
+    fn boxes(&self) -> &BoxIndex {
         self.boxes.get_or_init(|| {
             let raw = std::mem::take(
                 &mut *self
@@ -552,15 +615,7 @@ impl Snapshot {
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner()),
             );
-            let mut boxes: HashMap<Owner, Vec<BoxFragment>> =
-                HashMap::with_capacity_and_hasher(raw.len(), Default::default());
-            for fragment in raw {
-                boxes
-                    .entry((fragment.metrics.node, fragment.metrics.pseudo))
-                    .or_default()
-                    .push(fragment);
-            }
-            boxes
+            BoxIndex::from_raw(raw)
         })
     }
 
@@ -583,20 +638,14 @@ impl Snapshot {
     /// The content box size of an element's first box fragment (an iframe's
     /// viewport), if it has one.
     pub fn content_size(&self, node: NodeId) -> Option<(f32, f32)> {
-        let fragment = self.boxes().get(&(node, None))?.first()?;
+        let fragment = self.boxes().first(&(node, None))?;
         Some(fragment.metrics.content_size)
     }
 
     /// The content box of an element's first box fragment in document
     /// coordinates (where an iframe paints its document).
     pub fn content_box(&self, node: NodeId) -> Option<Rect> {
-        Some(
-            self.boxes()
-                .get(&(node, None))?
-                .first()?
-                .metrics
-                .content_box(),
-        )
+        Some(self.boxes().first(&(node, None))?.metrics.content_box())
     }
 
     /// The paint items of the document, for compositing into its embedder
@@ -657,10 +706,7 @@ impl Snapshot {
             };
         }
         let boxes = self.boxes();
-        let Some(first) = boxes
-            .get(&(node, None))
-            .and_then(|boxes| boxes.first())
-        else {
+        let Some(first) = boxes.first(&(node, None)) else {
             return ScrollMetrics::default();
         };
         let metrics = &first.metrics;
@@ -684,11 +730,11 @@ impl Snapshot {
         let (mut extent_x, mut extent_y) = (x + width, y + height);
         let mut pending: Vec<NodeId> = document.children(node).collect();
         while let Some(id) = pending.pop() {
-            for fragment in boxes.get(&(id, None)).into_iter().flatten() {
+            boxes.for_each(&(id, None), |fragment| {
                 let rect = fragment.metrics.border_box;
                 extent_x = extent_x.max(rect.x + rect.width + metrics.padding[1]);
                 extent_y = extent_y.max(rect.y + rect.height + metrics.padding[2]);
-            }
+            });
             pending.extend(document.children(id));
         }
         ScrollMetrics {
@@ -714,11 +760,7 @@ impl Snapshot {
         const THICKNESS: f32 = 6.;
         const INSET: f32 = 2.;
         const MIN_LENGTH: f32 = 20.;
-        let Some(first) = self
-            .boxes()
-            .get(&(node, None))
-            .and_then(|boxes| boxes.first())
-        else {
+        let Some(first) = self.boxes().first(&(node, None)) else {
             return Vec::new();
         };
         let m = self.scroll_metrics(document, node, viewport);
@@ -774,12 +816,11 @@ impl Snapshot {
         offsets: &crate::render::ScrollOffsets,
         height: f32,
     ) -> Vec<Rect> {
-        self.boxes()
-            .get(&(node, None))
-            .into_iter()
-            .flatten()
-            .map(|fragment| fragment.client_rect(scroll, offsets, height))
-            .collect()
+        let mut rects = Vec::new();
+        self.boxes().for_each(&(node, None), |fragment| {
+            rects.push(fragment.client_rect(scroll, offsets, height));
+        });
+        rects
     }
 
     #[cfg(test)]
@@ -824,7 +865,7 @@ fn names(styles: StyleLookup<'_>, node: NodeId, pseudo: &str) -> Vec<String> {
 /// absent only for `layout_independent` properties.
 fn resolved(
     styles: StyleLookup<'_>,
-    boxes: Option<&HashMap<Owner, Vec<BoxFragment>>>,
+    boxes: Option<&BoxIndex>,
     node: NodeId,
     pseudo: &str,
     property: &str,
@@ -847,8 +888,7 @@ fn resolved(
         return String::new();
     };
     let metrics = boxes
-        .and_then(|boxes| boxes.get(&owner))
-        .and_then(|boxes| boxes.first())
+        .and_then(|boxes| boxes.first(&owner))
         .map(|fragment| &fragment.metrics);
     let values: Vec<_> = ids
         .into_iter()
@@ -1047,14 +1087,13 @@ impl Snapshot {
     /// ignoring transforms. None when the element has no box.
     pub fn offset(&self, document: &Document, node: NodeId) -> Option<(Option<NodeId>, Rect)> {
         let boxes = self.boxes();
-        let fragments = boxes.get(&(node, None))?;
-        let first = fragments.first()?.metrics.border_box;
+        let first = boxes.first(&(node, None))?.metrics.border_box;
         let (mut right, mut bottom) = (first.x + first.width, first.y + first.height);
-        for fragment in fragments {
+        boxes.for_each(&(node, None), |fragment| {
             let rect = fragment.metrics.border_box;
             right = right.max(rect.x + rect.width);
             bottom = bottom.max(rect.y + rect.height);
-        }
+        });
         let html_name = |id: NodeId, names: &[&str]| {
             matches!(&document.node(id).kind, NodeKind::Element(e)
                 if &*e.name.ns == "http://www.w3.org/1999/xhtml" && names.contains(&&*e.name.local))
@@ -1080,7 +1119,7 @@ impl Snapshot {
         }
         let origin = parent
             .filter(|&id| !html_name(id, &["body"]))
-            .and_then(|id| boxes.get(&(id, None))?.first())
+            .and_then(|id| boxes.first(&(id, None)))
             .map_or((0., 0.), |fragment| {
                 let metrics = &fragment.metrics;
                 (

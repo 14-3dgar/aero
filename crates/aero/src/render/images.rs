@@ -1043,7 +1043,7 @@ pub(crate) struct SvgMemo {
     /// Document `id_epoch` when sprite references were resolved.
     id_epoch: u64,
     /// All connected inline `<svg>` elements in the document.
-    svg_nodes: Vec<NodeId>,
+    svg_nodes: Arc<Vec<NodeId>>,
     /// Every inline SVG got an entry.
     complete: bool,
     entries: HashMap<NodeId, SvgEntry>,
@@ -1337,17 +1337,6 @@ pub(crate) fn load_inline_svgs_kept(
     let svg_epoch = doc.svg_epoch();
     let id_epoch = doc.id_epoch();
     let reuse_nodes = prior.filter(|p| p.svg_epoch == svg_epoch);
-    let mut memo = SvgMemo {
-        version: doc.version(),
-        generation: styled.generation,
-        svg_epoch,
-        id_epoch,
-        svg_nodes: reuse_nodes
-            .map(|p| p.svg_nodes.clone())
-            .unwrap_or_default(),
-        complete: true,
-        entries: HashMap::default(),
-    };
     let verify = prior.is_some() && std::env::var_os("AERO_VERIFY_MEMO").is_some();
     // Subtrees the cascade found unchanged since the cascade `prior` was built
     // after (no node changed, every style kept) keep all their entries, so the
@@ -1356,33 +1345,81 @@ pub(crate) fn load_inline_svgs_kept(
         prior.filter(|prior| prior.complete && styled.prior_generation == Some(prior.generation));
     let mut by_id: Option<HashMap<String, NodeId>> = None;
     let mut walk: Vec<NodeId> = Vec::new();
-    let mut pending = match reuse_nodes {
-        Some(p) => p.svg_nodes.clone(),
-        None => vec![doc.root],
+
+    if let Some(p) = reuse_nodes {
+        let mut memo = SvgMemo {
+            version: doc.version(),
+            generation: styled.generation,
+            svg_epoch,
+            id_epoch,
+            svg_nodes: Arc::clone(&p.svg_nodes),
+            complete: true,
+            entries: HashMap::with_capacity_and_hasher(p.svg_nodes.len(), Default::default()),
+        };
+        if !p.svg_nodes.is_empty() {
+            cache.svgs.reserve(p.svg_nodes.len());
+            for &id in p.svg_nodes.iter() {
+                if let Some(prior) = pruned
+                    && styled.is_unchanged(doc, id)
+                    && let Some(entry) = prior.entries.get(&id)
+                    && entry_can_prune(entry, prior, id_epoch, doc, styled)
+                {
+                    cache.svgs.insert(id, entry.image.clone());
+                    memo.entries.insert(id, entry.clone());
+                    continue;
+                }
+                if DomElement::new(doc, id).is_some() {
+                    resolve_inline_svg(
+                        cache, &mut memo, doc, styled, prior, id, id_epoch, verify, &mut by_id,
+                        &mut walk,
+                    );
+                }
+            }
+        }
+        if verify {
+            let mut fresh_cache = ImageCache::default();
+            let fresh = load_inline_svgs_kept(&mut fresh_cache, doc, styled, None);
+            let xml = |c: &ImageCache| {
+                let mut v: Vec<_> = c
+                    .svgs
+                    .iter()
+                    .map(|(id, i)| (*id, i.svg.xml.clone()))
+                    .collect();
+                v.sort_by_key(|(id, _)| (id.arena_index(), id.generation()));
+                v
+            };
+            super::memo_check::checked();
+            if xml(&fresh_cache) != xml(cache) || fresh.entries.len() != memo.entries.len() {
+                super::memo_check::mismatch();
+                eprintln!("svg prune mismatch");
+            }
+        }
+        return memo;
+    }
+
+    let mut discovered_nodes: Vec<NodeId> = Vec::new();
+    let mut memo = SvgMemo {
+        version: doc.version(),
+        generation: styled.generation,
+        svg_epoch,
+        id_epoch,
+        svg_nodes: Arc::new(Vec::new()),
+        complete: true,
+        entries: HashMap::default(),
     };
+    let mut pending = vec![doc.root];
     while let Some(id) = pending.pop() {
-        if let Some(prior) = pruned
-            && styled.is_unchanged(doc, id)
-            && (reuse_nodes.is_none()
-                || prior
-                    .entries
-                    .get(&id)
-                    .is_some_and(|e| entry_can_prune(e, prior, id_epoch, doc, styled)))
-        {
+        if pruned.is_some() && styled.is_unchanged(doc, id) {
             continue;
         }
-        if reuse_nodes.is_none()
-            && let Some(root) = doc.shadow_root(id)
-        {
+        if let Some(root) = doc.shadow_root(id) {
             pending.push(root);
         }
         let Some(_) = DomElement::new(doc, id) else {
-            if reuse_nodes.is_none() {
-                let mut child = doc.node(id).last_child;
-                while let Some(c) = child {
-                    pending.push(c);
-                    child = doc.node(c).previous_sibling;
-                }
+            let mut child = doc.node(id).last_child;
+            while let Some(c) = child {
+                pending.push(c);
+                child = doc.node(c).previous_sibling;
             }
             continue;
         };
@@ -1391,9 +1428,7 @@ pub(crate) fn load_inline_svgs_kept(
         };
         if &*element.name.ns == SVG_NS {
             if &*element.name.local == "svg" {
-                if reuse_nodes.is_none() {
-                    memo.svg_nodes.push(id);
-                }
+                discovered_nodes.push(id);
                 resolve_inline_svg(
                     cache, &mut memo, doc, styled, prior, id, id_epoch, verify, &mut by_id,
                     &mut walk,
@@ -1413,9 +1448,7 @@ pub(crate) fn load_inline_svgs_kept(
                 && doc.get(id).is_some()
                 && !memo.entries.contains_key(&id)
             {
-                if reuse_nodes.is_none() {
-                    memo.svg_nodes.push(id);
-                }
+                discovered_nodes.push(id);
                 if entry_can_prune(entry, prior, id_epoch, doc, styled) {
                     cache.svgs.insert(id, entry.image.clone());
                     memo.entries.insert(id, entry.clone());
@@ -1455,6 +1488,7 @@ pub(crate) fn load_inline_svgs_kept(
             }
         }
     }
+    memo.svg_nodes = Arc::new(discovered_nodes);
     memo
 }
 
