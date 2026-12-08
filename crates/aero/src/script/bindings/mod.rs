@@ -233,6 +233,7 @@ pub(super) enum Item {
     Int(i32),
     Num(f64),
     Str(String),
+    Bytes(Vec<u8>),
     Null,
 }
 
@@ -391,6 +392,20 @@ impl Ret {
                                     return false;
                                 }
                                 value.set(StringValue(&*string));
+                            }
+                            Item::Bytes(bytes) => {
+                                rooted!(&in(cx) let mut obj = std::ptr::null_mut::<jsapi::JSObject>());
+                                if mozjs::typedarray::Uint8Array::create(
+                                    cx,
+                                    mozjs::typedarray::CreateWith::Slice(&bytes),
+                                    obj.handle_mut(),
+                                )
+                                .is_err()
+                                    || obj.get().is_null()
+                                {
+                                    return false;
+                                }
+                                value.set(ObjectValue(obj.get()));
                             }
                         }
                         if !JS_DefineElement(

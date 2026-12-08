@@ -47,10 +47,13 @@
     return values.length ? values.join(', ') : null;
   };
   const xhrBytes = state => {
-    if (state.bytes === null) state.bytes = state.latin1 === undefined ? utf8Encode(state.text) : Uint8Array.from(state.latin1, c => c.charCodeAt(0));
+    if (state.bytes === null) state.bytes = utf8Encode(state.text ?? '');
     return state.bytes;
   };
-  const xhrText = state => state.text.charCodeAt(0) === 0xFEFF ? state.text.slice(1) : state.text;
+  const xhrText = state => {
+    if (state.text === null) state.text = utf8Decode(state.bytes, false, false).text;
+    return state.text.charCodeAt(0) === 0xFEFF ? state.text.slice(1) : state.text;
+  };
   const xhrDocument = state => {
     if (state.document !== undefined) return state.document;
     const mime = xhrMime(state);
@@ -68,7 +71,7 @@
     const sent = state.send;
     state.send = false;
     state.failed = true;
-    Object.assign(state, {status: 0, statusText: '', responseHeaders: [], text: '', latin1: undefined, bytes: null, document: undefined});
+    Object.assign(state, {status: 0, statusText: '', responseHeaders: [], text: '', bytes: null, document: undefined});
     if (!sent && type === 'abort') return;
     xhrReadyState(xhr, state, 4);
     if (state.uploading) {
@@ -81,7 +84,7 @@
     if (state.timer !== null) { xhrTimers.clear(state.timer); state.timer = null; }
     state.id = null;
     if (result === null) { xhrFail(xhr, state, 'error'); return; }
-    const [url, type, status, statusText, , headers, text, latin1] = result;
+    const [url, type, status, statusText, , headers, text, rawBytes] = result;
     if (type === 'opaque' || type === 'opaqueredirect') { xhrFail(xhr, state, 'error'); return; }
     if (state.uploading) {
       state.uploading = false;
@@ -90,10 +93,10 @@
     }
     Object.assign(state, {responseURL: url.replace(/#.*$/, ''), status: Number(status), statusText,
       responseHeaders: JSON.parse(headers).map(([name, value]) => [name.toLowerCase(), value]),
-      text: state.method === 'HEAD' ? '' : text, latin1: state.method === 'HEAD' ? undefined : latin1, bytes: null, document: undefined});
+      text: state.method === 'HEAD' ? '' : text, bytes: state.method === 'HEAD' ? null : (rawBytes ?? null), document: undefined});
     xhrReadyState(xhr, state, 2);
     if (state.readyState !== 2 || state.id !== null) return;
-    const loaded = state.latin1 === undefined ? xhrBytes(state).length : state.latin1.length;
+    const loaded = state.bytes !== null ? state.bytes.length : xhrBytes(state).length;
     const length = Number(xhrHeader(state, 'content-length'));
     const progress = {loaded, total: Number.isFinite(length) && length > 0 ? length : 0, lengthComputable: Number.isFinite(length) && length > 0};
     xhrReadyState(xhr, state, 3);
@@ -110,7 +113,7 @@
       xhrStates.set(this, {readyState: 0, method: 'GET', url: null, async: true, requestHeaders: [], send: false, failed: false,
         id: null, timer: null, timeout: 0, withCredentials: false, responseType: '', overrideMime: null,
         upload: new XMLHttpRequestUpload(XHR_TOKEN), uploading: false, uploadSize: 0,
-        status: 0, statusText: '', responseURL: '', responseHeaders: [], text: '', latin1: undefined, bytes: null, document: undefined});
+        status: 0, statusText: '', responseURL: '', responseHeaders: [], text: '', bytes: null, document: undefined});
     }
     get readyState() { return xhrState(this).readyState; }
     get upload() { return xhrState(this).upload; }
@@ -129,7 +132,7 @@
       if (state.timer !== null) { xhrTimers.clear(state.timer); state.timer = null; }
       Object.assign(state, {method: XHR_NORMALIZED_METHODS.includes(upper) ? upper : method, url: record[0], async: arguments.length < 3 || !!async,
         requestHeaders: [], send: false, failed: false, id: null, uploading: false,
-        status: 0, statusText: '', responseURL: '', responseHeaders: [], text: '', latin1: undefined, bytes: null, document: undefined});
+        status: 0, statusText: '', responseURL: '', responseHeaders: [], text: '', bytes: null, document: undefined});
       if (state.readyState !== 1) xhrReadyState(this, state, 1);
     }
     setRequestHeader(name, value) {

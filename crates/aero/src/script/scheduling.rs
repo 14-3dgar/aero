@@ -514,6 +514,7 @@ impl<'a> Scheduler<'a> {
             &mut self.total_bytes,
         )?;
         if decoded.code.len() >= 32 * 1024
+            && (entry.schedule != Schedule::Async || !self.asynchronous.is_empty())
             && let Some(url) = &decoded.name
         {
             super::code_cache::precompile_async(url.clone(), decoded.code.clone());

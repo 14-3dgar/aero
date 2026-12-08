@@ -570,14 +570,10 @@
           headers: local.headers}, {text: null, bytes: local.bytes}, false);
       } else {
         if (result === null) { entry.reject(new TypeError('Failed to fetch')); return; }
-        const [url, type, status, statusText, redirected, headers, text, latin1] = result;
-        let bytes = null;
-        if (latin1 !== undefined) {
-          bytes = new Uint8Array(latin1.length);
-          for (let index = 0; index < latin1.length; ++index) bytes[index] = latin1.charCodeAt(index);
-        }
+        const [url, type, status, statusText, redirected, headers, text, rawBytes] = result;
+        const bytes = rawBytes === undefined ? null : rawBytes;
         response = fetchedResponse({url, type, status: Number(status), statusText, redirected: redirected === '1',
-          headers: JSON.parse(headers)}, {text, bytes}, entry.head);
+          headers: JSON.parse(headers)}, {text: text ?? null, bytes}, entry.head);
       }
       const state = responseStates.get(response);
       if (state.body !== null) watchAbort(state, entry.signal);

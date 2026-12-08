@@ -522,23 +522,24 @@ native!(fetch_take, false, realm, |ctx| {
             body: bytes,
         }
     };
+use super::{Item, Items};
     let mut record = vec![
-        response.url,
-        response.kind,
-        response.status.to_string(),
-        response.status_text,
-        if response.redirected { "1" } else { "" }.into(),
-        serde_json::to_string(&response.headers)?,
+        Item::Str(response.url),
+        Item::Str(response.kind),
+        Item::Str(response.status.to_string()),
+        Item::Str(response.status_text),
+        Item::Str(if response.redirected { "1" } else { "" }.into()),
+        Item::Str(serde_json::to_string(&response.headers)?),
     ];
     match String::from_utf8(response.body) {
-        Ok(text) => record.push(text),
+        Ok(text) => record.push(Item::Str(text)),
         Err(error) => {
             let bytes = error.into_bytes();
-            record.push(String::from_utf8_lossy(&bytes).into_owned());
-            record.push(bytes.into_iter().map(char::from).collect());
+            record.push(Item::Null);
+            record.push(Item::Bytes(bytes));
         }
     }
-    Ok(Some(Strings(record)))
+    Ok(Some(Items(record)))
 });
 
 #[cfg(test)]
