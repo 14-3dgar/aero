@@ -41,6 +41,7 @@ impl CascadeLevel {
 }
 
 /// One selector of one rule, flattened for indexing.
+#[derive(Clone)]
 struct IndexedSelector {
     selector: Arc<Selector>,
     origin: Origin,
@@ -746,7 +747,7 @@ fn layer_ranks<'s>(sheets: impl Iterator<Item = &'s Stylesheet>) -> HashMap<Arc<
 /// The rank of unlayered rules: after every layer.
 const UNLAYERED: u32 = u32::MAX - 1;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RuleIndex {
     by_id: FxHashMap<String, Vec<usize>>,
     by_class: FxHashMap<String, Vec<usize>>,
@@ -880,6 +881,10 @@ struct RuleData {
     revalidation: RuleIndex,
     /// Rules of shadow trees, by tree scope.
     scoped: FxHashMap<u32, ScopedRules>,
+    /// Next rule source-order index to assign when incrementally appending sheets.
+    next_order: u32,
+    /// Whether any indexed sheet declared `@layer` rules.
+    has_layers: bool,
     /// Whether any selector uses `:has()`, computed on first use.
     uses_has: std::sync::OnceLock<bool>,
     uses_sibling_combinators: std::sync::OnceLock<bool>,
@@ -888,7 +893,7 @@ struct RuleData {
 }
 
 /// The rules of the sheets of one shadow tree scope (CSS Scoping 1).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ScopedRules {
     /// Rules for the elements of the tree.
     index: [RuleIndex; 5],
@@ -921,6 +926,28 @@ impl RuleDataKey {
             && self.device == *device
             && self.scopes == scopes
             && self.sheets.len() == sheets.len()
+            && self
+                .sheets
+                .iter()
+                .zip(sheets)
+                .all(|((o1, s1), (o2, s2))| o1 == o2 && Arc::ptr_eq(s1, s2))
+    }
+
+    fn is_prefix_of(
+        &self,
+        sheets: &[(Origin, Arc<Stylesheet>)],
+        scopes: &[u32],
+        device: &Device,
+        quirks: bool,
+    ) -> bool {
+        let len = self.sheets.len();
+        len > 0
+            && len < sheets.len()
+            && self.quirks == quirks
+            && self.device == *device
+            && self.scopes.len() == len
+            && scopes.len() >= len
+            && self.scopes.as_slice() == &scopes[..len]
             && self
                 .sheets
                 .iter()
@@ -1140,12 +1167,37 @@ impl Stylist {
             self.rules = rules;
             return;
         }
-        self.rules = Arc::new(RuleData::build(
-            &self.sheets,
-            &self.scopes,
-            &self.device,
-            quirks,
-        ));
+        // If a cached RuleData is a strict prefix of our sheets and neither the
+        // prefix nor the newly appended sheets use `@layer`, clone the prefix
+        // index and incrementally index only the appended sheets.
+        let prefix = RULE_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            cache
+                .iter()
+                .filter(|(key, rules)| {
+                    !rules.has_layers
+                        && key.is_prefix_of(&self.sheets, &self.scopes, &self.device, quirks)
+                        && self.sheets[key.sheets.len()..]
+                            .iter()
+                            .all(|(_, s)| s.layer_order.is_empty())
+                })
+                .max_by_key(|(key, _)| key.sheets.len())
+                .map(|(key, rules)| (key.sheets.len(), Arc::clone(rules)))
+        });
+        let built = if let Some((prefix_len, prev)) = prefix {
+            let mut data = prev.clone_for_append();
+            data.extend_unlayered(
+                &self.sheets,
+                &self.scopes,
+                prefix_len,
+                &self.device,
+                quirks,
+            );
+            data
+        } else {
+            RuleData::build(&self.sheets, &self.scopes, &self.device, quirks)
+        };
+        self.rules = Arc::new(built);
         RULE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.len() >= RULE_CACHE_SIZE {
@@ -2143,6 +2195,126 @@ fn compound_keys(simples: &[Simple]) -> Vec<IndexKey> {
 }
 
 impl RuleData {
+    fn clone_for_append(&self) -> Self {
+        Self {
+            keyframes: self.keyframes.clone(),
+            selectors: self.selectors.clone(),
+            index: self.index.clone(),
+            revalidation: self.revalidation.clone(),
+            scoped: self.scoped.clone(),
+            next_order: self.next_order,
+            has_layers: self.has_layers,
+            uses_has: std::sync::OnceLock::new(),
+            uses_sibling_combinators: std::sync::OnceLock::new(),
+            has_anchors: std::sync::OnceLock::new(),
+            nth_ancestor_compounds: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn index_sheet(
+        &mut self,
+        origin: Origin,
+        sheet: &Stylesheet,
+        scope: u32,
+        ranks: Option<&HashMap<Arc<str>, u32>>,
+        device: &Device,
+        quirks: bool,
+        order: &mut u32,
+    ) {
+        for k in &sheet.keyframes {
+            self.keyframes
+                .entry(scope)
+                .or_default()
+                .insert(k.name.clone(), Arc::new(k.clone()));
+        }
+        sheet.for_each_rule_in_containers(device, |rule, container| {
+            let layer = ranks
+                .and_then(|ranks| rule.layer.as_ref().and_then(|name| ranks.get(name).copied()))
+                .unwrap_or(UNLAYERED);
+            let declarations = &rule.declarations;
+            for selector in &rule.selectors {
+                let i = self.selectors.len();
+                let Some(slot) = pseudo_slot(selector.pseudo_element) else {
+                    continue;
+                };
+                let host = selector.is_host_rule();
+                // `:is(:host, .a)` may match both the host and shadow elements.
+                let host_only = selector.is_host_only_rule();
+                let slotted = selector.slotted.as_deref();
+                if scope == ANY_SCOPE || scope == DOCUMENT_SCOPE {
+                    // The document tree has no host and no assigned slots.
+                    if host_only || slotted.is_some() {
+                        continue;
+                    }
+                    for key in index_keys(selector) {
+                        if selector.needs_revalidation()
+                            || selector.ancestors_beyond_attributes()
+                        {
+                            self.revalidation.insert(key.clone(), i);
+                        }
+                        self.index[slot].insert(key, i);
+                    }
+                } else {
+                    let rules = self.scoped.entry(scope).or_default();
+                    if let Some(inner) = slotted {
+                        for key in compound_keys(inner) {
+                            rules.slotted[slot].insert(key, i);
+                        }
+                    } else {
+                        if host {
+                            for key in index_keys(selector) {
+                                rules.host[slot].insert(key, i);
+                            }
+                        }
+                        // A `:host` subject alone matches only the featureless host.
+                        if !host_only {
+                            for key in index_keys(selector) {
+                                if selector.needs_revalidation()
+                                    || selector.ancestors_beyond_attributes()
+                                {
+                                    rules.revalidation.insert(key.clone(), i);
+                                }
+                                rules.index[slot].insert(key, i);
+                            }
+                        }
+                    }
+                }
+                self.selectors.push(IndexedSelector {
+                    selector: selector.clone(),
+                    origin,
+                    scope,
+                    order: *order,
+                    layer,
+                    ancestor_hashes: ancestor_hashes(selector, quirks),
+                    container: container.cloned(),
+                    declarations: declarations.clone(),
+                    sets_content: declarations.iter().any(|d| d.id == LonghandId::Content),
+                });
+            }
+            *order += 1;
+        });
+    }
+
+    fn extend_unlayered(
+        &mut self,
+        sheets: &[(Origin, Arc<Stylesheet>)],
+        scopes: &[u32],
+        start_sheet: usize,
+        device: &Device,
+        quirks: bool,
+    ) {
+        let scope_of = |i: usize, origin: Origin| match origin {
+            Origin::Author => scopes.get(i).copied().unwrap_or(DOCUMENT_SCOPE),
+            _ => ANY_SCOPE,
+        };
+        let mut order = self.next_order;
+        for (sheet_index, (origin, sheet)) in sheets.iter().enumerate().skip(start_sheet) {
+            let scope = scope_of(sheet_index, *origin);
+            self.index_sheet(*origin, sheet, scope, None, device, quirks, &mut order);
+        }
+        self.next_order = order;
+    }
+
     fn build(
         sheets: &[(Origin, Arc<Stylesheet>)],
         scopes: &[u32],
@@ -2154,101 +2326,34 @@ impl RuleData {
             Origin::Author => scopes.get(i).copied().unwrap_or(DOCUMENT_SCOPE),
             _ => ANY_SCOPE,
         };
-        for (i, (origin, sheet)) in sheets.iter().enumerate() {
-            for k in &sheet.keyframes {
-                data.keyframes
-                    .entry(scope_of(i, *origin))
-                    .or_default()
-                    .insert(k.name.clone(), Arc::new(k.clone()));
-            }
-        }
+        data.has_layers = sheets.iter().any(|(_, s)| !s.layer_order.is_empty());
         let mut order = 0u32;
         // Layers are ordered per origin and tree.
         let mut ranks: HashMap<(Origin, u32), HashMap<Arc<str>, u32>> = HashMap::new();
-        for (i, (origin, _)) in sheets.iter().enumerate() {
-            let key = (*origin, scope_of(i, *origin));
-            if ranks.contains_key(&key) {
-                continue;
+        if data.has_layers {
+            for (i, (origin, _)) in sheets.iter().enumerate() {
+                let key = (*origin, scope_of(i, *origin));
+                if ranks.contains_key(&key) {
+                    continue;
+                }
+                let same = sheets
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, (o, _))| (*o, scope_of(*j, *o)) == key)
+                    .map(|(_, (_, s))| &**s);
+                ranks.insert(key, layer_ranks(same));
             }
-            let same = sheets
-                .iter()
-                .enumerate()
-                .filter(|(j, (o, _))| (*o, scope_of(*j, *o)) == key)
-                .map(|(_, (_, s))| &**s);
-            ranks.insert(key, layer_ranks(same));
         }
         for (sheet_index, (origin, sheet)) in sheets.iter().enumerate() {
             let scope = scope_of(sheet_index, *origin);
-            let ranks = &ranks[&(*origin, scope)];
-            sheet.for_each_rule_in_containers(device, |rule, container| {
-                let layer = rule
-                    .layer
-                    .as_ref()
-                    .and_then(|name| ranks.get(name).copied())
-                    .unwrap_or(UNLAYERED);
-                let declarations = &rule.declarations;
-                for selector in &rule.selectors {
-                    let i = data.selectors.len();
-                    let Some(slot) = pseudo_slot(selector.pseudo_element) else {
-                        continue;
-                    };
-                    let host = selector.is_host_rule();
-                    // `:is(:host, .a)` may match both the host and shadow elements.
-                    let host_only = selector.is_host_only_rule();
-                    let slotted = selector.slotted.as_deref();
-                    if scope == ANY_SCOPE || scope == DOCUMENT_SCOPE {
-                        // The document tree has no host and no assigned slots.
-                        if host_only || slotted.is_some() {
-                            continue;
-                        }
-                        for key in index_keys(selector) {
-                            if selector.needs_revalidation()
-                                || selector.ancestors_beyond_attributes()
-                            {
-                                data.revalidation.insert(key.clone(), i);
-                            }
-                            data.index[slot].insert(key, i);
-                        }
-                    } else {
-                        let rules = data.scoped.entry(scope).or_default();
-                        if let Some(inner) = slotted {
-                            for key in compound_keys(inner) {
-                                rules.slotted[slot].insert(key, i);
-                            }
-                        } else {
-                            if host {
-                                for key in index_keys(selector) {
-                                    rules.host[slot].insert(key, i);
-                                }
-                            }
-                            // A `:host` subject alone matches only the featureless host.
-                            if !host_only {
-                                for key in index_keys(selector) {
-                                    if selector.needs_revalidation()
-                                        || selector.ancestors_beyond_attributes()
-                                    {
-                                        rules.revalidation.insert(key.clone(), i);
-                                    }
-                                    rules.index[slot].insert(key, i);
-                                }
-                            }
-                        }
-                    }
-                    data.selectors.push(IndexedSelector {
-                        selector: selector.clone(),
-                        origin: *origin,
-                        scope,
-                        order,
-                        layer,
-                        ancestor_hashes: ancestor_hashes(selector, quirks),
-                        container: container.cloned(),
-                        declarations: declarations.clone(),
-                        sets_content: declarations.iter().any(|d| d.id == LonghandId::Content),
-                    });
-                }
-                order += 1;
-            });
+            let sheet_ranks = if data.has_layers {
+                ranks.get(&(*origin, scope))
+            } else {
+                None
+            };
+            data.index_sheet(*origin, sheet, scope, sheet_ranks, device, quirks, &mut order);
         }
+        data.next_order = order;
         data
     }
 }
