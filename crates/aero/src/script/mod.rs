@@ -188,7 +188,7 @@ impl ScriptEngine {
                     SourcePhase::Dynamic => {
                         host::take_external().map(|request| Source::unavailable(request.node))
                     }
-                    SourcePhase::TurnStart => None,
+                    SourcePhase::TurnStart | SourcePhase::FeedHtml(_, _) => None,
                 }
                 .into())
             },
@@ -296,6 +296,7 @@ impl ScriptEngine {
                 .as_mut()
                 .map(|serial| serial as &mut dyn resources::ResourceLoader),
             false,
+            false,
         )
     }
 
@@ -309,7 +310,7 @@ impl ScriptEngine {
         view: ScriptView,
         loader: &mut dyn resources::ResourceLoader,
     ) -> Result<ScriptResult> {
-        self.drive_resources(bytes, budget, None, view, Some(loader), false)
+        self.drive_resources(bytes, budget, None, view, Some(loader), false, false)
     }
     /// Retain the VM with the same task loader. The host still supplies turns;
     /// waking an idle session for resource/timer readiness remains host-owned.
@@ -321,7 +322,7 @@ impl ScriptEngine {
         loader: &mut dyn resources::ResourceLoader,
         driver: &mut SessionDriver<'_>,
     ) -> Result<ScriptResult> {
-        self.drive_resources(bytes, budget, Some(driver), view, Some(loader), false)
+        self.drive_resources(bytes, budget, Some(driver), view, Some(loader), false, false)
     }
     /// Pause parsing/loading at unavailable external work so the host can
     /// paint and dispatch commands. Initial load execution retains its allowance
@@ -334,8 +335,21 @@ impl ScriptEngine {
         loader: &mut dyn resources::ResourceLoader,
         driver: &mut SessionDriver<'_>,
     ) -> Result<ScriptResult> {
-        self.drive_resources(bytes, budget, Some(driver), view, Some(loader), true)
+        self.drive_resources(bytes, budget, Some(driver), view, Some(loader), true, false)
     }
+    /// Like [`Self::with_progressive_html_session_loader`], but `bytes` is only
+    /// the initial HTML prefix; further chunks arrive via [`SessionAction::FeedHtml`].
+    pub fn with_streaming_html_session_loader(
+        &self,
+        bytes: &[u8],
+        budget: Duration,
+        view: ScriptView,
+        loader: &mut dyn resources::ResourceLoader,
+        driver: &mut SessionDriver<'_>,
+    ) -> Result<ScriptResult> {
+        self.drive_resources(bytes, budget, Some(driver), view, Some(loader), true, true)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn drive_resources(
         &self,
         bytes: &[u8],
@@ -344,6 +358,7 @@ impl ScriptEngine {
         view: ScriptView,
         loader: Option<&mut dyn resources::ResourceLoader>,
         progressive: bool,
+        streaming: bool,
     ) -> Result<ScriptResult> {
         use scheduling::{Schedule, Scheduler};
         let allow_async = loader
@@ -357,13 +372,23 @@ impl ScriptEngine {
         let document = Rc::new(RefCell::new(Document::new()));
         // The top-level document is realm 0; child documents' loaders are
         // stepped by `browsing_context::poll` in the same loop.
-        let mut top = browsing_context::DocumentLoader::new(
-            0,
-            Rc::clone(&document),
-            Rc::clone(&view),
-            bytes,
-            self.limits.max_nodes,
-        )?;
+        let mut top = if streaming {
+            browsing_context::DocumentLoader::new_streaming(
+                0,
+                Rc::clone(&document),
+                Rc::clone(&view),
+                bytes,
+                self.limits.max_nodes,
+            )?
+        } else {
+            browsing_context::DocumentLoader::new(
+                0,
+                Rc::clone(&document),
+                Rc::clone(&view),
+                bytes,
+                self.limits.max_nodes,
+            )?
+        };
         // A progressive (renderer process) host supplies the stylesheets
         // links inserted after the load need, as render inputs.
         top.host_styles = progressive;
@@ -379,6 +404,10 @@ impl ScriptEngine {
             if matches!(phase, SourcePhase::TurnStart) {
                 wait_tasks = 0;
                 timer_last = false;
+                return Ok(SourceStep::Done);
+            }
+            if let SourcePhase::FeedHtml(chunk, eof) = phase {
+                top.feed_html(&chunk, eof)?;
                 return Ok(SourceStep::Done);
             }
             let tasks = matches!(phase, SourcePhase::Dynamic);
@@ -858,6 +887,9 @@ fn evaluate_turn(
                 drain_dynamic(runtime, global, value, next_source, errors, budget)?;
             }
         }
+        SessionAction::FeedHtml { chunk, eof } => {
+            next_source(SourcePhase::FeedHtml(chunk, eof))?;
+        }
         SessionAction::Advance(now) => {
             // The turn runs tasks until none is runnable at `now` (or the real
             // clock, if later), the budget is spent or the task limit is hit.
@@ -946,11 +978,12 @@ impl LoadStage {
         }
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SourcePhase {
     Parser,
     Dynamic,
     TurnStart,
+    FeedHtml(Vec<u8>, bool),
 }
 
 fn evaluate_source(
@@ -1173,6 +1206,11 @@ fn run_task(
         event_loop::end_task();
         return;
     }
+    let perf = std::env::var_os("AERO_PERF").is_some();
+    let task_start = perf.then(Instant::now);
+    let task_label = if perf { format!("{task:?}") } else { String::new() };
+    let mut exec_ns = 0u128;
+    let mut jobs_ns = 0u128;
     let frame = matches!(task, event_loop::Task::Frame { .. });
     let mut calls = task.calls().into_iter();
     while let Some((kind, id, argument)) = calls.next() {
@@ -1212,8 +1250,15 @@ fn run_task(
                 errors.push(host::take_exception(cx));
             }
         }
+        let t_jobs = perf.then(Instant::now);
+        if let Some(t) = t_jobs {
+            exec_ns += t.duration_since(active_start).as_nanos();
+        }
         unsafe {
             RunJobs(runtime.cx());
+        }
+        if let Some(t) = t_jobs {
+            jobs_ns += t.elapsed().as_nanos();
         }
         console::report_rejections(runtime.cx(), global);
         budget.settle(&watchdog, active_start.elapsed(), errors);
@@ -1221,12 +1266,26 @@ fn run_task(
     if let Some(id) = interval {
         event_loop::repeat_timer(id);
     }
+    let t_render = perf.then(Instant::now);
     if frame && !budget.expired() && std::env::var_os("AERO_LAZY_RENDERING").is_none() {
         host::update_rendering();
     }
+    let render_ms = t_render.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     event_loop::end_task();
     browsing_context::discard_closed_workers(runtime.cx());
+    let t_sweep = perf.then(Instant::now);
     sweep_wrappers(runtime, global);
+    if let (Some(t0), Some(ts)) = (task_start, t_sweep) {
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if total_ms >= 5.0 {
+            let sweep_ms = ts.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "perf task total={total_ms:.1}ms exec={:.1}ms jobs={:.1}ms render={render_ms:.1}ms sweep={sweep_ms:.1}ms {task_label}",
+                exec_ns as f64 / 1e6,
+                jobs_ns as f64 / 1e6,
+            );
+        }
+    }
 }
 
 /// Kind of the kernel call that sweeps node wrappers (kernel.js `sweep`).
@@ -1388,6 +1447,8 @@ pub enum SessionAction {
     /// Call cached `input.js` dispatcher without compiling JS source.
     CallInput(Vec<InputCall>),
     Advance(f64),
+    /// Append more HTML bytes to a streaming document parser.
+    FeedHtml { chunk: Vec<u8>, eof: bool },
     /// Evaluate an expression and keep its JSON value (or thrown error) for
     /// `take_query_result` in the next driver call.
     Query(String),

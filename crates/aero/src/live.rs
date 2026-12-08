@@ -89,6 +89,7 @@ pub fn prespawn(executable: PathBuf, benchmark: bool) {
 /// Speculatively compiles a large classic script on the idle prespawned
 /// renderer (`SPARE`) while the page's HTML is still streaming in, so its
 /// stencil is already in `code_cache` when the parser reaches `<script src>`.
+#[allow(dead_code)]
 pub(crate) fn precompile_on_spare(url: String, bytes: Vec<u8>) {
     if bytes.len() < 32 * 1024 {
         return;
@@ -99,7 +100,15 @@ pub(crate) fn precompile_on_spare(url: String, bytes: Vec<u8>) {
     if let Ok(mut spare) = SPARE.lock()
         && let Some(spare) = spare.as_mut()
     {
-        let _ = spare.client.precompile(url, source);
+        let perf = std::env::var_os("AERO_PERF").is_some();
+        let t_pre = perf.then(Instant::now);
+        let _ = spare.client.precompile(url.clone(), source);
+        if let Some(t) = t_pre {
+            eprintln!(
+                "perf precompile_on_spare={:.1}ms url={url}",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 }
 
@@ -172,9 +181,24 @@ fn dump_frame(width: u32, height: u32, pixels: &[u8]) {
     }
 }
 
+/// Input to a live page: either a complete HTML buffer or a streaming channel
+/// that delivers chunks as they arrive from the network.
+pub enum DocumentInput {
+    Complete {
+        html: Vec<u8>,
+        url: Option<String>,
+    },
+    Stream {
+        url: Option<String>,
+        rx: std::sync::mpsc::Receiver<crate::navigation::HtmlStreamMsg>,
+    },
+}
+
 /// Where a document comes from: called on the driver thread, so a web
 /// document can be awaited there. Returns (HTML, document URL).
 pub type DocumentSource = Box<dyn FnOnce() -> Result<(Vec<u8>, Option<String>)> + Send>;
+/// Streaming variant of [`DocumentSource`].
+pub type StreamingDocumentSource = Box<dyn FnOnce() -> Result<DocumentInput> + Send>;
 
 /// The newest painted frame of a live page.
 pub struct LiveFrame {
@@ -221,7 +245,7 @@ pub enum LiveEvent {
 enum Command {
     Open {
         epoch: u64,
-        source: DocumentSource,
+        source: StreamingDocumentSource,
         fetch: PageFetch,
         size: (u32, u32),
     },
@@ -329,6 +353,26 @@ impl LivePage {
     /// Replaces the current document (closing its session) with navigation
     /// `epoch`'s, shown in a viewport of `size` (width, height) CSS px.
     pub fn open(&self, epoch: u64, source: DocumentSource, fetch: PageFetch, size: (u32, u32)) {
+        self.open_streaming(
+            epoch,
+            Box::new(move || {
+                let (html, url) = source()?;
+                Ok(DocumentInput::Complete { html, url })
+            }),
+            fetch,
+            size,
+        );
+    }
+
+    /// Like [`Self::open`], accepting a [`StreamingDocumentSource`] so network
+    /// HTML can begin parsing as soon as the first chunk arrives.
+    pub fn open_streaming(
+        &self,
+        epoch: u64,
+        source: StreamingDocumentSource,
+        fetch: PageFetch,
+        size: (u32, u32),
+    ) {
         self.end_busy_renderer(UNRESPONSIVE);
         self.send(Command::Open {
             epoch,
@@ -465,6 +509,8 @@ struct Session {
     last_paint: Option<Instant>,
     /// Render inputs arrived since the last paint.
     inputs_changed: bool,
+    /// Remaining HTML chunks of a streaming network document.
+    html_stream: Option<std::sync::mpsc::Receiver<crate::navigation::HtmlStreamMsg>>,
 }
 
 /// The driver's side of `Shared`: what it publishes, and the window's wake.
@@ -733,7 +779,7 @@ impl Driver {
     fn open(
         &mut self,
         epoch: u64,
-        source: DocumentSource,
+        source: StreamingDocumentSource,
         fetch: PageFetch,
         (width, height): (u32, u32),
     ) -> Result<()> {
@@ -772,13 +818,52 @@ impl Driver {
             painted: None,
             last_paint: None,
             inputs_changed: false,
+            html_stream: None,
         };
         // A failed open still owns the epoch (its error is reported for it).
-        let (html, url) = match source() {
+        let input = match source() {
             Ok(document) => document,
             Err(error) => {
                 self.session = Some(session);
                 return Err(error);
+            }
+        };
+        let (html, url, html_stream) = match input {
+            DocumentInput::Complete { html, url } => (html, url, None),
+            DocumentInput::Stream { url, rx } => {
+                // Wait for the first chunk (and drain any already-buffered ones)
+                // so the parser starts immediately with real bytes.
+                let mut initial = Vec::new();
+                let mut eof = false;
+                match rx.recv() {
+                    Ok(crate::navigation::HtmlStreamMsg::Data(chunk)) => {
+                        initial.extend_from_slice(&chunk);
+                    }
+                    Ok(crate::navigation::HtmlStreamMsg::Eof) | Err(_) => {
+                        eof = true;
+                    }
+                    Ok(crate::navigation::HtmlStreamMsg::Err(msg)) => {
+                        self.session = Some(session);
+                        anyhow::bail!("{msg}");
+                    }
+                }
+                while !eof {
+                    match rx.try_recv() {
+                        Ok(crate::navigation::HtmlStreamMsg::Data(chunk)) => {
+                            initial.extend_from_slice(&chunk);
+                        }
+                        Ok(crate::navigation::HtmlStreamMsg::Eof)
+                        | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            eof = true;
+                        }
+                        Ok(crate::navigation::HtmlStreamMsg::Err(msg)) => {
+                            self.session = Some(session);
+                            anyhow::bail!("{msg}");
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+                (initial, url, (!eof).then_some(rx))
             }
         };
         if let Some(url) = &url {
@@ -800,8 +885,10 @@ impl Driver {
         if let Ok(mut shared) = self.outbox.shared.lock() {
             shared.busy = Some(busy);
         }
+        let is_streaming = html_stream.is_some();
         self.session = Some(Session {
             url: url.clone(),
+            html_stream,
             ..session
         });
         self.outbox.publish(|shared| {
@@ -818,19 +905,18 @@ impl Driver {
         } else {
             BUDGET_MS
         };
-        let errors = client.open_progressive_with_state(
-            html,
-            budget,
-            ScriptView {
-                width: viewport.width,
-                height: viewport.height,
-                scroll_y: viewport.scroll_y,
-                url,
-                resources: Vec::new(),
-            },
-            state,
-            Box::new(loader),
-        )?;
+        let view = ScriptView {
+            width: viewport.width,
+            height: viewport.height,
+            scroll_y: viewport.scroll_y,
+            url,
+            resources: Vec::new(),
+        };
+        let errors = if is_streaming {
+            client.open_streaming_with_state(html, budget, view, state, Box::new(loader))?
+        } else {
+            client.open_progressive_with_state(html, budget, view, state, Box::new(loader))?
+        };
         report(&errors, "page script");
         let session = self.session.as_mut().expect("just opened");
         self.outbox.follow_page(session, client);
@@ -885,6 +971,35 @@ impl Driver {
         let (Some(session), Some(client)) = (&mut self.session, &mut self.client) else {
             return Ok(None);
         };
+        // Feed any newly-arrived HTML chunks of a streaming document.
+        if let Some(rx) = &session.html_stream {
+            let mut chunk = Vec::new();
+            let mut eof = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(crate::navigation::HtmlStreamMsg::Data(bytes)) => {
+                        chunk.extend_from_slice(&bytes);
+                    }
+                    Ok(crate::navigation::HtmlStreamMsg::Eof)
+                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(crate::navigation::HtmlStreamMsg::Err(msg)) => {
+                        session.html_stream = None;
+                        anyhow::bail!("{msg}");
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if eof {
+                session.html_stream = None;
+            }
+            if !chunk.is_empty() || eof {
+                let errors = client.feed_html(chunk, eof)?;
+                report(&errors, "page html");
+            }
+        }
         // Render inputs (images, fonts) fetched for earlier paints.
         if session.resources.poll()? {
             let request = RenderRequest {
@@ -1009,7 +1124,8 @@ impl Driver {
         let (Some(session), Some(client)) = (&self.session, &self.client) else {
             return Ok(wait);
         };
-        let loading = client.is_loading() || session.resources.is_loading();
+        let loading =
+            client.is_loading() || session.resources.is_loading() || session.html_stream.is_some();
         if loading {
             wait = Some(wait.map_or(LOADING_POLL, |wait| wait.min(LOADING_POLL)));
         }

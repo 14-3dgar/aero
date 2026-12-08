@@ -98,6 +98,38 @@ impl DocumentLoader {
         })
     }
 
+    pub fn new_streaming(
+        realm: usize,
+        document: Rc<RefCell<Document>>,
+        view: Rc<RefCell<ViewState>>,
+        initial_bytes: &[u8],
+        max_nodes: usize,
+    ) -> Result<Self> {
+        let mut parser = crate::parser::ScriptParser::new_streaming(Rc::clone(&document), max_nodes);
+        if !initial_bytes.is_empty() {
+            parser.feed(initial_bytes, false)?;
+        }
+        document.borrow_mut().parsers += 1;
+        Ok(Self {
+            parser,
+            realm,
+            document,
+            view,
+            parsed: false,
+            paused_script: None,
+            blocking: None,
+            inline_blocking: None,
+            host_styles: false,
+        })
+    }
+
+    pub fn feed_html(&mut self, bytes: &[u8], eof: bool) -> Result<()> {
+        if !self.parsed {
+            self.parser.feed(bytes, eof)?;
+        }
+        Ok(())
+    }
+
     /// The parser no longer holds nodes of the document (its open elements).
     fn finish_parsing(&mut self) {
         if !self.parsed {
@@ -167,23 +199,32 @@ impl DocumentLoader {
             return Ok(ParseStep::Blocked);
         }
         let node = if let Some(node) = self.paused_script.take() {
-            Some(node)
-        } else {
-            let node = self.parser.next_script()?;
-            host::mark_parser_progress();
             node
-        };
-        let Some(node) = node else {
-            self.serial_styles(scheduler, allow_async)?;
-            if allow_async {
-                self.synchronize_styles(scheduler)?;
+        } else {
+            let next = self.parser.next_script()?;
+            host::mark_parser_progress();
+            match next {
+                crate::parser::NextScript::Script(node) => node,
+                crate::parser::NextScript::NeedMoreHtml => {
+                    self.serial_styles(scheduler, allow_async)?;
+                    if allow_async {
+                        self.synchronize_styles(scheduler)?;
+                    }
+                    return Ok(ParseStep::Blocked);
+                }
+                crate::parser::NextScript::Done => {
+                    self.serial_styles(scheduler, allow_async)?;
+                    if allow_async {
+                        self.synchronize_styles(scheduler)?;
+                    }
+                    self.finish_parsing();
+                    return Ok(if scheduler.deferred_front(self.realm).is_some() {
+                        ParseStep::Ready(self.lifecycle("interactive()"))
+                    } else {
+                        ParseStep::Done
+                    });
+                }
             }
-            self.finish_parsing();
-            return Ok(if scheduler.deferred_front(self.realm).is_some() {
-                ParseStep::Ready(self.lifecycle("interactive()"))
-            } else {
-                ParseStep::Done
-            });
         };
         // Custom element reactions to parsed elements run before the
         // script, then pending observer records are delivered.

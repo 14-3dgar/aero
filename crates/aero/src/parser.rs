@@ -267,12 +267,28 @@ fn html5ever_fragment(
     Ok((parsed, fragment))
 }
 
+/// Result of advancing a [`ScriptParser`].
+#[cfg(feature = "script")]
+pub(crate) enum NextScript {
+    /// The parser reached a `</script>` end tag for this element.
+    Script(NodeId),
+    /// All currently-buffered HTML chunks were tokenized; wait for more chunks
+    /// via [`ScriptParser::feed`].
+    NeedMoreHtml,
+    /// End of input reached and tokenizer finalized.
+    Done,
+}
+
 /// A tokenizer driver that yields at script end tags, before consuming later HTML.
 /// Only the script experiment uses this; normal parsing retains its byte decoder.
 #[cfg(feature = "script")]
 pub(crate) struct ScriptParser {
     parser: html5ever::driver::Parser<Sink>,
-    chunks: std::vec::IntoIter<StrTendril>,
+    chunks: std::collections::VecDeque<StrTendril>,
+    /// Incomplete UTF-8 trailing bytes from the previous streaming chunk (0..=3 bytes).
+    utf8_tail: Vec<u8>,
+    bytes_fed: usize,
+    eof: bool,
     ended: bool,
     max_nodes: usize,
 }
@@ -283,31 +299,89 @@ impl ScriptParser {
         document: Rc<RefCell<Document>>,
         max_nodes: usize,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(bytes.len() <= MAX_HTML_BYTES, "HTML exceeds byte limit");
-        let text = String::from_utf8_lossy(bytes);
-        // Tendril slicing respects UTF-8 boundaries. Bounded chunks let us check
-        // the shared arena budget between tokenizer feeds as well as scripts.
-        let mut chunks = Vec::new();
-        let mut start = 0;
-        while start < text.len() {
-            let mut end = (start + 4096).min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            chunks.push(StrTendril::from(&text[start..end]));
-            start = end;
-        }
-        Ok(Self {
+        let mut parser = Self::new_streaming(document, max_nodes);
+        parser.feed(bytes, true)?;
+        Ok(parser)
+    }
+
+    /// Creates a streaming parser that yields [`NextScript::NeedMoreHtml`] once
+    /// buffered chunks are consumed until [`Self::feed`] is called with `eof = true`.
+    pub fn new_streaming(document: Rc<RefCell<Document>>, max_nodes: usize) -> Self {
+        Self {
             parser: parse_document(Sink(document, true, Cell::new(1)), Default::default()),
-            chunks: chunks.into_iter(),
+            chunks: std::collections::VecDeque::new(),
+            utf8_tail: Vec::new(),
+            bytes_fed: 0,
+            eof: false,
             ended: false,
             max_nodes,
-        })
+        }
     }
-    pub fn next_script(&mut self) -> anyhow::Result<Option<NodeId>> {
+
+    /// Appends raw UTF-8 HTML bytes to the parser queue, splitting into bounded
+    /// 4 KiB tendrils so node-budget checks interleave cleanly.
+    pub fn feed(&mut self, bytes: &[u8], eof: bool) -> anyhow::Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        self.bytes_fed = self.bytes_fed.saturating_add(bytes.len());
+        anyhow::ensure!(self.bytes_fed <= MAX_HTML_BYTES, "HTML exceeds byte limit");
+        let combined: std::borrow::Cow<'_, [u8]> = if self.utf8_tail.is_empty() {
+            std::borrow::Cow::Borrowed(bytes)
+        } else {
+            let mut v = std::mem::take(&mut self.utf8_tail);
+            v.extend_from_slice(bytes);
+            std::borrow::Cow::Owned(v)
+        };
+        let slice = combined.as_ref();
+        // Hold back an incomplete trailing UTF-8 sequence unless EOF has arrived.
+        let valid_len = if eof {
+            slice.len()
+        } else {
+            match std::str::from_utf8(slice) {
+                Ok(_) => slice.len(),
+                Err(err) => {
+                    // Find the last incomplete sequence at the tail (if any).
+                    let tail_start = slice.len().saturating_sub(3);
+                    let mut cut = slice.len();
+                    for i in (tail_start..slice.len()).rev() {
+                        if let Err(e) = std::str::from_utf8(&slice[i..])
+                            && e.error_len().is_none()
+                        {
+                            cut = i;
+                            break;
+                        }
+                    }
+                    let _ = err;
+                    cut
+                }
+            }
+        };
+        if valid_len < slice.len() {
+            self.utf8_tail.extend_from_slice(&slice[valid_len..]);
+        }
+        if valid_len > 0 {
+            let text = String::from_utf8_lossy(&slice[..valid_len]);
+            let mut start = 0;
+            while start < text.len() {
+                let mut end = (start + 4096).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.chunks.push_back(StrTendril::from(&text[start..end]));
+                start = end;
+            }
+        }
+        if eof {
+            self.eof = true;
+        }
+        Ok(())
+    }
+
+    pub fn next_script(&mut self) -> anyhow::Result<NextScript> {
         use html5ever::interface::TokenizerResult;
         if self.ended {
-            return Ok(None);
+            return Ok(NextScript::Done);
         }
         loop {
             let result = self.parser.tokenizer.feed(&self.parser.input_buffer);
@@ -319,18 +393,20 @@ impl ScriptParser {
                     self.max_nodes
                 );
                 self.ended = true;
-                return Ok(None);
+                return Ok(NextScript::Done);
             }
             match result {
-                TokenizerResult::Script(node) => return Ok(Some(node)),
+                TokenizerResult::Script(node) => return Ok(NextScript::Script(node)),
                 TokenizerResult::EncodingIndicator(_) => {}
                 TokenizerResult::Done => {
-                    if let Some(chunk) = self.chunks.next() {
+                    if let Some(chunk) = self.chunks.pop_front() {
                         self.parser.input_buffer.push_back(chunk);
+                    } else if !self.eof {
+                        return Ok(NextScript::NeedMoreHtml);
                     } else {
                         self.parser.tokenizer.end();
                         self.ended = true;
-                        return Ok(None);
+                        return Ok(NextScript::Done);
                     }
                 }
             }

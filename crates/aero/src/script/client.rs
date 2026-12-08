@@ -327,7 +327,7 @@ impl ScriptClient {
         view: super::ScriptView,
         loader: Box<dyn super::resources::ResourceLoader + Send>,
     ) -> Result<Vec<String>> {
-        self.open_owned(html, budget_ms, view, loader, None)
+        self.open_owned(html, budget_ms, view, loader, None, false)
     }
     /// Return at the first pending script load so the host can paint or dispatch
     /// input. Later commands resume the same parser/realm without waiting for I/O.
@@ -338,7 +338,7 @@ impl ScriptClient {
         view: super::ScriptView,
         loader: Box<dyn super::resources::ResourceLoader + Send>,
     ) -> Result<Vec<String>> {
-        self.open_owned(html, budget_ms, view, loader, Some(Default::default()))
+        self.open_owned(html, budget_ms, view, loader, Some(Default::default()), false)
     }
     /// `open_progressive_with_loader` for a document that starts with the
     /// browser's cookies and storage for its URL.
@@ -350,7 +350,26 @@ impl ScriptClient {
         state: super::process::DocumentState,
         loader: Box<dyn super::resources::ResourceLoader + Send>,
     ) -> Result<Vec<String>> {
-        self.open_owned(html, budget_ms, view, loader, Some(state))
+        self.open_owned(html, budget_ms, view, loader, Some(state), false)
+    }
+    /// Like [`Self::open_progressive_with_state`], but `html` is only an initial
+    /// prefix and more bytes follow via [`Self::feed_html`].
+    pub fn open_streaming_with_state(
+        &mut self,
+        html: Vec<u8>,
+        budget_ms: u64,
+        view: super::ScriptView,
+        state: super::process::DocumentState,
+        loader: Box<dyn super::resources::ResourceLoader + Send>,
+    ) -> Result<Vec<String>> {
+        self.open_owned(html, budget_ms, view, loader, Some(state), true)
+    }
+    /// Appends HTML bytes to a streaming document parser.
+    pub fn feed_html(&mut self, chunk: Vec<u8>, eof: bool) -> Result<Vec<String>> {
+        match self.send(Command::FeedHtml { chunk, eof })? {
+            Reply::Ready { errors, .. } => Ok(errors),
+            _ => anyhow::bail!("unexpected feed_html response"),
+        }
     }
     fn open_owned(
         &mut self,
@@ -360,6 +379,7 @@ impl ScriptClient {
         loader: Box<dyn super::resources::ResourceLoader + Send>,
         // Some: progressive, with the document's browser state.
         progressive: Option<super::process::DocumentState>,
+        streaming: bool,
     ) -> Result<Vec<String>> {
         view.validate()?;
         anyhow::ensure!(
@@ -373,6 +393,7 @@ impl ScriptClient {
                 budget_ms,
                 view,
                 state,
+                streaming,
             }
         } else {
             Command::OpenConcurrent {

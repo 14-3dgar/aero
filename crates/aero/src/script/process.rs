@@ -40,6 +40,15 @@ pub enum Command {
         /// The browser's cookies and storage for the document's URL.
         #[serde(default)]
         state: DocumentState,
+        /// When true, `html` is only the initial prefix and more chunks follow
+        /// via [`Command::FeedHtml`].
+        #[serde(default)]
+        streaming: bool,
+    },
+    /// Appends HTML bytes to a streaming document parser.
+    FeedHtml {
+        chunk: Vec<u8>,
+        eof: bool,
     },
     SupplyCompletion(Option<super::resources::ResourceCompletion>),
     ResourceFailure(String),
@@ -1143,7 +1152,7 @@ fn serve_with(
         }
         super::bindings::fetch::seed_state(None, DocumentState::default());
         LAST_PAINT.with(|last| last.set(None));
-        let (html, budget_ms, url, resource_loading, view, concurrent, progressive) =
+        let (html, budget_ms, url, resource_loading, view, concurrent, progressive, streaming) =
             match request.command {
                 Command::Open {
                     html,
@@ -1151,7 +1160,7 @@ fn serve_with(
                     url,
                     resource_loading,
                     view,
-                } => (html, budget_ms, url, resource_loading, view, false, false),
+                } => (html, budget_ms, url, resource_loading, view, false, false, false),
                 Command::OpenConcurrent {
                     html,
                     budget_ms,
@@ -1164,12 +1173,14 @@ fn serve_with(
                     Some(view),
                     true,
                     false,
+                    false,
                 ),
                 Command::OpenProgressive {
                     html,
                     budget_ms,
                     view,
                     state,
+                    streaming,
                 } => (
                     {
                         super::bindings::fetch::seed_state(view.url.clone(), state);
@@ -1181,6 +1192,7 @@ fn serve_with(
                     Some(view),
                     true,
                     true,
+                    streaming,
                 ),
                 Command::Precompile { url, source } => {
                     engine.precompile(&url, &source);
@@ -1327,6 +1339,10 @@ fn serve_with(
                     Command::Precompile { .. } => {
                         respond(output, id, Ok(Reply::Closed))?;
                     }
+                    Command::FeedHtml { chunk, eof } => {
+                        pending.set(Some(id));
+                        return Ok(Some(super::SessionAction::FeedHtml { chunk, eof }));
+                    }
                     Command::Close => {
                         pending.set(Some(id));
                         close = Some(id);
@@ -1472,13 +1488,23 @@ fn serve_with(
             // never installed as a JS callback and cannot retain a DOM borrow.
             let mut resources = super::transport_resources::TransportResources::new(&io, &pending);
             if progressive {
-                engine.with_progressive_html_session_loader(
-                    &html,
-                    Duration::from_millis(budget_ms),
-                    view,
-                    &mut resources,
-                    &mut driver,
-                )
+                if streaming {
+                    engine.with_streaming_html_session_loader(
+                        &html,
+                        Duration::from_millis(budget_ms),
+                        view,
+                        &mut resources,
+                        &mut driver,
+                    )
+                } else {
+                    engine.with_progressive_html_session_loader(
+                        &html,
+                        Duration::from_millis(budget_ms),
+                        view,
+                        &mut resources,
+                        &mut driver,
+                    )
+                }
             } else {
                 engine.with_html_session_loader(
                     &html,

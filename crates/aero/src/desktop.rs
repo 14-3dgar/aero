@@ -754,7 +754,7 @@ impl Tab {
                     .ok_or_else(|| anyhow::anyhow!("missing document load"))?;
                 anyhow::ensure!(load.epoch() == epoch, "stale document load");
                 let document = load.wait()?;
-                Ok((document.html.clone(), Some(document.url.clone())))
+                Ok((document.full_html()?, Some(document.url.clone())))
             }
         }
     }
@@ -788,12 +788,42 @@ impl Tab {
             }
             live.opened = Some(self.epoch);
             live.size = Some(self.viewport);
-            let source = Box::new(self.document_source());
+            let epoch = self.epoch;
+            let location = self.location.clone();
+            let document = self.document.clone();
+            let source: aero::live::StreamingDocumentSource = Box::new(move || match &location {
+                Location::File(path, suffix) => Ok(aero::live::DocumentInput::Complete {
+                    html: super::read_html(path)?,
+                    url: file_document_url(path, suffix),
+                }),
+                Location::Blank => Ok(aero::live::DocumentInput::Complete {
+                    html: BLANK_PAGE.as_bytes().to_vec(),
+                    url: Some("about:blank".into()),
+                }),
+                Location::Web(_) => {
+                    let load = document
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("missing document load"))?;
+                    anyhow::ensure!(load.epoch() == epoch, "stale document load");
+                    let document = load.wait()?;
+                    if let Some(rx) = document.stream.as_ref().and_then(|s| s.take_receiver()) {
+                        Ok(aero::live::DocumentInput::Stream {
+                            url: Some(document.url.clone()),
+                            rx,
+                        })
+                    } else {
+                        Ok(aero::live::DocumentInput::Complete {
+                            html: document.full_html()?,
+                            url: Some(document.url.clone()),
+                        })
+                    }
+                }
+            });
             let fetch = self.subresource_fetch();
             let Page::Live(live) = &mut self.page else {
                 unreachable!()
             };
-            live.page.open(self.epoch, source, fetch, self.viewport);
+            live.page.open_streaming(self.epoch, source, fetch, self.viewport);
         } else if live.size != Some(self.viewport) {
             live.size = Some(self.viewport);
             live.page.resize(self.viewport.0, self.viewport.1);

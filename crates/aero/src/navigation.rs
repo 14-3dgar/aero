@@ -10,6 +10,64 @@ use std::{
 const WORKERS: usize = 2;
 type Fetch = dyn Fn(&str) -> Result<LoadedDocument> + Send + Sync;
 
+/// Chunks of a streaming UTF-8 HTML document body.
+pub enum HtmlStreamMsg {
+    Data(Vec<u8>),
+    Eof,
+    Err(String),
+}
+
+/// Streaming HTML body receiver; a live renderer can take the receiver once to
+/// parse chunks as they arrive, while non-streaming callers can call
+/// [`Self::collect_all`].
+pub struct HtmlStream {
+    rx: Mutex<Option<std::sync::mpsc::Receiver<HtmlStreamMsg>>>,
+    collected: Mutex<Option<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for HtmlStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HtmlStream").finish_non_exhaustive()
+    }
+}
+
+impl HtmlStream {
+    fn new(rx: std::sync::mpsc::Receiver<HtmlStreamMsg>) -> Self {
+        Self {
+            rx: Mutex::new(Some(rx)),
+            collected: Mutex::new(None),
+        }
+    }
+
+    /// Takes the chunk receiver once (for a streaming live document).
+    pub fn take_receiver(&self) -> Option<std::sync::mpsc::Receiver<HtmlStreamMsg>> {
+        self.rx.lock().ok()?.take()
+    }
+
+    /// Drains any remaining chunks into a single `Vec<u8>` (fallback for
+    /// static rendering or callers that need the complete HTML).
+    pub fn collect_all(&self) -> Result<Vec<u8>> {
+        if let Some(html) = self.collected.lock().ok().and_then(|c| c.clone()) {
+            return Ok(html);
+        }
+        let Some(rx) = self.take_receiver() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for msg in rx {
+            match msg {
+                HtmlStreamMsg::Data(chunk) => out.extend_from_slice(&chunk),
+                HtmlStreamMsg::Eof => break,
+                HtmlStreamMsg::Err(e) => bail!("{e}"),
+            }
+        }
+        if let Ok(mut slot) = self.collected.lock() {
+            *slot = Some(out.clone());
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug)]
 pub struct LoadedDocument {
     pub html: Vec<u8>,
@@ -17,6 +75,20 @@ pub struct LoadedDocument {
     /// The response is a file to save, not a document to show
     /// (`Content-Disposition: attachment`, or a type browsers cannot show).
     pub download: Option<Download>,
+    /// Present when the response body is streaming concurrently from the
+    /// network so a live renderer can start parsing at TTFB.
+    pub stream: Option<HtmlStream>,
+}
+
+impl LoadedDocument {
+    /// Returns the full HTML bytes, draining [`Self::stream`] if present.
+    pub fn full_html(&self) -> Result<Vec<u8>> {
+        if let Some(stream) = &self.stream {
+            stream.collect_all()
+        } else {
+            Ok(self.html.clone())
+        }
+    }
 }
 
 /// A navigation response to save as a file.
@@ -98,10 +170,16 @@ impl LoadedDocument {
                     size,
                     body: Mutex::new(Some(body)),
                 }),
+                stream: None,
             });
         }
+        let utf8_charset = response
+            .charset
+            .as_deref()
+            .is_none_or(|c| c.eq_ignore_ascii_case("utf-8") || c.eq_ignore_ascii_case("utf8"));
         if let Some(pending) = response.pending.take() {
             if matches!(viewer, None | Some(Viewer::Html))
+                && utf8_charset
                 && let Some(fetcher) = fetcher
                 && crate::net::is_network_url(&response.url)
             {
@@ -111,58 +189,89 @@ impl LoadedDocument {
                     let fetcher = Arc::clone(&fetcher);
                     move |u: &str| fetcher.fetch_resource_from(u, Some(&page))
                 }));
-                let mut seen: std::collections::HashSet<String> = Default::default();
-                let mut last_scanned = 0usize;
-                let mut head_done = false;
-                response.body = pending.read_streaming(move |prefix| {
-                    if head_done || prefix.len() > 256 * 1024 {
-                        return;
-                    }
-                    let saw_head_end = prefix
-                        .windows(7)
-                        .any(|w| w.eq_ignore_ascii_case(b"</head>"));
-                    if last_scanned > 0 && !saw_head_end && prefix.len() - last_scanned < 64 * 1024
-                    {
-                        return;
-                    }
-                    last_scanned = prefix.len();
-                    if saw_head_end {
-                        head_done = true;
-                    }
-                    let classified: Vec<(bool, String)> =
-                        crate::preload::scan_classified(prefix, &page_url)
-                            .into_iter()
-                            .filter(|(_, u)| seen.insert(u.clone()))
-                            .collect();
-                    if !classified.is_empty() {
-                        #[cfg(feature = "script")]
-                        let scripts: Vec<String> = classified
-                            .iter()
-                            .filter(|(is_script, _)| *is_script)
-                            .map(|(_, u)| u.clone())
-                            .collect();
-                        let discovered: Vec<String> =
-                            classified.into_iter().map(|(_, u)| u).collect();
-                        preloads.start(discovered);
-                        #[cfg(feature = "script")]
-                        if !scripts.is_empty() {
-                            let fetcher = Arc::clone(&fetcher);
-                            let page = page_url.clone();
-                            std::thread::Builder::new()
-                                .name("aero-precompile".into())
-                                .spawn(move || {
-                                    for url in scripts {
-                                        if let Some(bytes) =
-                                            fetcher.fetch_resource_from(&url, Some(&page))
+                let (tx, rx) = std::sync::mpsc::channel::<HtmlStreamMsg>();
+                let stream_url = page_url.clone();
+                let perf_nav = std::env::var_os("AERO_PERF").is_some();
+                let nav_t0 = perf_nav.then(std::time::Instant::now);
+                std::thread::Builder::new()
+                    .name("aero-body".into())
+                    .spawn(move || {
+                        use std::io::Read as _;
+                        let mut reader = pending
+                            .into_reader()
+                            .take(crate::parser::MAX_HTML_BYTES as u64 + 1);
+                        let mut prefix = Vec::new();
+                        let mut seen: std::collections::HashSet<String> = Default::default();
+                        let mut last_scanned = 0usize;
+                        let mut head_done = false;
+                        let mut total = 0usize;
+                        let mut buf = [0u8; 32 * 1024];
+                        loop {
+                            match reader.read(&mut buf) {
+                                Ok(0) => {
+                                    if let Some(t0) = nav_t0 {
+                                        eprintln!(
+                                            "perf nav html_stream_eof={:.1}ms bytes={total} url={stream_url}",
+                                            t0.elapsed().as_secs_f64() * 1000.0
+                                        );
+                                    }
+                                    let _ = tx.send(HtmlStreamMsg::Eof);
+                                    break;
+                                }
+                                Ok(n) => {
+                                    total += n;
+                                    if total > crate::parser::MAX_HTML_BYTES {
+                                        let _ = tx.send(HtmlStreamMsg::Err(
+                                            "HTML exceeds input size limit".into(),
+                                        ));
+                                        break;
+                                    }
+                                    let chunk = &buf[..n];
+                                    if !head_done && prefix.len() <= 256 * 1024 {
+                                        prefix.extend_from_slice(chunk);
+                                        let saw_head_end = prefix
+                                            .windows(7)
+                                            .any(|w| w.eq_ignore_ascii_case(b"</head>"));
+                                        if last_scanned == 0
+                                            || saw_head_end
+                                            || prefix.len() - last_scanned >= 64 * 1024
                                         {
-                                            crate::live::precompile_on_spare(url, bytes);
+                                            last_scanned = prefix.len();
+                                            if saw_head_end {
+                                                head_done = true;
+                                            }
+                                            let discovered: Vec<String> =
+                                                crate::preload::scan(&prefix, &stream_url)
+                                                    .into_iter()
+                                                    .filter(|u| seen.insert(u.clone()))
+                                                    .collect();
+                                            if !discovered.is_empty() {
+                                                preloads.start(discovered);
+                                            }
                                         }
                                     }
-                                })
-                                .ok();
+                                    if tx.send(HtmlStreamMsg::Data(chunk.to_vec())).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(HtmlStreamMsg::Err(format!(
+                                        "reading {stream_url}: {err}"
+                                    )));
+                                    break;
+                                }
+                            }
                         }
-                    }
-                })?;
+                    })
+                    .ok();
+                let document = Self {
+                    html: Vec::new(),
+                    url: response.url,
+                    download: None,
+                    stream: Some(HtmlStream::new(rx)),
+                };
+                document.validate()?;
+                return Ok(document);
             } else {
                 response.body = pending.read()?;
             }
@@ -183,6 +292,7 @@ impl LoadedDocument {
             html,
             url: response.url,
             download: None,
+            stream: None,
         };
         document.validate()?;
         Ok(document)
@@ -605,6 +715,7 @@ mod tests {
                 html: url.as_bytes().to_vec(),
                 url: url.into(),
                 download: None,
+                stream: None,
             })
         });
         let first = loader
@@ -715,16 +826,19 @@ mod tests {
                     html: vec![0; crate::parser::MAX_HTML_BYTES + 1],
                     url: url.into(),
                     download: None,
+                    stream: None,
                 }),
                 "http://fixture/invalid" => Ok(LoadedDocument {
                     html: Vec::new(),
                     url: "file:///privileged".into(),
                     download: None,
+                    stream: None,
                 }),
                 _ => Ok(LoadedDocument {
                     html: b"<body>recovered".to_vec(),
                     url: url.into(),
                     download: None,
+                    stream: None,
                 }),
             }
         });
