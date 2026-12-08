@@ -282,7 +282,7 @@
       definitions.set(name, definition);
       byConstructor.set(constructor, definition);
       if (localName === name) {
-        call('defineCustom', 0, name);
+        N.defineCustom(name);
         upgradeSubtree(document, name);
       }
       const pending = whenDefinedPending.get(name);

@@ -511,6 +511,8 @@ struct Session {
     inputs_changed: bool,
     /// Remaining HTML chunks of a streaming network document.
     html_stream: Option<std::sync::mpsc::Receiver<crate::navigation::HtmlStreamMsg>>,
+    /// Speculatively fetched `<head>` scripts queued for off-thread stencil compilation.
+    precompile_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
 }
 
 /// The driver's side of `Shared`: what it publishes, and the window's wake.
@@ -819,6 +821,7 @@ impl Driver {
             last_paint: None,
             inputs_changed: false,
             html_stream: None,
+            precompile_rx: None,
         };
         // A failed open still owns the epoch (its error is reported for it).
         let input = match source() {
@@ -866,8 +869,35 @@ impl Driver {
                 (initial, url, (!eof).then_some(rx))
             }
         };
+        let mut precompile_rx = None;
         if let Some(url) = &url {
-            preloads.start(crate::preload::scan(&html, url));
+            let classified = crate::preload::scan_classified(&html, url);
+            let scripts: Vec<String> = classified
+                .iter()
+                .filter(|(is_script, _)| *is_script)
+                .map(|(_, u)| u.clone())
+                .collect();
+            let discovered: Vec<String> = classified.into_iter().map(|(_, u)| u).collect();
+            preloads.start(discovered);
+            if !scripts.is_empty() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let fetch = Arc::clone(&fetch);
+                std::thread::Builder::new()
+                    .name("aero-head-precompile".into())
+                    .spawn(move || {
+                        for script_url in scripts {
+                            if let Some(bytes) = fetch(&script_url)
+                                && bytes.len() >= 32 * 1024
+                                && let Ok(source) = String::from_utf8(bytes)
+                                && tx.send((script_url, source)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .ok();
+                precompile_rx = Some(rx);
+            }
         }
         let client = match self.client.take() {
             Some(client) => client,
@@ -889,6 +919,7 @@ impl Driver {
         self.session = Some(Session {
             url: url.clone(),
             html_stream,
+            precompile_rx,
             ..session
         });
         self.outbox.publish(|shared| {
@@ -971,6 +1002,26 @@ impl Driver {
         let (Some(session), Some(client)) = (&mut self.session, &mut self.client) else {
             return Ok(None);
         };
+        // Forward any speculatively fetched `<head>` scripts to the renderer's
+        // non-blocking off-thread stencil compiler.
+        if let Some(rx) = &session.precompile_rx {
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((url, source)) => {
+                        let _ = client.precompile(url, source);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                session.precompile_rx = None;
+            }
+        }
         // Feed any newly-arrived HTML chunks of a streaming document.
         if let Some(rx) = &session.html_stream {
             let mut chunk = Vec::new();

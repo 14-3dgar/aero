@@ -581,7 +581,8 @@ pub(super) unsafe fn run_node_read(
     vp: *mut Value,
     op: impl FnOnce(&mut Agent, &Document, NodeId) -> anyhow::Result<Value>,
 ) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    let t0 = native_profile_on().then(std::time::Instant::now);
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let Some(raw) = NonNull::new(raw) else {
             return false;
         };
@@ -610,7 +611,11 @@ pub(super) unsafe fn run_node_read(
             }
         }
     }))
-    .unwrap_or_else(crate::script::host::native_panicked)
+    .unwrap_or_else(crate::script::host::native_panicked);
+    if let Some(t0) = t0 {
+        record_native("run_node_read", t0.elapsed().as_nanos() as u64);
+    }
+    ok
 }
 
 /// Runs one native operation: borrow the host and document, convert the
@@ -710,6 +715,38 @@ unsafe fn run<R: IntoRet>(
     .unwrap_or_else(crate::script::host::native_panicked)
 }
 
+pub(super) fn native_profile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AERO_NATIVE_PROFILE").is_some())
+}
+
+pub(super) fn record_native(name: &'static str, ns: u64) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::time::Instant;
+    thread_local! {
+        static STATS: RefCell<(HashMap<&'static str, (u64, u64)>, Instant)> =
+            RefCell::new((HashMap::new(), Instant::now()));
+    }
+    STATS.with(|s| {
+        let mut s = s.borrow_mut();
+        let entry = s.0.entry(name).or_default();
+        entry.0 += 1;
+        entry.1 += ns;
+        if s.1.elapsed().as_secs() >= 2 {
+            let mut rows: Vec<_> = s.0.iter().map(|(&k, &(c, t))| (t, c, k)).collect();
+            rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let total_ms: f64 = rows.iter().map(|(t, _, _)| *t as f64).sum::<f64>() / 1e6;
+            let total_calls: u64 = rows.iter().map(|(_, c, _)| *c).sum();
+            eprintln!("native-prof total={total_ms:.1}ms calls={total_calls}");
+            for (t, c, k) in rows.into_iter().take(20) {
+                eprintln!("  {:7.1}ms  {:7}  {}", t as f64 / 1e6, c, k);
+            }
+            s.1 = Instant::now();
+        }
+    });
+}
+
 /// Declares a JSNative over `run`. `mutating` natives get the post-mutation
 /// path; the scope defaults to the first argument's node.
 macro_rules! native {
@@ -719,7 +756,12 @@ macro_rules! native {
             argc: u32,
             vp: *mut mozjs::jsapi::Value,
         ) -> bool {
-            unsafe { super::run(raw, argc, vp, $mutating, super::Scope::Node, |$ctx| $body) }
+            let t0 = super::native_profile_on().then(std::time::Instant::now);
+            let ok = unsafe { super::run(raw, argc, vp, $mutating, super::Scope::Node, |$ctx| $body) };
+            if let Some(t0) = t0 {
+                super::record_native(stringify!($name), t0.elapsed().as_nanos() as u64);
+            }
+            ok
         }
     };
     ($name:ident, $mutating:expr, realm, |$ctx:ident| $body:expr) => {
@@ -728,7 +770,12 @@ macro_rules! native {
             argc: u32,
             vp: *mut mozjs::jsapi::Value,
         ) -> bool {
-            unsafe { super::run(raw, argc, vp, $mutating, super::Scope::Realm, |$ctx| $body) }
+            let t0 = super::native_profile_on().then(std::time::Instant::now);
+            let ok = unsafe { super::run(raw, argc, vp, $mutating, super::Scope::Realm, |$ctx| $body) };
+            if let Some(t0) = t0 {
+                super::record_native(stringify!($name), t0.elapsed().as_nanos() as u64);
+            }
+            ok
         }
     };
 }
@@ -994,6 +1041,8 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"clientRects", Some(element::client_rects), 1),
     (c"elementFromPoint", Some(element::element_from_point), 3),
     (c"computedResolved", Some(element::computed_resolved), 3),
+    (c"defineCustom", Some(element::define_custom), 1),
+    (c"cloneNode", Some(node::clone_node), 2),
     (c"offsetMetric", Some(element::offset_metric), 2),
     (c"templateContent", Some(element::template_content), 1),
     (c"shadowInfo", Some(element::shadow_info), 1),

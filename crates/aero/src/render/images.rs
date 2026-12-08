@@ -1349,20 +1349,13 @@ pub(crate) fn load_inline_svgs_kept(
     let mut walk: Vec<NodeId> = Vec::new();
 
     if let Some(p) = reuse_nodes {
-        // Fast path: if every known SVG is unchanged and prunable, share both
-        // `images` and `entries` in O(1) with zero HashMap allocations.
         if !verify
             && let Some(prior) = pruned
-            && p.svg_nodes.iter().all(|&id| {
-                styled.is_unchanged(doc, id)
-                    && prior
-                        .entries
-                        .get(&id)
-                        .is_some_and(|e| entry_can_prune(e, prior, id_epoch, doc, styled))
-            })
         {
+            // Copy-on-write: start from `prior`'s maps and only re-resolve
+            // the few SVGs whose subtree or style actually changed.
             cache.svgs = Arc::clone(&prior.images);
-            return SvgMemo {
+            let mut memo = SvgMemo {
                 version: doc.version(),
                 generation: styled.generation,
                 svg_epoch,
@@ -1372,6 +1365,31 @@ pub(crate) fn load_inline_svgs_kept(
                 entries: Arc::clone(&prior.entries),
                 images: Arc::clone(&prior.images),
             };
+            let mut any_changed = false;
+            for &id in p.svg_nodes.iter() {
+                if styled.is_unchanged(doc, id)
+                    && prior
+                        .entries
+                        .get(&id)
+                        .is_some_and(|e| entry_can_prune(e, prior, id_epoch, doc, styled))
+                {
+                    continue;
+                }
+                any_changed = true;
+                if DomElement::new(doc, id).is_some() {
+                    resolve_inline_svg(
+                        cache, &mut memo, doc, styled, Some(prior), id, id_epoch, false,
+                        &mut by_id, &mut walk,
+                    );
+                } else {
+                    Arc::make_mut(&mut cache.svgs).remove(&id);
+                    Arc::make_mut(&mut memo.entries).remove(&id);
+                }
+            }
+            if any_changed {
+                memo.images = Arc::clone(&cache.svgs);
+            }
+            return memo;
         }
         let mut memo = SvgMemo {
             version: doc.version(),

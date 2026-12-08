@@ -935,3 +935,29 @@ native!(traverse, false, |ctx| {
         }
     }
 });
+
+native!(clone_node, true, |ctx| {
+    let node = ctx.node(0)?;
+    let deep = ctx.boolean(1);
+    if ctx.document.shadow_data(node).is_some() {
+        anyhow::bail!(crate::script::host::DomError {
+            name: "NotSupportedError",
+            message: "cannot clone a shadow root",
+        });
+    }
+    let budget = ctx.agent.node_budget(ctx.document);
+    let remaining = ctx
+        .agent
+        .limits
+        .mutation_bytes
+        .saturating_sub(ctx.agent.mutation_bytes);
+    let (cloned, bytes) =
+        crate::script::tree::clone_node(ctx.document, node, deep, remaining, budget)?;
+    ctx.agent.mutation_bytes += bytes;
+    if let Some(owner) = ctx.document.owner_document(node)
+        && owner != ctx.document.root
+    {
+        ctx.document.adopt_into(cloned, owner);
+    }
+    Ok(cloned)
+});

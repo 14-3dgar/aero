@@ -148,7 +148,7 @@
     insertBefore(child, before) { const handle = id(this), inserted = id(child); return wrap(mutated(N.insert(handle, inserted, before == null ? null : id(before)))); }
     removeChild(child) { const handle = id(this); return wrap(mutated(N.remove(handle, id(child)))); }
     replaceChild(child, old) { const handle = id(this), inserted = id(child); return wrap(mutated(N.replace(handle, inserted, id(old)))); }
-    cloneNode(deep = false) { return wrap(call('clone', id(this), Boolean(deep))); }
+    cloneNode(deep = false) { return wrap(N.cloneNode(id(this), Boolean(deep))); }
     contains(other) { const handle = id(this); return other == null ? false : N.contains(handle, id(other)); }
     get isConnected() { return N.isConnected(id(this)); }
   }

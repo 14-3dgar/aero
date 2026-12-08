@@ -156,7 +156,7 @@ pub(super) struct Agent {
     top_arena: u64,
     nodes: Vec<NodeId>,
     ids: HandleIndex,
-    mutation_bytes: usize,
+    pub(super) mutation_bytes: usize,
     reported_errors: Vec<String>,
     input_result: Option<bool>,
     /// A navigation of the top-level document the page requested

@@ -561,3 +561,8 @@ native!(computed_resolved, false, |ctx| {
     ctx.agent
         .computed_resolved(ctx.document, ctx.realm, node, &pseudo, &property)
 });
+native!(define_custom, false, realm, |ctx| {
+    let name = ctx.string(0)?;
+    ctx.document.define_custom_name(&name);
+    Ok(())
+});
