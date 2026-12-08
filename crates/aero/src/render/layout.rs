@@ -6495,11 +6495,16 @@ fn overflow_bottom(
     root: NodeId,
     boxes: &[super::BoxFragment],
 ) -> f32 {
-    let mut bottoms: std::collections::HashMap<NodeId, f32> = Default::default();
+    let max_idx = boxes
+        .iter()
+        .map(|f| f.metrics.node.arena_index())
+        .max()
+        .unwrap_or(0);
+    let mut bottoms = vec![f32::MIN; max_idx + 1];
     for fragment in boxes {
         let rect = fragment.metrics.border_box;
-        let bottom = bottoms.entry(fragment.metrics.node).or_insert(f32::MIN);
-        *bottom = bottom.max(rect.y + rect.height);
+        let idx = fragment.metrics.node.arena_index();
+        bottoms[idx] = bottoms[idx].max(rect.y + rect.height);
     }
     let root_overflow_visible = DomElement::new(document, root)
         .and_then(|e| styled.style_for(e))
@@ -6516,8 +6521,9 @@ fn overflow_bottom(
         if style.display == Display::None || style.position == Position::Fixed {
             continue;
         }
-        if let Some(bottom) = bottoms.get(&id) {
-            extent = extent.max(*bottom);
+        let idx = id.arena_index();
+        if idx < bottoms.len() && bottoms[idx] > f32::MIN {
+            extent = extent.max(bottoms[idx]);
         }
         // CSS Overflow 3 §3.2: when the root has `overflow: visible` on both
         // axes, HTML `<body>`'s overflow propagates to the viewport — it only

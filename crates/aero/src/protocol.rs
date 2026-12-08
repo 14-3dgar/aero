@@ -274,7 +274,7 @@ pub(crate) fn prepare_layout<'a>(
     approved: &[Resource],
     discovery_only: bool,
 ) -> Result<PreparedLayout<'a>> {
-    prepare_layout_kept(doc, width, height, url, approved, discovery_only, None)
+    prepare_layout_kept(doc, width, height, url, approved, discovery_only, true, None)
         .map(|(prepared, _)| prepared)
 }
 
@@ -295,6 +295,8 @@ pub(crate) struct KeptLayout {
     web_fonts: Option<render::WebFontsMemo>,
     /// (document root, width, height, resource generation, web face generation).
     inputs: (crate::dom::NodeId, u32, u32, u64, u64),
+    /// Whether `memo` was built with full paint images/SVGs (`for_paint = true`).
+    for_paint: bool,
 }
 
 #[cfg(feature = "script")]
@@ -326,6 +328,7 @@ pub(crate) fn prepare_layout_kept<'a>(
     url: Option<&str>,
     approved: &[Resource],
     discovery_only: bool,
+    for_paint: bool,
     keep: Option<(Option<&KeptLayout>, u64)>,
 ) -> Result<(PreparedLayout<'a>, Option<KeptLayout>)> {
     let device = observation_device(width, height)?;
@@ -376,25 +379,33 @@ pub(crate) fn prepare_layout_kept<'a>(
         } else {
             load_web_fonts(doc, styled, &mut resources);
         }
-        let mut css_seeded = false;
-        if let Some((_, res_gen)) = keep
-            && let Some((css_gen, prior_urls)) = prior_kept.and_then(|k| k.css_images.as_ref())
-            && *css_gen == res_gen
-        {
-            images.seed_urls(prior_urls);
-            css_seeded = true;
+        if for_paint {
+            let mut css_seeded = false;
+            if let Some((_, res_gen)) = keep
+                && let Some((css_gen, prior_urls)) = prior_kept.and_then(|k| k.css_images.as_ref())
+                && *css_gen == res_gen
+            {
+                images.seed_urls(prior_urls);
+                css_seeded = true;
+            }
+            render::load_css_images_kept(&mut images, doc, styled, &mut resources, css_seeded);
+            if let Some((_, res_gen)) = keep {
+                kept_css_images = Some((res_gen, images.clone_urls()));
+            }
+            let prior = prior_kept.and_then(|kept| kept.svgs.as_ref());
+            kept_svgs = Some(render::load_inline_svgs_kept(
+                &mut images,
+                doc,
+                styled,
+                prior,
+            ));
+        } else {
+            // Non-paint geometry observation: skip CSS background images and
+            // SVG XML serialization; layout only needs `<svg>` intrinsic sizes.
+            kept_css_images = prior_kept.and_then(|k| k.css_images.clone());
+            kept_svgs = prior_kept.and_then(|k| k.svgs.clone());
+            render::load_inline_svg_sizes(&mut images, doc);
         }
-        render::load_css_images_kept(&mut images, doc, styled, &mut resources, css_seeded);
-        if let Some((_, res_gen)) = keep {
-            kept_css_images = Some((res_gen, images.clone_urls()));
-        }
-        let prior = prior_kept.and_then(|kept| kept.svgs.as_ref());
-        kept_svgs = Some(render::load_inline_svgs_kept(
-            &mut images,
-            doc,
-            styled,
-            prior,
-        ));
     }
     let style_us = start.elapsed().as_micros() as u64;
     let missing_resources = resources.into_missing();
@@ -425,7 +436,11 @@ pub(crate) fn prepare_layout_kept<'a>(
         let faces = render::text::web_faces_generation();
         let inputs = |resources| (doc.root, width, height, resources, faces);
         let memo = keep
-            .and_then(|(kept, resources)| kept.filter(|kept| kept.inputs == inputs(resources)))
+            .and_then(|(kept, resources)| {
+                kept.filter(|kept| {
+                    kept.inputs == inputs(resources) && (!for_paint || kept.for_paint)
+                })
+            })
             .and_then(|kept| kept.memo.clone());
         let (list, restyled, memo, measured) = render::layout_document_memo(
             doc,
@@ -454,6 +469,7 @@ pub(crate) fn prepare_layout_kept<'a>(
                 svgs: kept_svgs,
                 web_fonts: kept_web_fonts,
                 inputs: inputs(resources),
+                for_paint,
             });
         }
         if let Some(restyled) = restyled {

@@ -209,8 +209,16 @@ const dispatchEventInternal = (receiver, event, trusted) => {
     s.target = entry.target;
     if (s.stopped) return;
     s.currentTarget = target; s.phase = phase;
-    const state = targetStates.get(target) ?? targetState(target), listeners = state.listeners;
+    const state = targetStates.get(target);
+    if (state === undefined) return;
+    const listeners = state.listeners;
     if (listeners.length === 0) return;
+    let hasMatch = false;
+    for (let i = 0; i < listeners.length; i++) {
+      const l = listeners[i];
+      if (!l.removed && l.type === s.type && l.capture === capture) { hasMatch = true; break; }
+    }
+    if (!hasMatch) return;
     for (const listener of listeners.slice()) {
       if (listener.removed || listener.type !== s.type || listener.capture !== capture) continue;
       if (listener.once) removeRegisteredListener(target, listener);

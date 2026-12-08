@@ -158,6 +158,8 @@ pub(super) struct Snapshot {
     /// Subresources the layout needed but the view did not have (images,
     /// fonts, stylesheets), for hosts that fetch render inputs.
     missing: Vec<String>,
+    /// Whether this snapshot was built with full paint images/SVGs.
+    for_paint: bool,
 }
 
 enum CachedStyles {
@@ -246,11 +248,32 @@ impl ObservationCache {
         view: &ViewState,
         epoch: u64,
     ) -> anyhow::Result<&Snapshot> {
+        self.get_mode(document, view, epoch, false)
+    }
+
+    /// Like [`Self::get`], ensuring full CSS images and serialized inline SVGs
+    /// are populated for painting.
+    pub fn get_for_paint(
+        &mut self,
+        document: &Document,
+        view: &ViewState,
+        epoch: u64,
+    ) -> anyhow::Result<&Snapshot> {
+        self.get_mode(document, view, epoch, true)
+    }
+
+    fn get_mode(
+        &mut self,
+        document: &Document,
+        view: &ViewState,
+        epoch: u64,
+        for_paint: bool,
+    ) -> anyhow::Result<&Snapshot> {
         let key = Key::new(document, view, epoch);
         if self.key != Some(key) && self.styles.as_ref().is_some_and(|(k, _)| *k == key) {
             self.mixed = true;
         }
-        self.snapshot(document, view, key)?;
+        self.snapshot(document, view, key, for_paint)?;
         self.layout_read = true;
         Ok(self.snapshot.as_ref().expect("matching observation"))
     }
@@ -313,11 +336,18 @@ impl ObservationCache {
         })
     }
 
-    fn snapshot(&mut self, document: &Document, view: &ViewState, key: Key) -> anyhow::Result<()> {
-        if self.key != Some(key) {
+    fn snapshot(
+        &mut self,
+        document: &Document,
+        view: &ViewState,
+        key: Key,
+        for_paint: bool,
+    ) -> anyhow::Result<()> {
+        let need_upgrade = for_paint && self.snapshot.as_ref().is_some_and(|s| !s.for_paint);
+        if self.key != Some(key) || need_upgrade {
             // A failed observation must not poison a previously valid entry.
             let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
-            let snapshot = Snapshot::build(document, view, previous)?;
+            let snapshot = Snapshot::build(document, view, previous, for_paint)?;
             self.container_rules = snapshot.container_rules.then_some(document.root);
             if let Some(old) = self.snapshot.replace(snapshot) {
                 drop_later(old);
@@ -392,7 +422,7 @@ impl ObservationCache {
                 return Ok(Styles(styles.lookup()));
             }
         }
-        self.snapshot(document, view, key)?;
+        self.snapshot(document, view, key, false)?;
         Ok(Styles(
             self.snapshot
                 .as_ref()
@@ -597,6 +627,7 @@ impl Snapshot {
         document: &Document,
         view: &ViewState,
         previous: Option<&protocol::KeptLayout>,
+        for_paint: bool,
     ) -> anyhow::Result<Self> {
         let inputs = &view.inputs;
         let (mut prepared, kept) = protocol::prepare_layout_kept(
@@ -606,6 +637,7 @@ impl Snapshot {
             view.resource_url(),
             &inputs.resources,
             false,
+            for_paint,
             // AERO_NO_MEMO: lay out from scratch each time (for comparisons).
             (std::env::var_os("AERO_NO_MEMO").is_none())
                 .then_some((previous, view.resource_generation)),
@@ -643,6 +675,7 @@ impl Snapshot {
             flat: std::sync::OnceLock::new(),
             kept,
             missing,
+            for_paint,
         })
     }
 

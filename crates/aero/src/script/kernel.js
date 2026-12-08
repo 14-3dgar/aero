@@ -116,7 +116,7 @@
   // Nodes moved into another realm's document (adoption across realms) keep
   // their wrappers, which take the new realm's prototypes (custom elements
   // keep their class). Returns the moved wrappers.
-  const customElements = new WeakMap();
+  const customElements = slotTable();
   const adopted = () => {
     const moved = [];
     for (const handle of N.takeAdopted()) {

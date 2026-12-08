@@ -1035,6 +1035,7 @@ pub fn load_inline_svgs(
 /// subtree was not touched since `version` and whose elements have the very
 /// same computed style objects serializes to the same markup, so its image
 /// (and its parsed tree) is reused.
+#[derive(Clone)]
 pub(crate) struct SvgMemo {
     version: u64,
     /// The render generation of the cascade the memo was built after.
@@ -1325,6 +1326,90 @@ fn resolve_inline_svg(
     };
     Arc::make_mut(&mut memo.entries).insert(id, entry);
     Arc::make_mut(&mut cache.svgs).insert(id, image);
+}
+
+/// Lightweight inline `<svg>` sizing pass for non-paint geometry observations:
+/// populates `cache.svgs` with intrinsic `(size, natural_width)` from each
+/// connected `<svg>` element's `width`, `height`, and `viewBox` attributes
+/// without serializing XML, walking styles, or resolving `<use>` sprites.
+pub(crate) fn load_inline_svg_sizes(cache: &mut ImageCache, doc: &Document) {
+    use crate::dom::NodeKind;
+    let empty_svg = || {
+        static EMPTY: OnceLock<Arc<InlineSvg>> = OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| {
+            Arc::new(InlineSvg {
+                xml: Box::from(""),
+                tree: OnceLock::new(),
+            })
+        }))
+    };
+    let in_svg_ancestor = |id: NodeId| -> bool {
+        let mut cur = doc.get(id).and_then(|n| n.parent);
+        while let Some(p) = cur {
+            if let Some(node) = doc.get(p) {
+                if let NodeKind::Element(e) = &node.kind
+                    && &*e.name.ns == SVG_NS
+                {
+                    return true;
+                }
+                cur = node.parent;
+            } else {
+                break;
+            }
+        }
+        false
+    };
+    let svgs = doc.svg_root_nodes();
+    if svgs.is_empty() {
+        return;
+    }
+    let map = Arc::make_mut(&mut cache.svgs);
+    map.reserve(svgs.len());
+    for &id in svgs {
+        if !doc.is_connected(id) || in_svg_ancestor(id) {
+            continue;
+        }
+        let Some(e) = DomElement::new(doc, id) else {
+            continue;
+        };
+        let width = svg_length(e.attr("width"));
+        let height = svg_length(e.attr("height"));
+        let mut vb = [0.0f32; 4];
+        let mut vb_len = 0usize;
+        if let Some(v) = e.attr("viewBox") {
+            for part in v.split([' ', ',']) {
+                if part.is_empty() {
+                    continue;
+                }
+                if let Ok(n) = part.parse::<f32>()
+                    && vb_len < 4
+                {
+                    vb[vb_len] = n;
+                    vb_len += 1;
+                }
+            }
+        }
+        let ratio = (vb_len == 4 && vb[3] > 0.).then(|| vb[2] / vb[3]);
+        let size = match (width, height, ratio) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, Some(r)) => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            (Some(w), None, None) => (w, 150.),
+            (None, Some(h), None) => (300., h),
+            (None, None, Some(r)) => (300., 300. / r),
+            (None, None, None) => (300., 150.),
+        };
+        let natural_width = width.is_some() || (height.is_some() && ratio.is_some());
+        map.insert(
+            id,
+            SvgImage {
+                svg: empty_svg(),
+                size,
+                natural_width,
+                fit: None,
+            },
+        );
+    }
 }
 
 /// `load_inline_svgs` reusing `prior`'s images where they still hold; returns

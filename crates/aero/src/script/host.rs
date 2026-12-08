@@ -1240,6 +1240,21 @@ impl Agent {
         let snapshot = entry.observations.get(&document, &view, entry.epoch)?;
         Ok(f(&document, snapshot))
     }
+    fn observe_for_paint<T>(
+        &mut self,
+        realm: usize,
+        f: impl FnOnce(&Document, &super::observation::Snapshot) -> T,
+    ) -> anyhow::Result<T> {
+        let entry = self.entry_mut(realm)?;
+        let document = Rc::clone(&entry.document);
+        let document = document
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let snapshot = entry.observations.get_for_paint(&document, &view, entry.epoch)?;
+        Ok(f(&document, snapshot))
+    }
     /// The browsing contexts of realm `realm`'s document: (iframe, realm).
     fn child_frames(&self, realm: usize) -> Vec<(NodeId, usize)> {
         // Each document is painted right after its iframe's own paint, so
@@ -1270,7 +1285,7 @@ impl Agent {
             });
         }
         let start = std::time::Instant::now();
-        self.observe(realm, |_, _| ()).ok()?;
+        self.observe_for_paint(realm, |_, _| ()).ok()?;
         let layout = start.elapsed();
         let selection = self
             .selection
@@ -1278,7 +1293,7 @@ impl Agent {
             .map(|(_, range)| range);
         let find = self.find.clone().filter(|_| realm == 0);
         let mut list = self
-            .observe(realm, |document, snapshot| {
+            .observe_for_paint(realm, |document, snapshot| {
                 let mut list = snapshot.display_list(document).paint_copy();
                 if let Some(range) = selection {
                     crate::render::selection::highlight(&mut list, document, range);
