@@ -3150,7 +3150,7 @@ fn cached_sheet(key: &SheetKey, css: &str) -> Option<Arc<Stylesheet>> {
 }
 
 fn cache_sheet(key: SheetKey, css: &str, sheet: Arc<Stylesheet>) {
-    const MAX_ENTRIES: usize = 128;
+    const MAX_ENTRIES: usize = 2048;
     SHEET_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if cache.len() >= MAX_ENTRIES {

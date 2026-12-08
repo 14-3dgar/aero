@@ -14,6 +14,7 @@ pub(crate) struct WebFontsMemo {
     missing_urls: std::sync::Arc<[url::Url]>,
     chars_gen: u32,
     chars: Option<std::sync::Arc<DocumentChars>>,
+    wanted_rules: std::sync::Arc<[bool]>,
     needed_rules: std::sync::Arc<[bool]>,
     used: std::sync::Arc<HashSet<(String, u16, bool)>>,
 }
@@ -43,87 +44,100 @@ pub(crate) fn load_web_fonts_kept(
     // introduces a new (family, weight, italic) tuple, reuse `prior` in O(dirty).
     if let Some(prior) = prior
         && prior.sheet_epoch == sheet_epoch
-        && prior.res_gen == res_gen
         && prior.web_faces_gen == web_faces_gen
         && styled.has_table()
     {
-        let mut seen_font: aero_style::FxHashSet<(usize, u16, bool)> = Default::default();
-        let mut all_known = true;
-        for style in styled
-            .tree
-            .styles
-            .values()
-            .chain(styled.tree.pseudo_styles.values())
-        {
-            let italic = style.font_style != aero_style::FontStyle::Normal;
-            let ptr = style.font_family.as_ptr() as usize;
-            if !seen_font.insert((ptr, style.font_weight, italic)) {
-                continue;
-            }
-            for family in style.font_family.iter() {
-                if let FontFamily::Named(name) = family {
-                    if !styled
-                        .font_faces
-                        .iter()
-                        .any(|r| r.family.eq_ignore_ascii_case(name))
-                    {
-                        continue;
-                    }
-                    let lower = name.to_ascii_lowercase();
-                    if !prior.used.contains(&(lower, style.font_weight, italic)) {
-                        all_known = false;
-                        break;
-                    }
-                }
-            }
-            if !all_known {
-                break;
-            }
-        }
-        if all_known {
-            let has_unloaded_unicode_rule = styled
-                .font_faces
-                .iter()
-                .enumerate()
-                .any(|(i, rule)| {
-                    !prior.needed_rules.get(i).copied().unwrap_or(false)
-                        && !rule.unicode_range.is_empty()
-                });
-            if !has_unloaded_unicode_rule
-                || prior.chars.is_none()
-                || doc.subtree_generation(doc.root) <= prior.chars_gen
+        let res_changed = prior.res_gen != res_gen;
+        let missing_arrived =
+            res_changed && prior.missing_urls.iter().any(|u| resources.get(u).is_some());
+        if !missing_arrived {
+            let mut seen_font: aero_style::FxHashSet<(usize, u16, bool)> = Default::default();
+            let mut all_known = true;
+            for style in styled
+                .tree
+                .styles
+                .values()
+                .chain(styled.tree.pseudo_styles.values())
             {
-                for url in prior.missing_urls.iter() {
-                    let _ = resources.get(url);
+                let italic = style.font_style != aero_style::FontStyle::Normal;
+                let ptr = style.font_family.as_ptr() as usize;
+                if !seen_font.insert((ptr, style.font_weight, italic)) {
+                    continue;
                 }
-                return prior.clone();
+                for family in style.font_family.iter() {
+                    if let FontFamily::Named(name) = family {
+                        if !styled
+                            .font_faces
+                            .iter()
+                            .any(|r| r.family.eq_ignore_ascii_case(name))
+                        {
+                            continue;
+                        }
+                        let lower = name.to_ascii_lowercase();
+                        if !prior.used.contains(&(lower, style.font_weight, italic)) {
+                            all_known = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_known {
+                    break;
+                }
             }
-            // Only update `chars` incrementally over dirty subtrees and check
-            // whether any newly-added character activates an unloaded
-            // `unicode-range` face — never re-scan all document styles!
-            if let Some(prev) = &prior.chars {
-                let mut chars = (**prev).clone();
-                chars.update_incremental(doc, prior.chars_gen);
-                let any_new_rule = styled
+            if all_known {
+                let has_unloaded_unicode_rule = styled
                     .font_faces
                     .iter()
                     .enumerate()
                     .any(|(i, rule)| {
-                        !prior.needed_rules.get(i).copied().unwrap_or(false)
+                        prior.wanted_rules.get(i).copied().unwrap_or(false)
+                            && !prior.needed_rules.get(i).copied().unwrap_or(false)
                             && !rule.unicode_range.is_empty()
-                            && rule
-                                .unicode_range
-                                .iter()
-                                .any(|&(a, b)| chars.any_in(a, b))
                     });
-                if !any_new_rule {
-                    for url in prior.missing_urls.iter() {
-                        let _ = resources.get(url);
+                if !has_unloaded_unicode_rule
+                    || prior.chars.is_none()
+                    || doc.subtree_generation(doc.root) <= prior.chars_gen
+                {
+                    if !res_changed {
+                        for url in prior.missing_urls.iter() {
+                            let _ = resources.get(url);
+                        }
                     }
                     let mut next = prior.clone();
-                    next.chars_gen = styled.generation;
-                    next.chars = Some(std::sync::Arc::new(chars));
+                    next.res_gen = res_gen;
                     return next;
+                }
+                // Only update `chars` incrementally over dirty subtrees and check
+                // whether any newly-added character activates an unloaded wanted
+                // `unicode-range` face — never re-scan all document styles!
+                if let Some(prev) = &prior.chars {
+                    let mut chars = (**prev).clone();
+                    chars.update_incremental(doc, prior.chars_gen);
+                    let any_new_rule = styled
+                        .font_faces
+                        .iter()
+                        .enumerate()
+                        .any(|(i, rule)| {
+                            prior.wanted_rules.get(i).copied().unwrap_or(false)
+                                && !prior.needed_rules.get(i).copied().unwrap_or(false)
+                                && !rule.unicode_range.is_empty()
+                                && rule
+                                    .unicode_range
+                                    .iter()
+                                    .any(|&(a, b)| chars.any_in(a, b))
+                        });
+                    if !any_new_rule {
+                        if !res_changed {
+                            for url in prior.missing_urls.iter() {
+                                let _ = resources.get(url);
+                            }
+                        }
+                        let mut next = prior.clone();
+                        next.res_gen = res_gen;
+                        next.chars_gen = styled.generation;
+                        next.chars = Some(std::sync::Arc::new(chars));
+                        return next;
+                    }
                 }
             }
         }
@@ -191,12 +205,15 @@ pub(crate) fn load_web_fonts_kept(
     } else {
         None
     };
+    let wanted_rules: Vec<bool> = (0..styled.font_faces.len())
+        .map(|index| wanted.contains(&index))
+        .collect();
     let needed_rules: Vec<bool> = styled
         .font_faces
         .iter()
         .enumerate()
         .map(|(index, rule)| {
-            wanted.contains(&index)
+            wanted_rules[index]
                 && (rule.unicode_range.is_empty()
                     || chars.as_ref().is_some_and(|chars| {
                         rule.unicode_range
@@ -209,23 +226,30 @@ pub(crate) fn load_web_fonts_kept(
     let current_gen = super::text::web_faces_generation();
     if let Some(prior) = prior
         && prior.sheet_epoch == sheet_epoch
-        && prior.res_gen == res_gen
         && prior.web_faces_gen == current_gen
         && prior.needed_rules.as_ref() == needed_rules.as_slice()
     {
-        for url in prior.missing_urls.iter() {
-            let _ = resources.get(url);
+        let res_changed = prior.res_gen != res_gen;
+        let missing_arrived =
+            res_changed && prior.missing_urls.iter().any(|u| resources.get(u).is_some());
+        if !missing_arrived {
+            if !res_changed {
+                for url in prior.missing_urls.iter() {
+                    let _ = resources.get(url);
+                }
+            }
+            return WebFontsMemo {
+                sheet_epoch,
+                res_gen,
+                web_faces_gen: current_gen,
+                missing_urls: std::sync::Arc::clone(&prior.missing_urls),
+                chars_gen: styled.generation,
+                chars: chars.map(std::sync::Arc::new),
+                wanted_rules: std::sync::Arc::from(wanted_rules),
+                needed_rules: std::sync::Arc::from(needed_rules),
+                used: std::sync::Arc::new(used),
+            };
         }
-        return WebFontsMemo {
-            sheet_epoch,
-            res_gen,
-            web_faces_gen: current_gen,
-            missing_urls: std::sync::Arc::clone(&prior.missing_urls),
-            chars_gen: styled.generation,
-            chars: chars.map(std::sync::Arc::new),
-            needed_rules: std::sync::Arc::from(needed_rules),
-            used: std::sync::Arc::new(used),
-        };
     }
 
     let supported = |format: &Option<String>| {
@@ -298,6 +322,7 @@ pub(crate) fn load_web_fonts_kept(
         missing_urls: std::sync::Arc::from(missing_urls),
         chars_gen: styled.generation,
         chars: chars.map(std::sync::Arc::new),
+        wanted_rules: std::sync::Arc::from(wanted_rules),
         needed_rules: std::sync::Arc::from(needed_rules),
         used: std::sync::Arc::new(used),
     }
