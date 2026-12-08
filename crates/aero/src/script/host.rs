@@ -1480,6 +1480,21 @@ impl Agent {
         let styles = entry
             .observations
             .styles_for(document, &view, entry.epoch, Some(node))?;
+        // CSS Overflow 3 §3.2: when the root has `overflow: visible` on both
+        // axes, HTML `<body>`'s overflow propagates to the viewport instead of
+        // turning `<body>` into an element scroll container.
+        if let Some(el) = crate::style::DomElement::new(document, node)
+            && el.is_html()
+            && aero_style::Element::local_name(&el) == "body"
+            && let Some(parent) = document.node(node).parent
+            && document.node(parent).parent == Some(document.root)
+        {
+            let root_x = styles.resolved(parent, "", "overflow-x");
+            let root_y = styles.resolved(parent, "", "overflow-y");
+            if root_x == "visible" && root_y == "visible" {
+                return Ok((false, false));
+            }
+        }
         let [x, y] =
             ["overflow-x", "overflow-y"].map(|property| styles.resolved(node, "", property));
         let container = [&x, &y]

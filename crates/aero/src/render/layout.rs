@@ -2147,7 +2147,8 @@ impl<'a> Layout<'a> {
         let content_x = border_x + h.border[LEFT] + h.padding[LEFT];
         let content_top = y + h.border[TOP] + h.padding[TOP];
         let start = self.items.len();
-        let clips = s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible;
+        let clips = !self.overflow_propagated(e)
+            && (s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible);
         let new_bfc = establishes_bfc(s, e.is_document_element()) || sizing.formatting_root;
         if new_bfc {
             self.bfcs.push(Vec::new());
@@ -2595,7 +2596,7 @@ impl<'a> Layout<'a> {
                 rect: padding_box,
                 radii: padding_radii(s, border_box, h.border),
             });
-            if scrolls(e, s) {
+            if self.scrolls(e, s) {
                 under.push(DisplayItem::PushScroll { node: e.id });
                 self.items.push(DisplayItem::PopScroll);
             }
@@ -2769,8 +2770,9 @@ impl<'a> Layout<'a> {
         my_order: u32,
     ) {
         let rect_clip = clip_rect(s, border_box);
-        let overflow_clip =
-            (s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible).then(|| {
+        let overflow_clip = (!self.overflow_propagated(e)
+            && (s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible))
+            .then(|| {
                 let padding_box = Rect {
                     x: border_box.x + border[LEFT],
                     y: border_box.y + border[TOP],
@@ -2782,10 +2784,10 @@ impl<'a> Layout<'a> {
         if rect_clip.is_none() && overflow_clip.is_none() {
             return;
         }
+        let scroller = self.scrolls(e, s).then_some(e.id);
         let Some(chunks) = self.stacking.last_mut() else {
             return;
         };
-        let scroller = scrolls(e, s).then_some(e.id);
         for chunk in chunks
             .iter_mut()
             .filter(|c| c.order > my_order && c.cb_order >= my_order)
@@ -3393,6 +3395,37 @@ impl<'a> Layout<'a> {
             && e.parent_element().is_some_and(|p| {
                 p.is_document_element() && self.style(BoxRef::new(p)).background_color.a == 0
             })
+    }
+
+    /// CSS Overflow 3 §3.2: the root's overflow belongs to the viewport, and
+    /// when the root has `overflow: visible` on both axes, the HTML `<body>`
+    /// element's overflow propagates to the viewport instead of making `<body>`
+    /// a clipping scroll container.
+    fn overflow_propagated(&self, e: BoxRef<'a>) -> bool {
+        if e.is_document_element() {
+            return true;
+        }
+        e.pseudo.is_none()
+            && e.local_name() == "body"
+            && e.element.is_html()
+            && e.parent_element().is_some_and(|p| {
+                if !p.is_document_element() {
+                    return false;
+                }
+                let root = self.style(BoxRef::new(p));
+                root.overflow_x == Overflow::Visible && root.overflow_y == Overflow::Visible
+            })
+    }
+
+    /// Whether `e` is a scroll container whose content moves with its scroll
+    /// position: `overflow` is `hidden`, `scroll` or `auto` (`clip` does not
+    /// scroll). Overflow propagated to the viewport does not make an element
+    /// a scroll container.
+    fn scrolls(&self, e: BoxRef<'a>, s: &ComputedStyle) -> bool {
+        let scrollable = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+        !self.overflow_propagated(e)
+            && e.pseudo.is_none()
+            && (scrollable(s.overflow_x) || scrollable(s.overflow_y))
     }
 
     fn marker(
@@ -4185,16 +4218,6 @@ fn line_height(s: &ComputedStyle) -> f32 {
 }
 
 /// Whether a box is a target for pointer hit testing (CSS UI 4 §8.1).
-/// Whether `e` is a scroll container whose content moves with its scroll
-/// position: `overflow` is `hidden`, `scroll` or `auto` (`clip` does not
-/// scroll). The root's overflow belongs to the viewport, which scrolls the page.
-fn scrolls(e: BoxRef<'_>, s: &ComputedStyle) -> bool {
-    let scrollable = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
-    !e.is_document_element()
-        && e.pseudo.is_none()
-        && (scrollable(s.overflow_x) || scrollable(s.overflow_y))
-}
-
 fn hit_testable(s: &ComputedStyle) -> bool {
     s.visibility == Visibility::Visible && s.pointer_events != aero_style::PointerEvents::None
 }
