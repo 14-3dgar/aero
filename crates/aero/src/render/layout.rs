@@ -6488,7 +6488,7 @@ pub fn layout_document(
 
 /// The bottom of the root's scrollable overflow (CSS Overflow 3 §2.2): the
 /// border boxes in the document, except fixed-position subtrees and the
-/// content of boxes that clip their overflow.
+/// content of boxes that clip vertical overflow.
 fn overflow_bottom(
     document: &Document,
     styled: &StyledDocument<'_>,
@@ -6501,10 +6501,16 @@ fn overflow_bottom(
         let bottom = bottoms.entry(fragment.metrics.node).or_insert(f32::MIN);
         *bottom = bottom.max(rect.y + rect.height);
     }
+    let root_overflow_visible = DomElement::new(document, root)
+        .and_then(|e| styled.style_for(e))
+        .is_some_and(|s| s.overflow_x == Overflow::Visible && s.overflow_y == Overflow::Visible);
     let mut extent: f32 = 0.;
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
-        let Some(style) = DomElement::new(document, id).and_then(|e| styled.style_for(e)) else {
+        let Some(el) = DomElement::new(document, id) else {
+            continue;
+        };
+        let Some(style) = styled.style_for(el) else {
             continue;
         };
         if style.display == Display::None || style.position == Position::Fixed {
@@ -6513,9 +6519,23 @@ fn overflow_bottom(
         if let Some(bottom) = bottoms.get(&id) {
             extent = extent.max(*bottom);
         }
-        let clips = style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible;
-        if id == root || !clips {
+        // CSS Overflow 3 §3.2: when the root has `overflow: visible` on both
+        // axes, HTML `<body>`'s overflow propagates to the viewport — it only
+        // suppresses vertical scrolling when `overflow-y` is `hidden` or `clip`.
+        let is_propagated_body = root_overflow_visible
+            && el.is_html()
+            && el.local_name() == "body"
+            && document.node(id).parent == Some(root);
+        let clips_vertical = if is_propagated_body {
+            matches!(style.overflow_y, Overflow::Hidden | Overflow::Clip)
+        } else {
+            style.overflow_y != Overflow::Visible
+        };
+        if id == root || !clips_vertical {
             pending.extend(document.children(id));
+            if let Some(shadow) = document.shadow_root(id) {
+                pending.extend(document.children(shadow));
+            }
         }
     }
     extent

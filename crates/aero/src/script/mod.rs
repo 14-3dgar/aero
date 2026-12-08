@@ -929,6 +929,14 @@ fn evaluate_turn(
                     drain_dynamic(runtime, global, value, next_source, errors, budget)?;
                 }
                 if frame && real {
+                    if !budget.expired()
+                        && let Some(idle_task) = event_loop::next_idle_after_frame()
+                    {
+                        run_task(runtime, global, idle_task, errors, budget);
+                        if !turn.loading {
+                            drain_dynamic(runtime, global, value, next_source, errors, budget)?;
+                        }
+                    }
                     break;
                 }
             }

@@ -282,6 +282,9 @@ pub(super) struct EventLoop {
     /// Nesting level of the running timer task, 0 outside timer tasks.
     nesting: u32,
     streak: u32,
+    /// Consecutive frames run without an idle period (anti-starvation for
+    /// `requestIdleCallback` under a busy 60 Hz `requestAnimationFrame` loop).
+    frame_streak: u32,
 }
 
 impl EventLoop {
@@ -308,6 +311,7 @@ impl EventLoop {
             last_idle: f64::NEG_INFINITY,
             nesting: 0,
             streak: 0,
+            frame_streak: 0,
         }
     }
     pub(super) fn now(&self) -> f64 {
@@ -510,6 +514,7 @@ impl EventLoop {
             return Some(match candidate {
                 Timed::Frame => {
                     self.frame_due = None;
+                    self.frame_streak = self.frame_streak.saturating_add(1);
                     let renders = if self.render_wanted() {
                         self.render_forced = false;
                         self.render_seen = Some(self.revision);
@@ -593,6 +598,7 @@ impl EventLoop {
 
     fn idle_period(&mut self, now: f64) -> Task {
         self.idle_ready = false;
+        self.frame_streak = 0;
         self.last_idle = now;
         let deadline = [
             Some(now + IDLE_MS),
@@ -608,6 +614,33 @@ impl EventLoop {
             .map(|request| request.id)
             .collect();
         Task::Idle { ids, deadline }
+    }
+
+    /// Runs an idle period right after an animation frame finishes if there is
+    /// time remaining before the next frame, or if idle callbacks have been
+    /// starved behind consecutive frames (W3C `requestIdleCallback` §4).
+    fn idle_after_frame(&mut self) -> Option<Task> {
+        if self.idle.is_empty() || self.posted_front().is_some() {
+            return None;
+        }
+        let now = self.clock.now();
+        if !self.idle_runnable(now) {
+            return None;
+        }
+        let next_frame = self.pending_frame();
+        let has_slack = next_frame.is_none_or(|due| due > now + 1.0);
+        let starved = self.frame_streak >= 2;
+        if !has_slack && !starved {
+            return None;
+        }
+        let mut task = self.idle_period(now);
+        if starved
+            && let Task::Idle { deadline, .. } = &mut task
+            && *deadline < now + 8.0
+        {
+            *deadline = now + 8.0;
+        }
+        Some(task)
     }
 
     /// The time at which the next task becomes runnable (now if one already
@@ -666,6 +699,10 @@ fn refresh_revision() {
 pub(super) fn next(horizon: f64) -> Option<Task> {
     refresh_revision();
     with_loop(|event_loop| event_loop.next(horizon)).flatten()
+}
+pub(super) fn next_idle_after_frame() -> Option<Task> {
+    refresh_revision();
+    with_loop(|event_loop| event_loop.idle_after_frame()).flatten()
 }
 /// Ends the running task: timers set from host sources are not nested.
 pub(super) fn end_task() {
