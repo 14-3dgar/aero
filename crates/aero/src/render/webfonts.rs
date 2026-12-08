@@ -11,11 +11,11 @@ pub(crate) struct WebFontsMemo {
     sheet_epoch: u64,
     res_gen: u64,
     web_faces_gen: u64,
-    missing_urls: Vec<url::Url>,
+    missing_urls: std::sync::Arc<[url::Url]>,
     chars_gen: u32,
-    chars: Option<DocumentChars>,
-    needed_rules: Vec<bool>,
-    used: HashSet<(String, u16, bool)>,
+    chars: Option<std::sync::Arc<DocumentChars>>,
+    needed_rules: std::sync::Arc<[bool]>,
+    used: std::sync::Arc<HashSet<(String, u16, bool)>>,
 }
 
 /// Loads web fonts for families used by computed styles; others are never fetched.
@@ -74,8 +74,19 @@ pub(crate) fn load_web_fonts_kept(
             }
         }
         if all_known {
-            if prior.chars.is_none() || doc.subtree_generation(doc.root) <= prior.chars_gen {
-                for url in &prior.missing_urls {
+            let has_unloaded_unicode_rule = styled
+                .font_faces
+                .iter()
+                .enumerate()
+                .any(|(i, rule)| {
+                    !prior.needed_rules.get(i).copied().unwrap_or(false)
+                        && !rule.unicode_range.is_empty()
+                });
+            if !has_unloaded_unicode_rule
+                || prior.chars.is_none()
+                || doc.subtree_generation(doc.root) <= prior.chars_gen
+            {
+                for url in prior.missing_urls.iter() {
                     let _ = resources.get(url);
                 }
                 return prior.clone();
@@ -84,7 +95,7 @@ pub(crate) fn load_web_fonts_kept(
             // whether any newly-added character activates an unloaded
             // `unicode-range` face — never re-scan all document styles!
             if let Some(prev) = &prior.chars {
-                let mut chars = prev.clone();
+                let mut chars = (**prev).clone();
                 chars.update_incremental(doc, prior.chars_gen);
                 let any_new_rule = styled
                     .font_faces
@@ -99,12 +110,12 @@ pub(crate) fn load_web_fonts_kept(
                                 .any(|&(a, b)| chars.any_in(a, b))
                     });
                 if !any_new_rule {
-                    for url in &prior.missing_urls {
+                    for url in prior.missing_urls.iter() {
                         let _ = resources.get(url);
                     }
                     let mut next = prior.clone();
                     next.chars_gen = styled.generation;
-                    next.chars = Some(chars);
+                    next.chars = Some(std::sync::Arc::new(chars));
                     return next;
                 }
             }
@@ -162,7 +173,7 @@ pub(crate) fn load_web_fonts_kept(
         let mut c = if let Some(prior) = prior
             && let Some(prev) = &prior.chars
         {
-            let mut cloned = prev.clone();
+            let mut cloned = (**prev).clone();
             cloned.update_incremental(doc, prior.chars_gen);
             cloned
         } else {
@@ -193,20 +204,20 @@ pub(crate) fn load_web_fonts_kept(
         && prior.sheet_epoch == sheet_epoch
         && prior.res_gen == res_gen
         && prior.web_faces_gen == current_gen
-        && prior.needed_rules == needed_rules
+        && prior.needed_rules.as_ref() == needed_rules.as_slice()
     {
-        for url in &prior.missing_urls {
+        for url in prior.missing_urls.iter() {
             let _ = resources.get(url);
         }
         return WebFontsMemo {
             sheet_epoch,
             res_gen,
             web_faces_gen: current_gen,
-            missing_urls: prior.missing_urls.clone(),
+            missing_urls: std::sync::Arc::clone(&prior.missing_urls),
             chars_gen: styled.generation,
-            chars,
-            needed_rules,
-            used,
+            chars: chars.map(std::sync::Arc::new),
+            needed_rules: std::sync::Arc::from(needed_rules),
+            used: std::sync::Arc::new(used),
         };
     }
 
@@ -277,11 +288,11 @@ pub(crate) fn load_web_fonts_kept(
         sheet_epoch,
         res_gen,
         web_faces_gen: super::text::web_faces_generation(),
-        missing_urls,
+        missing_urls: std::sync::Arc::from(missing_urls),
         chars_gen: styled.generation,
-        chars,
-        needed_rules,
-        used,
+        chars: chars.map(std::sync::Arc::new),
+        needed_rules: std::sync::Arc::from(needed_rules),
+        used: std::sync::Arc::new(used),
     }
 }
 

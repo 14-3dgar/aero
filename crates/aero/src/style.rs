@@ -1788,7 +1788,7 @@ pub(crate) struct StylePrior {
     sheet_epoch: u64,
     flat_epoch: u64,
     base_href: Option<String>,
-    sheet_diagnostics: Vec<String>,
+    sheet_diagnostics: Arc<Vec<String>>,
     had_missing_sheets: bool,
     /// Holding the sheets keeps their addresses from being reused.
     sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)>,
@@ -2340,7 +2340,7 @@ pub struct StyledDocument<'a> {
     /// of the prior cascade `unchanged` is relative to (None without one).
     pub generation: u32,
     pub prior_generation: Option<u32>,
-    pub sheet_diagnostics: Vec<String>,
+    pub sheet_diagnostics: Arc<Vec<String>>,
     /// `@font-face` rules from all author sheets, with absolute source URLs.
     pub font_faces: Vec<aero_style::stylesheet::FontFaceRule>,
     /// Kept for restyling once query containers have been measured.
@@ -2657,7 +2657,7 @@ pub(crate) fn style_document_kept<'a>(
             let had_missing_sheets = resources.missing_len() > missing_before;
             (
                 stylist,
-                sheet_diagnostics,
+                Arc::new(sheet_diagnostics),
                 scopes,
                 base_href,
                 had_missing_sheets,
@@ -3263,7 +3263,7 @@ fn find_base_href(doc: &Document) -> Option<String> {
 /// Stable per-element dump of non-initial computed values, in tree order.
 pub fn dump_styles(doc: &Document, styled: &StyledDocument<'_>) -> String {
     let mut out = String::new();
-    for d in &styled.sheet_diagnostics {
+    for d in styled.sheet_diagnostics.iter() {
         let _ = writeln!(out, "! {d}");
     }
     // (node, depth, nearest styled ancestor's style)
