@@ -114,6 +114,10 @@ impl ScriptEngine {
             modules::install_hooks(&runtime);
             event_loop::install_dispatch(unsafe { runtime.cx().raw_cx() });
             code_cache::init_background(self.engine.handle());
+            let boot = realm::realm_source(&self.limits);
+            if let Some(name) = boot.name {
+                code_cache::precompile_async(name, boot.code);
+            }
             *slot = Some(runtime);
         }
         Ok(std::cell::RefMut::map(slot, |slot| {

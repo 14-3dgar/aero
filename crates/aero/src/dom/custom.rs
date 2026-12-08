@@ -10,7 +10,6 @@
 //! script have no custom element registry.
 //! Reference: https://html.spec.whatwg.org/#custom-element-reactions.
 use super::{Document, NodeId, NodeKind};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 /// One reaction, in the order the arena saw the changes.
@@ -42,8 +41,10 @@ impl Reaction {
 
 #[derive(Debug, Default)]
 pub(crate) struct ScriptState {
-    /// Local names with a custom element definition in the arena's realm.
-    pub defined: HashSet<String>,
+    /// Local names with a custom element definition in the arena's realm,
+    /// mapped to their observed attribute names (empty when the element has no
+    /// `attributeChangedCallback` or observes no attributes).
+    pub defined: aero_style::FxHashMap<String, aero_style::FxHashSet<String>>,
     pub reactions: Vec<Reaction>,
     /// CSS text of the sheets adopted by a document or shadow root, in
     /// `adoptedStyleSheets` order (the cascade puts them after the tree's own
@@ -164,19 +165,37 @@ impl Document {
     /// An HTML element whose local name is defined.
     pub(super) fn reaction_candidate(&self, node: NodeId) -> bool {
         matches!(&self.node(node).kind, NodeKind::Element(e)
-            if e.name.ns == html5ever::ns!(html) && self.script_state.defined.contains(&*e.name.local))
+            if e.name.ns == html5ever::ns!(html) && self.script_state.defined.contains_key(&*e.name.local))
     }
 
     /// Records connected/disconnected reactions for the candidates of the
     /// subtree that `node` roots (which just got connected or disconnected).
     pub(super) fn record_tree_reactions(&mut self, node: NodeId, connected: bool) {
-        for id in self.shadow_including_preorder(node) {
+        let make = |id| {
+            if connected {
+                Reaction::Connected(id)
+            } else {
+                Reaction::Disconnected(id)
+            }
+        };
+        if self.node(node).first_child.is_none() && self.shadow_root(node).is_none() {
+            if self.reaction_candidate(node) {
+                self.script_state.reactions.push(make(node));
+            }
+            return;
+        }
+        let mut pending = vec![node];
+        while let Some(id) = pending.pop() {
             if self.reaction_candidate(id) {
-                self.script_state.reactions.push(if connected {
-                    Reaction::Connected(id)
-                } else {
-                    Reaction::Disconnected(id)
-                });
+                self.script_state.reactions.push(make(id));
+            }
+            let mut child = self.node(id).last_child;
+            while let Some(c) = child {
+                pending.push(c);
+                child = self.node(c).previous_sibling;
+            }
+            if let Some(root) = self.shadow_root(id) {
+                pending.push(root);
             }
         }
     }
@@ -211,8 +230,9 @@ impl Document {
         !self.script_state.defined.is_empty()
     }
 
-    /// Records an attribute change of a candidate element. `old` and `value`
-    /// are None when the attribute was absent or is removed.
+    /// Records an attribute change of a candidate element when its definition
+    /// observes `local`. `old` and `value` are None when the attribute was
+    /// absent or is removed.
     pub(super) fn record_attribute_reaction(
         &mut self,
         node: NodeId,
@@ -221,7 +241,10 @@ impl Document {
         old: Option<String>,
         value: Option<&str>,
     ) {
-        if self.reaction_candidate(node) {
+        let observed = matches!(&self.node(node).kind, NodeKind::Element(e)
+            if e.name.ns == html5ever::ns!(html)
+                && self.script_state.defined.get(&*e.name.local).is_some_and(|obs| obs.contains(local)));
+        if observed {
             self.script_state.reactions.push(Reaction::Attribute {
                 node,
                 local: local.to_owned(),
@@ -233,9 +256,14 @@ impl Document {
     }
 
     /// Defines `name` (custom element names are lowercase ASCII-ish, so the
-    /// HTML parser's lowercased local names match).
-    pub(crate) fn define_custom_name(&mut self, name: &str) {
-        self.script_state.defined.insert(name.to_owned());
+    /// HTML parser's lowercased local names match), with its observed attribute
+    /// names (empty if it does not observe attributes).
+    pub(crate) fn define_custom_name(
+        &mut self,
+        name: &str,
+        observed: aero_style::FxHashSet<String>,
+    ) {
+        self.script_state.defined.insert(name.to_owned(), observed);
     }
     pub(crate) fn reactions_pending(&self) -> bool {
         !self.script_state.reactions.is_empty()
@@ -270,7 +298,7 @@ impl Document {
                 && e.name.ns == html5ever::ns!(html)
                 && e.name.local.contains('-')
                 && name.map_or_else(
-                    || self.script_state.defined.contains(&*e.name.local),
+                    || self.script_state.defined.contains_key(&*e.name.local),
                     |name| &*e.name.local == name,
                 )
             {

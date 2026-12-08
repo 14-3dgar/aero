@@ -2484,7 +2484,7 @@ impl Agent {
                     .document
                     .try_borrow_mut()
                     .map_err(|_| anyhow::anyhow!("document is in use by parser"))?
-                    .define_custom_name(&name);
+                    .define_custom_name(&name, Default::default());
                 return Ok(Json::Null);
             }
             _ => {}

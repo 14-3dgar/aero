@@ -40,6 +40,21 @@
   const NAME_CHAR = NAME_START + '\\-.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040';
   const xmlName = new RegExp(`^[${NAME_START}][${NAME_CHAR}]*$`);
   const validName = name => {
+    const len = name.length;
+    if (len > 0) {
+      const c0 = name.charCodeAt(0);
+      if ((c0 >= 97 && c0 <= 122) || (c0 >= 65 && c0 <= 90) || c0 === 95 || c0 === 58) {
+        let ascii = true;
+        for (let i = 1; i < len; i++) {
+          const c = name.charCodeAt(i);
+          if (!((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 45 || c === 95 || c === 46 || c === 58)) {
+            ascii = false;
+            break;
+          }
+        }
+        if (ascii) return;
+      }
+    }
     if (!xmlName.test(name)) throw new DOMException(`'${name}' is not a valid name`, 'InvalidCharacterError');
   };
   const validateAndExtract = (namespace, qualifiedName) => {
@@ -63,7 +78,7 @@
   // Attr nodes are not in the native tree: an Attr names an attribute
   // (namespace and local name) of its element, or holds its own value when
   // it has no element. One Attr per element attribute while it exists.
-  const attrSlots = K.table('attrs'), attrCaches = K.table('attrCaches'), attributeMaps = K.table('attributeMaps');
+  const attrSlots = K.slots('attrs'), attrCaches = K.slots('attrCaches'), attributeMaps = K.slots('attributeMaps');
   const attrState = attr => {
     const state = attrSlots.get(attr);
     if (state === undefined) throw new TypeError('Illegal invocation');

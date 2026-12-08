@@ -2216,7 +2216,7 @@ impl Document {
                 let is_custom = if record_created || record_connected {
                     matches!(&kind, NodeKind::Element(el)
                         if el.name.ns == html5ever::ns!(html)
-                            && self.script_state.defined.contains(&*el.name.local))
+                            && self.script_state.defined.contains_key(&*el.name.local))
                 } else {
                     false
                 };

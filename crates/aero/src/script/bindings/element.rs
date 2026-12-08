@@ -563,6 +563,14 @@ native!(computed_resolved, false, |ctx| {
 });
 native!(define_custom, false, realm, |ctx| {
     let name = ctx.string(0)?;
-    ctx.document.define_custom_name(&name);
+    let mut observed: aero_style::FxHashSet<String> = Default::default();
+    if let Some(list) = ctx.optional_string(1)? {
+        for attr in list.split('\0') {
+            if !attr.is_empty() {
+                observed.insert(attr.to_owned());
+            }
+        }
+    }
+    ctx.document.define_custom_name(&name, observed);
     Ok(())
 });

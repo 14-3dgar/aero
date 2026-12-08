@@ -31,12 +31,12 @@
 
   // Element reaction queues; an element queue is the list of elements whose
   // queues one drain runs.
-  const reactionQueues = new WeakMap();
+  const reactionQueues = K.slots('reactionQueues');
   const enqueue = (queue, element, reaction) => {
     let reactions = reactionQueues.get(element);
     if (reactions === undefined) reactionQueues.set(element, reactions = []);
     reactions.push(reaction);
-    if (!queue.includes(element)) queue.push(element);
+    queue.add(element);
   };
   const enqueueCallback = (queue, element, name, args) => {
     const definition = stateOf(element)?.definition;
@@ -95,7 +95,8 @@
       if (result !== element) throw new TypeError('The custom element constructor did not return the upgraded element');
     } catch (error) {
       // A failed upgrade empties the element's reaction queue.
-      reactionQueues.delete(element);
+      const q = reactionQueues.get(element);
+      if (q !== undefined) q.length = 0;
       throw error;
     } finally {
       definition.constructionStack.pop();
@@ -106,7 +107,7 @@
   // pairs) as one element queue. The flag F[2] is set by DOM operations;
   // `force` also takes what the parser recorded.
   processReactions = (extra = [], force = false) => {
-    const queue = [];
+    const queue = new Set();
     // Flat records: kind, handle (0 created, 1 connected, 2 disconnected),
     // or 3, handle, local, namespace, old, value.
     const records = F[2] || force ? N.takeReactions() : [];
@@ -129,7 +130,7 @@
       if (reaction === 'upgrade') tryUpgrade(queue, element);
       else enqueueCallback(queue, element, reaction.callback, reaction.args);
     }
-    if (queue.length) invokeQueue(queue);
+    if (queue.size) invokeQueue(queue);
   };
   Object.defineProperty(globalThis, Symbol.for('aero.customElements'), {value: () => processReactions([], true)});
   // Custom elements moved to another realm's document: adoptedCallback.
@@ -282,7 +283,7 @@
       definitions.set(name, definition);
       byConstructor.set(constructor, definition);
       if (localName === name) {
-        N.defineCustom(name);
+        N.defineCustom(name, callbacks.attributeChangedCallback !== undefined && observed.size > 0 ? [...observed].join('\0') : null);
         upgradeSubtree(document, name);
       }
       const pending = whenDefinedPending.get(name);

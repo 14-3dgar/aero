@@ -1056,7 +1056,7 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"clientRects", Some(element::client_rects), 1),
     (c"elementFromPoint", Some(element::element_from_point), 3),
     (c"computedResolved", Some(element::computed_resolved), 3),
-    (c"defineCustom", Some(element::define_custom), 1),
+    (c"defineCustom", Some(element::define_custom), 2),
     (c"cloneNode", Some(node::clone_node), 2),
     (c"offsetMetric", Some(element::offset_metric), 2),
     (c"templateContent", Some(element::template_content), 1),
