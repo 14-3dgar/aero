@@ -1562,6 +1562,7 @@ fn style_snapshot<'a>(
         None,
         &Default::default(),
         &Default::default(),
+        None,
         false,
         0,
     )
@@ -1949,6 +1950,7 @@ fn style_snapshot_reusing<'a>(
     prior: Option<&StylePrior>,
     resized: &aero_style::FxHashSet<NodeId>,
     dirty_scopes: &aero_style::FxHashSet<u32>,
+    added_filter: Option<&aero_style::SheetFilter>,
     keep: bool,
     skip_has_cooldown: u8,
 ) -> (Restyled<'a>, u8) {
@@ -1961,6 +1963,7 @@ fn style_snapshot_reusing<'a>(
     let skip = previous.is_none()
         && (!stylist.uses_has() || stylist.has_anchors().is_some())
         && resized.is_empty()
+        && added_filter.is_none()
         && skip_has_cooldown == 0
         && std::env::var_os("AERO_NO_STYLE_SKIP").is_none();
     if skip
@@ -1973,6 +1976,7 @@ fn style_snapshot_reusing<'a>(
             prior,
             resized,
             dirty_scopes,
+            added_filter,
             keep,
             true,
         )
@@ -1992,6 +1996,7 @@ fn style_snapshot_reusing<'a>(
         prior,
         resized,
         dirty_scopes,
+        added_filter,
         keep,
         false,
     )
@@ -2005,6 +2010,7 @@ struct PriorReuse<'p, 's, 'a> {
     snap: &'s Snapshot<'a>,
     siblings: bool,
     dirty_scopes: &'p aero_style::FxHashSet<u32>,
+    added_filter: Option<&'p aero_style::SheetFilter>,
     /// By snapshot index: `Snapshot::matched_alike`.
     matched_alike: Vec<bool>,
 }
@@ -2035,6 +2041,10 @@ impl<'s, 'a> aero_style::ReuseStyles<SnapElement<'s, 'a>> for PriorReuse<'_, 's,
                         .nodes
                         .get(node.flat_parent as usize)
                         .is_some_and(|p| self.dirty_scopes.contains(&p.tree_scope))))
+            || (node.tree_scope == DOCUMENT_SCOPE
+                && self
+                    .added_filter
+                    .is_some_and(|f| f.could_match(e, node.parent == NONE)))
             || self
                 .snap
                 .nodes
@@ -2086,6 +2096,7 @@ fn style_snapshot_pass<'a>(
     prior: Option<&StylePrior>,
     resized: &aero_style::FxHashSet<NodeId>,
     dirty_scopes: &aero_style::FxHashSet<u32>,
+    added_filter: Option<&aero_style::SheetFilter>,
     keep: bool,
     skip: bool,
 ) -> Option<Restyled<'a>> {
@@ -2136,6 +2147,7 @@ fn style_snapshot_pass<'a>(
         snap: &snap,
         siblings,
         dirty_scopes,
+        added_filter,
         matched_alike: matched_alike.unwrap_or_default(),
     });
     let reuse = reuse
@@ -2533,17 +2545,19 @@ fn scope_sheets<'s>(
         .map(|((origin, sheet), _)| (*origin, Arc::as_ptr(sheet)))
 }
 
-/// Returns `Some(dirty_shadow_scopes)` if `prior` can be reused (document
-/// sheets match, and any shadow root whose sheets changed has a stamped host so
-/// it and its subtree will be re-cascaded), or `None` if a full cascade is
-/// required.
+/// Returns `Some((dirty_shadow_scopes, added_doc_filter))` if `prior` can be
+/// reused (document sheets either match or only had keyed stylesheets added,
+/// and any shadow root whose sheets changed has a stamped host so it and its
+/// subtree will be re-cascaded), or `None` if a full cascade is required.
 fn compatible_dirty_scopes(
     doc: &Document,
     prior: &StylePrior,
     sheets: &[(Origin, Arc<aero_style::Stylesheet>)],
     sheet_scopes: &[u32],
     scopes: &ShadowScopes,
-) -> Option<aero_style::FxHashSet<u32>> {
+    device: &Device,
+    quirks: bool,
+) -> Option<(aero_style::FxHashSet<u32>, Option<aero_style::SheetFilter>)> {
     if sheet_scopes.len() != sheets.len() || prior.sheet_scopes.len() != prior.sheets.len() {
         return None;
     }
@@ -2554,9 +2568,33 @@ fn compatible_dirty_scopes(
             new,
         ))
     };
-    if !same(aero_style::DOCUMENT_SCOPE, aero_style::DOCUMENT_SCOPE) {
-        return None;
-    }
+    let added_filter = if same(aero_style::DOCUMENT_SCOPE, aero_style::DOCUMENT_SCOPE) {
+        None
+    } else {
+        if quirks {
+            return None;
+        }
+        // Check whether the prior document sheets are an ordered subsequence of
+        // the new document sheets (i.e. only new stylesheets were added).
+        let old_doc: Vec<(Origin, *const aero_style::Stylesheet)> =
+            scope_sheets(&prior.sheets, &prior.sheet_scopes, aero_style::DOCUMENT_SCOPE).collect();
+        let mut old_idx = 0usize;
+        let mut added: Vec<Arc<aero_style::Stylesheet>> = Vec::new();
+        for ((origin, sheet), &scope) in sheets.iter().zip(sheet_scopes) {
+            if scope != aero_style::DOCUMENT_SCOPE {
+                continue;
+            }
+            if old_idx < old_doc.len() && old_doc[old_idx] == (*origin, Arc::as_ptr(sheet)) {
+                old_idx += 1;
+            } else {
+                added.push(Arc::clone(sheet));
+            }
+        }
+        if old_idx != old_doc.len() {
+            return None;
+        }
+        Some(aero_style::SheetFilter::from_sheets(&added, device)?)
+    };
     let mut dirty = aero_style::FxHashSet::default();
     for (root, scope) in scopes {
         match prior.shadow_scopes.get(root) {
@@ -2572,7 +2610,7 @@ fn compatible_dirty_scopes(
             }
         }
     }
-    Some(dirty)
+    Some((dirty, added_filter))
 }
 
 /// `style_document_with` that reuses the element styles of `prior` (an earlier
@@ -2632,10 +2670,12 @@ pub(crate) fn style_document_kept<'a>(
     let keep = keep && (!stylist.uses_has() || stylist.has_anchors().is_some());
     let sheet_scopes = stylist.sheet_scopes().to_vec();
     let compatible_sheets = reused_stylist.is_some();
-    let dirty_scopes = if compatible_sheets {
-        Some(aero_style::FxHashSet::default())
+    let compatible = if compatible_sheets {
+        Some((aero_style::FxHashSet::default(), None))
     } else {
-        prior.and_then(|prior| compatible_dirty_scopes(doc, prior, &sheets, &sheet_scopes, &scopes))
+        prior.and_then(|prior| {
+            compatible_dirty_scopes(doc, prior, &sheets, &sheet_scopes, &scopes, &device, quirks)
+        })
     };
     if std::env::var_os("AERO_DEBUG_PRIOR").is_some()
         && let Some(prior) = prior
@@ -2646,17 +2686,20 @@ pub(crate) fn style_document_kept<'a>(
             prior.quirks == quirks,
             prior.interaction == doc.interaction,
             doc.flat_epoch() <= prior.version,
-            dirty_scopes.is_some()
+            compatible.is_some()
         );
     }
     let prior = prior.filter(|prior| {
         keep && prior.device == device
             && prior.quirks == quirks
             && doc.flat_epoch() <= prior.version
-            && dirty_scopes.is_some()
+            && compatible.is_some()
     });
     let empty_dirty = aero_style::FxHashSet::default();
-    let dirty_scopes = dirty_scopes.as_ref().unwrap_or(&empty_dirty);
+    let (dirty_scopes, added_filter) = match &compatible {
+        Some((dirty, filter)) => (dirty, filter.as_ref()),
+        None => (&empty_dirty, None),
+    };
     // Query containers keep the sizes the last layout measured; the layout
     // after this cascade restyles if they turn out different.
     let container_sizes: Arc<ContainerSizes> = prior
@@ -2679,6 +2722,7 @@ pub(crate) fn style_document_kept<'a>(
             prior,
             &resized_containers,
             dirty_scopes,
+            added_filter,
             keep,
             prior_cooldown,
         );

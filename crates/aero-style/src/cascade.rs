@@ -1987,6 +1987,115 @@ enum IndexKey {
     Universal,
 }
 
+/// Subject-key filter for a set of newly-appended document stylesheets.
+/// Any element that does not match any key in this filter cannot match any rule
+/// in those stylesheets, so it can safely reuse its prior computed style.
+#[derive(Clone, Debug, Default)]
+pub struct SheetFilter {
+    ids: rustc_hash::FxHashSet<String>,
+    classes: rustc_hash::FxHashSet<String>,
+    tags: rustc_hash::FxHashSet<String>,
+    attrs: rustc_hash::FxHashSet<String>,
+    root: bool,
+}
+
+impl SheetFilter {
+    /// Builds a filter for `sheets` on `device`, or `None` if any rule is
+    /// unkeyed (`Universal`), uses `:has()`, or declares cascade layers or
+    /// `@keyframes` (in which case a full cascade is required).
+    pub fn from_sheets(sheets: &[Arc<Stylesheet>], device: &Device) -> Option<Self> {
+        let mut filter = Self::default();
+        for sheet in sheets {
+            if !sheet.layer_order.is_empty() || !sheet.keyframes.is_empty() {
+                return None;
+            }
+            if !filter.collect_rules(&sheet.rules, device) {
+                return None;
+            }
+        }
+        Some(filter)
+    }
+
+    fn collect_rules(&mut self, rules: &[crate::stylesheet::CssRule], device: &Device) -> bool {
+        use crate::stylesheet::CssRule;
+        for rule in rules {
+            match rule {
+                CssRule::Style(style) => {
+                    for selector in &style.selectors {
+                        if selector.uses_has() {
+                            return false;
+                        }
+                        for key in index_keys(selector) {
+                            match key {
+                                IndexKey::Id(s) => {
+                                    self.ids.insert(s);
+                                }
+                                IndexKey::Class(s) => {
+                                    self.classes.insert(s);
+                                }
+                                IndexKey::Tag(s) => {
+                                    self.tags.insert(s.to_ascii_lowercase());
+                                }
+                                IndexKey::Attr(s) => {
+                                    self.attrs.insert(s);
+                                }
+                                IndexKey::Root => {
+                                    self.root = true;
+                                }
+                                IndexKey::Universal => return false,
+                            }
+                        }
+                    }
+                }
+                CssRule::Media { query, rules } => {
+                    if query.matches(device) && !self.collect_rules(rules, device) {
+                        return false;
+                    }
+                }
+                CssRule::Supports { rules } | CssRule::Container { rules, .. } => {
+                    if !self.collect_rules(rules, device) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether `element` could possibly match any rule in the filtered sheets.
+    pub fn could_match<E: Element>(&self, element: E, is_root: bool) -> bool {
+        if self.root && is_root {
+            return true;
+        }
+        if !self.tags.is_empty() {
+            let name = element.local_name();
+            if self.tags.contains(name)
+                || (name.bytes().any(|b| b.is_ascii_uppercase())
+                    && self.tags.contains(&name.to_ascii_lowercase()))
+            {
+                return true;
+            }
+        }
+        if !self.ids.is_empty()
+            && element.id().is_some_and(|id| self.ids.contains(id))
+        {
+            return true;
+        }
+        if !self.classes.is_empty()
+            && element.attr("class").is_some_and(|list| {
+                list.split_ascii_whitespace()
+                    .any(|c| self.classes.contains(c))
+            })
+        {
+            return true;
+        }
+        if !self.attrs.is_empty() && self.attrs.iter().any(|a| element.attr(a).is_some()) {
+            return true;
+        }
+        false
+    }
+}
+
 /// The buckets a selector is filed under: its subject compound's most selective key,
 /// or one key per alternative of an `:is()`/`:where()` in it (an element must match
 /// one alternative, so it has one of their keys). Duplicate candidates from several

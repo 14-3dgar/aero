@@ -11,7 +11,7 @@ pub(crate) struct WebFontsMemo {
     sheet_epoch: u64,
     res_gen: u64,
     web_faces_gen: u64,
-    had_missing: bool,
+    missing_urls: Vec<url::Url>,
     chars_gen: u32,
     chars: Option<DocumentChars>,
     needed_rules: Vec<bool>,
@@ -45,7 +45,6 @@ pub(crate) fn load_web_fonts_kept(
         && prior.sheet_epoch == sheet_epoch
         && prior.res_gen == res_gen
         && prior.web_faces_gen == web_faces_gen
-        && !prior.had_missing
         && styled.has_table()
     {
         let mut seen_font: aero_style::FxHashSet<(usize, u16, bool)> = Default::default();
@@ -76,6 +75,9 @@ pub(crate) fn load_web_fonts_kept(
         }
         if all_known {
             if prior.chars.is_none() || doc.subtree_generation(doc.root) <= prior.chars_gen {
+                for url in &prior.missing_urls {
+                    let _ = resources.get(url);
+                }
                 return prior.clone();
             }
             // Only update `chars` incrementally over dirty subtrees and check
@@ -97,6 +99,9 @@ pub(crate) fn load_web_fonts_kept(
                                 .any(|&(a, b)| chars.any_in(a, b))
                     });
                 if !any_new_rule {
+                    for url in &prior.missing_urls {
+                        let _ = resources.get(url);
+                    }
                     let mut next = prior.clone();
                     next.chars_gen = styled.generation;
                     next.chars = Some(chars);
@@ -188,14 +193,16 @@ pub(crate) fn load_web_fonts_kept(
         && prior.sheet_epoch == sheet_epoch
         && prior.res_gen == res_gen
         && prior.web_faces_gen == current_gen
-        && !prior.had_missing
         && prior.needed_rules == needed_rules
     {
+        for url in &prior.missing_urls {
+            let _ = resources.get(url);
+        }
         return WebFontsMemo {
             sheet_epoch,
             res_gen,
             web_faces_gen: current_gen,
-            had_missing: false,
+            missing_urls: prior.missing_urls.clone(),
             chars_gen: styled.generation,
             chars,
             needed_rules,
@@ -221,7 +228,7 @@ pub(crate) fn load_web_fonts_kept(
     // available source fails to decode then tries its later sources in turn.
     let mut rules = Vec::new();
     let mut first = Vec::new();
-    let missing_before = resources.missing_len();
+    let mut missing_urls = Vec::new();
     for (index, rule) in styled.font_faces.iter().enumerate() {
         if !needed_rules[index] {
             continue;
@@ -232,11 +239,13 @@ pub(crate) fn load_web_fonts_kept(
             .filter(|(_, format)| supported(format))
             .filter_map(|(source, _)| resources.resolve(source, None))
             .collect();
-        if let Some((url, rest)) = urls.split_first()
-            && let Some(bytes) = resources.get(url)
-        {
-            first.push(bytes);
-            rules.push((rule, rest.to_vec()));
+        if let Some((url, rest)) = urls.split_first() {
+            if let Some(bytes) = resources.get(url) {
+                first.push(bytes);
+                rules.push((rule, rest.to_vec()));
+            } else {
+                missing_urls.push(url.clone());
+            }
         }
     }
     let inputs: Vec<&[u8]> = first.iter().map(|b| &**b).collect();
@@ -248,6 +257,7 @@ pub(crate) fn load_web_fonts_kept(
                 break;
             }
             let Some(bytes) = resources.get(&url) else {
+                missing_urls.push(url);
                 break;
             };
             id = super::text::register_font_data(&bytes);
@@ -262,13 +272,12 @@ pub(crate) fn load_web_fonts_kept(
             });
         }
     }
-    let had_missing = resources.missing_len() > missing_before;
     super::text::set_web_faces(faces);
     WebFontsMemo {
         sheet_epoch,
         res_gen,
         web_faces_gen: super::text::web_faces_generation(),
-        had_missing,
+        missing_urls,
         chars_gen: styled.generation,
         chars,
         needed_rules,
