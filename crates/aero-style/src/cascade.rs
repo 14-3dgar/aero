@@ -1289,14 +1289,27 @@ impl Stylist {
         styled.into_tree(previous)
     }
 
-    /// Whether some `@container` condition would hold for a container with these
-    /// names and content-box size (used to skip restyling when none can apply).
-    pub fn container_condition_holds(&mut self, names: &[Arc<str>], size: (f32, f32)) -> bool {
+    /// Whether any `@container` condition in the stylesheet evaluates
+    /// differently for a container with `names` at `old` vs `new` size.
+    pub fn container_conditions_differ(
+        &mut self,
+        names: &[Arc<str>],
+        old: Option<(f32, f32)>,
+        new: Option<(f32, f32)>,
+    ) -> bool {
         self.rebuild();
-        let info = [ContainerInfo {
-            names: names.into(),
-            size: Some(size),
-        }];
+        let old_info = old.map(|size| {
+            [ContainerInfo {
+                names: names.into(),
+                size: Some(size),
+            }]
+        });
+        let new_info = new.map(|size| {
+            [ContainerInfo {
+                names: names.into(),
+                size: Some(size),
+            }]
+        });
         let mut seen: Vec<*const crate::stylesheet::ContainerCondition> = Vec::new();
         self.rules
             .selectors
@@ -1308,7 +1321,13 @@ impl Stylist {
                     return false;
                 }
                 seen.push(ptr);
-                self.container_matches(c, &info)
+                let before = old_info
+                    .as_ref()
+                    .is_some_and(|info| self.container_matches(c, info));
+                let after = new_info
+                    .as_ref()
+                    .is_some_and(|info| self.container_matches(c, info));
+                before != after
             })
     }
 

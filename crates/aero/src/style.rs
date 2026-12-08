@@ -1821,14 +1821,36 @@ pub(crate) fn same_size(a: (f32, f32), b: (f32, f32)) -> bool {
 
 /// The query containers whose sizes differ between `a` and `b` (or that
 /// only one has).
-fn changed_containers(a: &ContainerSizes, b: &ContainerSizes) -> aero_style::FxHashSet<NodeId> {
-    let differ = |from: &ContainerSizes, to: &ContainerSizes| {
-        from.iter()
-            .filter(|(id, size)| to.get(id).is_none_or(|other| !same_size(**size, *other)))
-            .map(|(id, _)| *id)
-            .collect::<Vec<_>>()
+fn changed_containers(
+    a: &ContainerSizes,
+    b: &ContainerSizes,
+    prior: &StylePrior,
+    stylist: &mut Stylist,
+) -> aero_style::FxHashSet<NodeId> {
+    let mut out = aero_style::FxHashSet::default();
+    let mut check = |id: NodeId, old: Option<(f32, f32)>, new: Option<(f32, f32)>| {
+        if let (Some(o), Some(n)) = (old, new)
+            && same_size(o, n)
+        {
+            return;
+        }
+        let differs = prior
+            .styles
+            .get(id)
+            .is_none_or(|p| stylist.container_conditions_differ(&p.style.container_name, old, new));
+        if differs {
+            out.insert(id);
+        }
     };
-    differ(a, b).into_iter().chain(differ(b, a)).collect()
+    for (&id, &old) in a {
+        check(id, Some(old), b.get(&id).copied());
+    }
+    for (&id, &new) in b {
+        if !a.contains_key(&id) {
+            check(id, None, Some(new));
+        }
+    }
+    out
 }
 
 impl StylePrior {
@@ -2432,8 +2454,8 @@ impl<'a> StyledDocument<'a> {
     ) -> Option<StyledDocument<'a>> {
         let root = document_element(doc)?;
         let mut stylist = self.stylist.borrow_mut();
-        // Skip restyling if none of the containers whose size changed match
-        // any `@container` condition at either their old or new size.
+        // Skip restyling if no resized container changes the truth value of
+        // any `@container` condition between its old and new size.
         let any_changed_applies = sizes.iter().any(|(id, &size)| {
             let old = self.container_sizes.get(id).copied();
             if old.is_some_and(|o| same_size(o, size)) {
@@ -2442,10 +2464,7 @@ impl<'a> StyledDocument<'a> {
             DomElement::new(doc, *id)
                 .and_then(|e| self.style_for(e))
                 .is_some_and(|s| {
-                    stylist.container_condition_holds(&s.container_name, size)
-                        || old.is_some_and(|o| {
-                            stylist.container_condition_holds(&s.container_name, o)
-                        })
+                    stylist.container_conditions_differ(&s.container_name, old, Some(size))
                 })
         });
         if !any_changed_applies {
@@ -2647,6 +2666,9 @@ pub(crate) fn style_document_kept<'a>(
     let prior_cooldown = prior
         .filter(|prior| prior.interaction == doc.interaction)
         .map_or(0, |prior| prior.skip_has_cooldown);
+    let resized_containers = prior
+        .map(|prior| changed_containers(&prior.container_sizes, &container_sizes, prior, &mut stylist))
+        .unwrap_or_default();
     let ((tree, table, uses_counters, has_updates, unchanged), next_cooldown) =
         style_snapshot_reusing(
             &mut stylist,
@@ -2655,9 +2677,7 @@ pub(crate) fn style_document_kept<'a>(
             |id| container_sizes.get(&id).copied(),
             None,
             prior,
-            &prior
-                .map(|prior| changed_containers(&prior.container_sizes, &container_sizes))
-                .unwrap_or_default(),
+            &resized_containers,
             dirty_scopes,
             keep,
             prior_cooldown,
@@ -3713,14 +3733,26 @@ mod tests {
 
     #[test]
     fn container_sizes_compare_nan_heights_as_equal() {
-        let doc = crate::parser::parse(b"<p id=a></p><p id=b></p><p id=c></p>").unwrap();
+        let doc = crate::parser::parse(
+            b"<style>@container (min-width: 100px) { p { color: red } }</style><p id=a></p><p id=b></p><p id=c></p>",
+        )
+        .unwrap();
         let id = |name| doc.get_element_by_id(name).unwrap();
-        let a: ContainerSizes = [(id("a"), (10., f32::NAN)), (id("b"), (5., 6.))].into();
+        let (styled, kept) =
+            style_document_kept(&doc, Device::default(), &mut Subresources::none(), None, true)
+                .unwrap();
+        let prior = kept.unwrap();
+        let mut stylist = styled.stylist.borrow_mut();
+        let a: ContainerSizes = [(id("a"), (10., f32::NAN)), (id("b"), (50., 6.))].into();
         let mut b = a.clone();
-        assert!(changed_containers(&a, &b).is_empty());
-        b.insert(id("b"), (5., 7.));
-        b.insert(id("c"), (1., 1.));
-        let changed = changed_containers(&a, &b);
+        assert!(changed_containers(&a, &b, &prior, &mut stylist).is_empty());
+        // Height-only change does not change any `@container (min-width: ...)` truth value.
+        b.insert(id("b"), (50., 70.));
+        assert!(changed_containers(&a, &b, &prior, &mut stylist).is_empty());
+        // Width crossing the threshold and a new container satisfying the query both register.
+        b.insert(id("b"), (150., 70.));
+        b.insert(id("c"), (120., 1.));
+        let changed = changed_containers(&a, &b, &prior, &mut stylist);
         assert_eq!(changed.len(), 2);
         assert!(changed.contains(&id("b")) && changed.contains(&id("c")));
     }
