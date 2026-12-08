@@ -430,6 +430,39 @@ pub(crate) struct DocImagesMemo {
     broken: Vec<NodeId>,
 }
 
+impl DocImagesMemo {
+    /// True when every node untouched since `since_version` has the exact same
+    /// decoded image (by `Arc::ptr_eq`) and broken state in both memos.
+    pub(crate) fn unchanged_since(&self, other: &Self, doc: &Document, since_version: u64) -> bool {
+        if Arc::ptr_eq(&self.by_node, &other.by_node) && self.broken == other.broken {
+            return true;
+        }
+        for (&id, img) in self.by_node.iter() {
+            if doc.touched(id) <= since_version
+                && !other.by_node.get(&id).is_some_and(|o| Arc::ptr_eq(img, o))
+            {
+                return false;
+            }
+        }
+        for &id in other.by_node.keys() {
+            if doc.touched(id) <= since_version && !self.by_node.contains_key(&id) {
+                return false;
+            }
+        }
+        for &id in &self.broken {
+            if doc.touched(id) <= since_version && !other.broken.contains(&id) {
+                return false;
+            }
+        }
+        for &id in &other.broken {
+            if doc.touched(id) <= since_version && !self.broken.contains(&id) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// `load_document_images_for` reusing `prior` when image-bearing DOM nodes and
 /// viewport width have not changed; only previously missing URLs are re-checked.
 pub(crate) fn load_document_images_kept(
@@ -1050,6 +1083,32 @@ pub(crate) struct SvgMemo {
     complete: bool,
     entries: Arc<HashMap<NodeId, SvgEntry>>,
     images: Arc<HashMap<NodeId, SvgImage>>,
+}
+
+impl SvgMemo {
+    /// True when every `<svg>` untouched since `since_version` has the exact
+    /// same rasterized image (by `Arc::ptr_eq`) in both memos.
+    pub(crate) fn unchanged_since(&self, other: &Self, doc: &Document, since_version: u64) -> bool {
+        if Arc::ptr_eq(&self.images, &other.images) {
+            return true;
+        }
+        for (&id, img) in self.images.iter() {
+            if doc.touched(id) <= since_version
+                && !other
+                    .images
+                    .get(&id)
+                    .is_some_and(|o| Arc::ptr_eq(&img.svg, &o.svg))
+            {
+                return false;
+            }
+        }
+        for &id in other.images.keys() {
+            if doc.touched(id) <= since_version && !self.images.contains_key(&id) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// The computed styles of an SVG subtree's elements, in tree order.

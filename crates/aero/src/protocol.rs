@@ -352,6 +352,7 @@ pub(crate) fn prepare_layout_kept<'a>(
     let prior_kept = keep
         .and_then(|(kept, _)| kept)
         .filter(|kept| kept.inputs.0 == doc.root);
+    let t_img0 = std::time::Instant::now();
     let (mut images, kept_doc_images) = render::load_document_images_kept(
         doc,
         &mut resources,
@@ -359,10 +360,15 @@ pub(crate) fn prepare_layout_kept<'a>(
         prior_kept.and_then(|kept| kept.doc_images.as_ref()),
         keep.is_some(),
     );
+    let t_doc_img = t_img0.elapsed().as_micros() as u64;
     let mut kept_svgs = None;
     let mut kept_css_images = None;
     let mut kept_web_fonts = None;
+    let mut t_fonts = 0u64;
+    let mut t_css_img = 0u64;
+    let mut t_svg = 0u64;
     if let Some(styled) = &styled {
+        let tf0 = std::time::Instant::now();
         if !styled.font_faces.is_empty() {
             if let Some((_, res_gen)) = keep {
                 let prior_fonts = prior_kept.and_then(|k| k.web_fonts.as_ref());
@@ -379,7 +385,9 @@ pub(crate) fn prepare_layout_kept<'a>(
         } else {
             load_web_fonts(doc, styled, &mut resources);
         }
+        t_fonts = tf0.elapsed().as_micros() as u64;
         if for_paint {
+            let tc0 = std::time::Instant::now();
             let mut css_seeded = false;
             if let Some((_, res_gen)) = keep
                 && let Some((css_gen, prior_urls)) = prior_kept.and_then(|k| k.css_images.as_ref())
@@ -392,6 +400,8 @@ pub(crate) fn prepare_layout_kept<'a>(
             if let Some((_, res_gen)) = keep {
                 kept_css_images = Some((res_gen, images.clone_urls()));
             }
+            t_css_img = tc0.elapsed().as_micros() as u64;
+            let ts0 = std::time::Instant::now();
             let prior = prior_kept.and_then(|kept| kept.svgs.as_ref());
             kept_svgs = Some(render::load_inline_svgs_kept(
                 &mut images,
@@ -399,12 +409,15 @@ pub(crate) fn prepare_layout_kept<'a>(
                 styled,
                 prior,
             ));
+            t_svg = ts0.elapsed().as_micros() as u64;
         } else {
             // Non-paint geometry observation: skip CSS background images and
             // SVG XML serialization; layout only needs `<svg>` intrinsic sizes.
             kept_css_images = prior_kept.and_then(|k| k.css_images.clone());
             kept_svgs = prior_kept.and_then(|k| k.svgs.clone());
+            let ts0 = std::time::Instant::now();
             render::load_inline_svg_sizes(&mut images, doc);
+            t_svg = ts0.elapsed().as_micros() as u64;
         }
     }
     let style_us = start.elapsed().as_micros() as u64;
@@ -438,7 +451,58 @@ pub(crate) fn prepare_layout_kept<'a>(
         let memo = keep
             .and_then(|(kept, resources)| {
                 kept.filter(|kept| {
-                    kept.inputs == inputs(resources) && (!for_paint || kept.for_paint)
+                    if kept.inputs.0 != doc.root
+                        || kept.inputs.1 != width
+                        || kept.inputs.2 != height
+                        || kept.inputs.4 != faces
+                        || (for_paint && !kept.for_paint)
+                    {
+                        return false;
+                    }
+                    if kept.inputs.3 == resources {
+                        return true;
+                    }
+                    // Unrelated subresources (scripts, XHRs, fonts, etc.) bump
+                    // `res_gen`. Keep the layout memo when no untouched node's
+                    // decoded image changed.
+                    let Some(memo) = kept.memo.as_ref() else {
+                        return false;
+                    };
+                    let since = memo.version();
+                    let doc_ok = match (&kept.doc_images, &kept_doc_images) {
+                        (Some(a), Some(b)) => a.unchanged_since(b, doc, since),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !doc_ok {
+                        return false;
+                    }
+                    if for_paint {
+                        let css_ok = match (&kept.css_images, &kept_css_images) {
+                            (Some((_, a)), Some((_, b))) => {
+                                std::sync::Arc::ptr_eq(a, b)
+                                    || (a.len() == b.len()
+                                        && a.iter().all(|(k, v)| {
+                                            b.get(k)
+                                                .is_some_and(|o| std::sync::Arc::ptr_eq(v, o))
+                                        }))
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !css_ok {
+                            return false;
+                        }
+                        let svg_ok = match (&kept.svgs, &kept_svgs) {
+                            (Some(a), Some(b)) => a.unchanged_since(b, doc, since),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !svg_ok {
+                            return false;
+                        }
+                    }
+                    true
                 })
             })
             .and_then(|kept| kept.memo.clone());
@@ -493,7 +557,7 @@ pub(crate) fn prepare_layout_kept<'a>(
             .each_ref()
             .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
         eprintln!(
-            "aero-layout nodes {} cascade {cascade_us}us images+svg {}us layout {}us items {} styles reused/shared/cascaded/rule-hits {:?}",
+            "aero-layout nodes {} cascade {cascade_us}us images+svg {}us (doc={t_doc_img} font={t_fonts} css={t_css_img} svg={t_svg} paint={for_paint}) layout {}us items {} styles reused/shared/cascaded/rule-hits {:?}",
             doc.len(),
             style_us - cascade_us,
             layout_us - style_us,

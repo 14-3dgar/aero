@@ -209,6 +209,13 @@ pub(crate) struct LayoutMemo {
     images: Vec<std::sync::Arc<super::images::ImageData>>,
 }
 
+impl LayoutMemo {
+    #[inline]
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+}
+
 /// A `BlockKey` or `FlexItemKey` by node, plus the direction of the box's
 /// container (read from outside the subtree).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
