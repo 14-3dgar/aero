@@ -506,13 +506,19 @@ impl<'a> Scheduler<'a> {
             "script completion URL mismatch"
         );
         anyhow::ensure!(entry.source.is_none(), "duplicate script completion");
-        entry.source = Some(loading::decoded_external(
+        let decoded = loading::decoded_external(
             entry.node,
             entry.url.clone(),
             reply.bytes,
             &entry.fetch,
             &mut self.total_bytes,
-        )?);
+        )?;
+        if decoded.code.len() >= 32 * 1024
+            && let Some(url) = &decoded.name
+        {
+            super::code_cache::precompile_async(url.clone(), decoded.code.clone());
+        }
+        entry.source = Some(decoded);
         if entry.schedule == Schedule::Async {
             self.asynchronous.push_back(reply.id);
         }

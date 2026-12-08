@@ -113,6 +113,7 @@ impl ScriptEngine {
             queue::install_interrupt(&mut runtime)?;
             modules::install_hooks(&runtime);
             event_loop::install_dispatch(unsafe { runtime.cx().raw_cx() });
+            code_cache::init_background(self.engine.handle());
             *slot = Some(runtime);
         }
         Ok(std::cell::RefMut::map(slot, |slot| {
@@ -121,11 +122,10 @@ impl ScriptEngine {
     }
 
     /// Speculatively compiles a classic script into the process stencil cache
-    /// before any document is opened.
+    /// on a background compiler thread without blocking the main thread.
     pub(crate) fn precompile(&self, url: &str, code: &str) {
-        if let Ok(mut runtime) = self.runtime() {
-            code_cache::precompile(runtime.cx(), url, code);
-        }
+        code_cache::init_background(self.engine.handle());
+        code_cache::precompile_async(url.to_owned(), code.to_owned());
     }
 
     pub fn limits(&self) -> ScriptLimits {

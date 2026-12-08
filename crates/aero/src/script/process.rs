@@ -1336,7 +1336,8 @@ fn serve_with(
                             "close the current document before opening another"
                         )),
                     )?,
-                    Command::Precompile { .. } => {
+                    Command::Precompile { url, source } => {
+                        engine.precompile(&url, &source);
                         respond(output, id, Ok(Reply::Closed))?;
                     }
                     Command::FeedHtml { chunk, eof } => {
