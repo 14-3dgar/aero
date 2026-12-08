@@ -62,6 +62,13 @@ pub(crate) fn load_web_fonts_kept(
             }
             for family in style.font_family.iter() {
                 if let FontFamily::Named(name) = family {
+                    if !styled
+                        .font_faces
+                        .iter()
+                        .any(|r| r.family.eq_ignore_ascii_case(name))
+                    {
+                        continue;
+                    }
                     let lower = name.to_ascii_lowercase();
                     if !prior.used.contains(&(lower, style.font_weight, italic)) {
                         all_known = false;
