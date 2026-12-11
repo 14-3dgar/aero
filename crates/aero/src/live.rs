@@ -511,8 +511,16 @@ struct Session {
     inputs_changed: bool,
     /// Remaining HTML chunks of a streaming network document.
     html_stream: Option<std::sync::mpsc::Receiver<crate::navigation::HtmlStreamMsg>>,
-    /// Speculatively fetched `<head>` scripts queued for off-thread stencil compilation.
+    /// Preload pool for streamed HTML chunks (incremental scanner lives in a driver thread-local).
+    preloads: Option<Arc<crate::preload::Preloads>>,
+    precompile_tx: Option<std::sync::mpsc::Sender<(String, String)>>,
+    /// Speculatively fetched scripts queued for off-thread stencil compilation.
     precompile_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
+}
+
+thread_local! {
+    static STREAM_SCANNER: std::cell::RefCell<Option<(u64, crate::preload::StreamingScanner)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The driver's side of `Shared`: what it publishes, and the window's wake.
@@ -821,6 +829,8 @@ impl Driver {
             last_paint: None,
             inputs_changed: false,
             html_stream: None,
+            preloads: None,
+            precompile_tx: None,
             precompile_rx: None,
         };
         // A failed open still owns the epoch (its error is reported for it).
@@ -869,35 +879,23 @@ impl Driver {
                 (initial, url, (!eof).then_some(rx))
             }
         };
+        let mut precompile_tx = None;
         let mut precompile_rx = None;
+        STREAM_SCANNER.with(|s| *s.borrow_mut() = None);
         if let Some(url) = &url {
-            let classified = crate::preload::scan_classified(&html, url);
-            let scripts: Vec<String> = classified
-                .iter()
-                .filter(|(is_script, _)| *is_script)
-                .map(|(_, u)| u.clone())
-                .collect();
-            let discovered: Vec<String> = classified.into_iter().map(|(_, u)| u).collect();
-            preloads.start(discovered);
-            if !scripts.is_empty() {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let fetch = Arc::clone(&fetch);
-                std::thread::Builder::new()
-                    .name("aero-head-precompile".into())
-                    .spawn(move || {
-                        for script_url in scripts {
-                            if let Some(bytes) = fetch(&script_url)
-                                && bytes.len() >= 32 * 1024
-                                && let Ok(source) = String::from_utf8(bytes)
-                                && tx.send((script_url, source)).is_err()
-                            {
-                                break;
-                            }
-                        }
-                    })
-                    .ok();
-                precompile_rx = Some(rx);
+            let (tx, rx) = std::sync::mpsc::channel();
+            if html_stream.is_some() {
+                if let Some(mut s) = crate::preload::StreamingScanner::new(url) {
+                    let classified = s.feed(&html);
+                    preloads.start_with_precompile(classified, Some(tx.clone()));
+                    STREAM_SCANNER.with(|slot| *slot.borrow_mut() = Some((epoch, s)));
+                }
+            } else {
+                let classified = crate::preload::scan_classified(&html, url);
+                preloads.start_with_precompile(classified, Some(tx.clone()));
             }
+            precompile_tx = Some(tx);
+            precompile_rx = Some(rx);
         }
         let client = match self.client.take() {
             Some(client) => client,
@@ -919,6 +917,8 @@ impl Driver {
         self.session = Some(Session {
             url: url.clone(),
             html_stream,
+            preloads: Some(preloads),
+            precompile_tx,
             precompile_rx,
             ..session
         });
@@ -1045,6 +1045,24 @@ impl Driver {
             }
             if eof {
                 session.html_stream = None;
+            }
+            if !chunk.is_empty()
+                && let Some(preloads) = &session.preloads
+            {
+                let newly = STREAM_SCANNER.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    match slot.as_mut() {
+                        Some((ep, scanner)) if *ep == session.epoch => scanner.feed(&chunk),
+                        _ => Vec::new(),
+                    }
+                });
+                if !newly.is_empty() {
+                    preloads.start_with_precompile(newly, session.precompile_tx.clone());
+                }
+            }
+            if eof {
+                STREAM_SCANNER.with(|slot| *slot.borrow_mut() = None);
+                session.precompile_tx = None;
             }
             if !chunk.is_empty() || eof {
                 let errors = client.feed_html(chunk, eof)?;

@@ -33,6 +33,63 @@ pub fn scan(html: &[u8], document_url: &str) -> Vec<String> {
         .collect()
 }
 
+/// Incremental preload scanner fed HTML chunks as they arrive over the network.
+pub struct StreamingScanner {
+    tokenizer: Tokenizer<Scanner>,
+    seen: std::collections::HashSet<String>,
+    emitted: usize,
+}
+
+impl StreamingScanner {
+    pub fn new(document_url: &str) -> Option<Self> {
+        let base = url::Url::parse(document_url).ok()?;
+        let sink = Scanner {
+            base: RefCell::new(base),
+            base_set: RefCell::new(false),
+            template_depth: RefCell::new(0),
+            picture_depth: RefCell::new(0),
+            found: RefCell::new(Vec::new()),
+        };
+        Some(Self {
+            tokenizer: Tokenizer::new(sink, TokenizerOpts::default()),
+            seen: std::collections::HashSet::new(),
+            emitted: 0,
+        })
+    }
+
+    /// Feeds one HTML chunk and returns any newly discovered `(is_script, url)`
+    /// pairs in priority order, up to [`MAX_PRELOADS`] total per document.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<(bool, String)> {
+        if self.emitted >= MAX_PRELOADS || chunk.is_empty() {
+            return Vec::new();
+        }
+        let input = BufferQueue::default();
+        input.push_back(String::from_utf8_lossy(chunk).as_ref().into());
+        let _ = self.tokenizer.feed(&input);
+        let mut found = self.tokenizer.sink.found.borrow_mut();
+        if found.is_empty() {
+            return Vec::new();
+        }
+        let mut batch = std::mem::take(&mut *found);
+        drop(found);
+        batch.sort_by_key(|(priority, _)| *priority);
+        let mut out = Vec::new();
+        for (priority, url) in batch {
+            if self.emitted >= MAX_PRELOADS {
+                break;
+            }
+            if self.seen.insert(url.clone()) {
+                self.emitted += 1;
+                out.push((
+                    matches!(priority, Priority::BlockingScript | Priority::Script),
+                    url,
+                ));
+            }
+        }
+        out
+    }
+}
+
 /// Like [`scan`], returning `(is_script, url)` for each discovered subresource.
 pub fn scan_classified(html: &[u8], document_url: &str) -> Vec<(bool, String)> {
     let Ok(base) = url::Url::parse(document_url) else {
@@ -304,26 +361,45 @@ impl Preloads {
 
     /// Starts fetching `urls` (from [`scan`]) on a few threads.
     pub fn start(self: &Arc<Self>, urls: Vec<String>) {
-        if urls.is_empty() {
+        self.start_with_precompile(urls.into_iter().map(|u| (false, u)).collect(), None);
+    }
+
+    /// Like [`Self::start`], but also forwards fetched classic scripts (`>= 32 KiB`)
+    /// to `precompile_tx` as soon as their bytes arrive without consuming the
+    /// preload slot.
+    pub fn start_with_precompile(
+        self: &Arc<Self>,
+        items: Vec<(bool, String)>,
+        precompile_tx: Option<std::sync::mpsc::Sender<(String, String)>>,
+    ) {
+        if items.is_empty() {
             return;
         }
         let mut queue = VecDeque::new();
         if let Ok(mut slots) = self.slots.lock() {
-            for url in urls {
+            for (is_script, url) in items {
+                if slots.contains_key(&url) {
+                    continue;
+                }
                 let slot = Arc::new(Slot::default());
                 slots.insert(url.clone(), Arc::clone(&slot));
-                queue.push_back((url, slot));
+                queue.push_back((is_script, url, slot));
             }
+        }
+        if queue.is_empty() {
+            return;
         }
         let workers = queue.len().min(WORKERS);
         let queue = Arc::new(Mutex::new(queue));
         for _ in 0..workers {
             let queue = Arc::clone(&queue);
             let inner = Arc::clone(&self.inner);
+            let precompile_tx = precompile_tx.clone();
             let spawned = std::thread::Builder::new()
                 .name("aero-preload".into())
                 .spawn(move || {
-                    while let Some((url, slot)) = queue.lock().ok().and_then(|mut q| q.pop_front())
+                    while let Some((is_script, url, slot)) =
+                        queue.lock().ok().and_then(|mut q| q.pop_front())
                     {
                         let Ok(mut state) = slot.state.lock() else {
                             continue;
@@ -334,6 +410,14 @@ impl Preloads {
                         *state = State::Running;
                         drop(state);
                         let bytes = inner(&url);
+                        if is_script
+                            && let Some(tx) = &precompile_tx
+                            && let Some(raw) = &bytes
+                            && raw.len() >= 32 * 1024
+                            && let Ok(source) = String::from_utf8(raw.clone())
+                        {
+                            let _ = tx.send((url.clone(), source));
+                        }
                         if let Ok(mut state) = slot.state.lock() {
                             *state = State::Done(bytes);
                         }
