@@ -42,11 +42,12 @@ const reportCallbackException = (listener, error) => {
 const isTrustedDescriptor = {get: function isTrusted() { return eventState(this).trusted; }, enumerable: true};
 let buildEventPath = target => ({clearTarget: false, entries: [{invocation: target, target, atTarget: true, rootClosed: false, slotClosed: false}]});
 class Event {
-  constructor(type, options = {}) {
+  constructor(type, options) {
     if (!arguments.length) throw new TypeError('Event requires a type');
-    options = options ?? {};
-    eventStates.set(this, {type: String(type), bubbles: !!options.bubbles,
-      cancelable: !!options.cancelable, composed: !!options.composed,
+    eventStates.set(this, {type: String(type),
+      bubbles: options ? !!options.bubbles : false,
+      cancelable: options ? !!options.cancelable : false,
+      composed: options ? !!options.composed : false,
       target: null, currentTarget: null, phase: 0, stopped: false, immediate: false,
       canceled: false, passive: false, dispatching: false, trusted: false, initialized: true, path: [], timestamp: Date.now()});
     Object.defineProperty(this, 'isTrusted', isTrustedDescriptor);
@@ -111,7 +112,7 @@ const customDetail = event => {
   return customDetails.get(event);
 };
 class CustomEvent extends Event {
-  constructor(type, options = {}) {
+  constructor(type, options) {
     if (!arguments.length) throw new TypeError('CustomEvent requires a type');
     super(type, options);
     customDetails.set(this, options?.detail ?? null);
@@ -165,16 +166,16 @@ const addRegisteredListener = (target, listener) => {
 };
 class EventTarget {
   constructor() { registerTarget(this); }
-  addEventListener(type, callback, options = {}) {
+  addEventListener(type, callback, options) {
     targetState(this);
     if (arguments.length < 2) throw new TypeError('Expected type and callback');
     type = eventType(type); callback = listenerCallback(callback);
     // Handlers from content attributes keep their place before later listeners.
     seedHandlers(this, type);
     // WebIDL dictionary conversion precedes the null/duplicate/aborted checks.
-    const capture = captureOption(options);
+    const capture = options ? captureOption(options) : false;
     let once = false, passive = null, signal = null;
-    if (dictionaryOptions(options)) {
+    if (options && dictionaryOptions(options)) {
       once = !!options.once;
       const passiveValue = options.passive;
       if (passiveValue !== undefined) passive = !!passiveValue;
@@ -183,18 +184,20 @@ class EventTarget {
     }
     addRegisteredListener(this, {type, callback, capture, once, passive, signal, removed:false, abortAlgorithm:null});
   }
-  removeEventListener(type, callback, options = {}) {
+  removeEventListener(type, callback, options) {
     const state = targetState(this);
     if (arguments.length < 2) throw new TypeError('Expected type and callback');
     type = eventType(type); callback = listenerCallback(callback);
-    const capture = captureOption(options);
+    const capture = options ? captureOption(options) : false;
     const listener = state.listeners.find(entry => entry.type === type && entry.callback === callback && entry.capture === capture);
     if (listener) removeRegisteredListener(this, listener);
   }
   dispatchEvent(event) { return dispatchEventInternal(this, event, false); }
 }
 const dispatchEventInternal = (receiver, event, trusted) => {
-  targetState(receiver);
+  if (targetStates.get(receiver) === undefined && !implicitTarget(receiver)) {
+    throw new TypeError('Illegal EventTarget invocation');
+  }
   const s = eventState(event);
   if (s.dispatching || !s.initialized) throw new DOMException(s.dispatching ? 'Event is already being dispatched' : 'Event is not initialized', 'InvalidStateError');
   s.trusted = trusted;
@@ -252,13 +255,13 @@ const fireEvent = (target, type, options) => dispatchEventInternal(target, new E
 // one slot per target and type holding a callback, or the uncompiled body of
 // a content attribute. The slot's listener is registered when the handler
 // first becomes non-null and keeps its place until the handler is null.
-const handlerSlots = K.table('eventHandlers');
+const handlerSlots = K.slots('eventHandlers');
 // Elements whose content attributes were applied, and the body element whose
 // window-reflecting attributes a global took. Parser-made attributes are
 // applied on first use (dispatch, IDL access, addEventListener, an
 // attribute change); their listeners go first, as the parser set them
 // before any script could add one.
-const handlerSeeds = K.table('handlerSeeds');
+const handlerSeeds = K.slots('handlerSeeds');
 const applyHandler = Reflect.apply, FunctionConstructor = Function;
 // The realm whose global `target` is.
 const windowRealm = target => {
