@@ -749,11 +749,11 @@ const UNLAYERED: u32 = u32::MAX - 1;
 
 #[derive(Clone, Default)]
 struct RuleIndex {
-    by_id: FxHashMap<String, Vec<usize>>,
-    by_class: FxHashMap<String, Vec<usize>>,
-    by_tag: FxHashMap<String, Vec<usize>>,
+    by_id: FxHashMap<Arc<str>, Vec<usize>>,
+    by_class: FxHashMap<Arc<str>, Vec<usize>>,
+    by_tag: FxHashMap<Arc<str>, Vec<usize>>,
     /// Subjects that require an attribute (`[data-x]`, `[type=text]`), by its name.
-    by_attr: FxHashMap<String, Vec<usize>>,
+    by_attr: FxHashMap<Arc<str>, Vec<usize>>,
     /// Subjects that only match the document element (`:root`).
     root: Vec<usize>,
     universal: Vec<usize>,
@@ -817,10 +817,10 @@ impl RuleIndex {
 
     fn insert(&mut self, key: IndexKey, i: usize) {
         match key {
-            IndexKey::Id(id) => self.by_id.entry(id).or_default().push(i),
-            IndexKey::Class(c) => self.by_class.entry(c).or_default().push(i),
-            IndexKey::Tag(t) => self.by_tag.entry(t).or_default().push(i),
-            IndexKey::Attr(a) => self.by_attr.entry(a).or_default().push(i),
+            IndexKey::Id(id) => self.by_id.entry(Arc::from(id)).or_default().push(i),
+            IndexKey::Class(c) => self.by_class.entry(Arc::from(c)).or_default().push(i),
+            IndexKey::Tag(t) => self.by_tag.entry(Arc::from(t)).or_default().push(i),
+            IndexKey::Attr(a) => self.by_attr.entry(Arc::from(a)).or_default().push(i),
             IndexKey::Root => self.root.push(i),
             IndexKey::Universal => self.universal.push(i),
         }
@@ -885,9 +885,10 @@ struct RuleData {
     next_order: u32,
     /// Whether any indexed sheet declared `@layer` rules.
     has_layers: bool,
-    /// Whether any selector uses `:has()`, computed on first use.
-    uses_has: std::sync::OnceLock<bool>,
-    uses_sibling_combinators: std::sync::OnceLock<bool>,
+    /// Whether any selector uses `:has()`, computed during indexing.
+    uses_has: bool,
+    /// Whether any selector uses `+` or `~`, computed during indexing.
+    uses_sibling_combinators: bool,
     has_anchors: std::sync::OnceLock<Option<Arc<[crate::selector::HasAnchor]>>>,
     nth_ancestor_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u8)]>>,
 }
@@ -1080,10 +1081,7 @@ impl Stylist {
     /// Whether some rule uses `:has()`.
     pub fn uses_has(&mut self) -> bool {
         self.rebuild();
-        let rules = &self.rules;
-        *rules
-            .uses_has
-            .get_or_init(|| rules.selectors.iter().any(|s| s.selector.uses_has()))
+        self.rules.uses_has
     }
 
     /// The `:has()` anchors of all rules ([`Selector::has_anchors`]), without
@@ -1137,13 +1135,7 @@ impl Stylist {
     /// Whether some rule has a `+` or `~` combinator.
     pub fn uses_sibling_combinators(&mut self) -> bool {
         self.rebuild();
-        let rules = &self.rules;
-        *rules.uses_sibling_combinators.get_or_init(|| {
-            rules
-                .selectors
-                .iter()
-                .any(|s| s.selector.uses_sibling_combinators())
-        })
+        self.rules.uses_sibling_combinators
     }
 
     fn rebuild(&mut self) {
@@ -2196,6 +2188,14 @@ fn compound_keys(simples: &[Simple]) -> Vec<IndexKey> {
 
 impl RuleData {
     fn clone_for_append(&self) -> Self {
+        let has_anchors = std::sync::OnceLock::new();
+        if let Some(prev) = self.has_anchors.get() {
+            let _ = has_anchors.set(prev.clone());
+        }
+        let nth_ancestor_compounds = std::sync::OnceLock::new();
+        if let Some(prev) = self.nth_ancestor_compounds.get() {
+            let _ = nth_ancestor_compounds.set(prev.clone());
+        }
         Self {
             keyframes: self.keyframes.clone(),
             selectors: self.selectors.clone(),
@@ -2204,10 +2204,10 @@ impl RuleData {
             scoped: self.scoped.clone(),
             next_order: self.next_order,
             has_layers: self.has_layers,
-            uses_has: std::sync::OnceLock::new(),
-            uses_sibling_combinators: std::sync::OnceLock::new(),
-            has_anchors: std::sync::OnceLock::new(),
-            nth_ancestor_compounds: std::sync::OnceLock::new(),
+            uses_has: self.uses_has,
+            uses_sibling_combinators: self.uses_sibling_combinators,
+            has_anchors,
+            nth_ancestor_compounds,
         }
     }
 
@@ -2279,6 +2279,12 @@ impl RuleData {
                         }
                     }
                 }
+                if !self.uses_has && selector.uses_has() {
+                    self.uses_has = true;
+                }
+                if !self.uses_sibling_combinators && selector.uses_sibling_combinators() {
+                    self.uses_sibling_combinators = true;
+                }
                 self.selectors.push(IndexedSelector {
                     selector: selector.clone(),
                     origin,
@@ -2307,12 +2313,70 @@ impl RuleData {
             Origin::Author => scopes.get(i).copied().unwrap_or(DOCUMENT_SCOPE),
             _ => ANY_SCOPE,
         };
+        let old_len = self.selectors.len();
         let mut order = self.next_order;
         for (sheet_index, (origin, sheet)) in sheets.iter().enumerate().skip(start_sheet) {
             let scope = scope_of(sheet_index, *origin);
             self.index_sheet(*origin, sheet, scope, None, device, quirks, &mut order);
         }
         self.next_order = order;
+        // Incrementally extend cached `has_anchors` and `nth_ancestor_compounds`
+        // over only the newly appended selectors so callers avoid re-scanning
+        // all 20k+ existing selectors.
+        let added = &self.selectors[old_len..];
+        if let Some(prev_anchors) = self.has_anchors.take() {
+            let next_anchors = match prev_anchors {
+                None => None,
+                Some(prev) => {
+                    let mut all: Option<Vec<crate::selector::HasAnchor>> = None;
+                    let mut one = Vec::new();
+                    let mut valid = true;
+                    for s in added {
+                        if !s.selector.uses_has() {
+                            continue;
+                        }
+                        one.clear();
+                        if !s.selector.has_anchors(&mut one) {
+                            valid = false;
+                            break;
+                        }
+                        let list = all.get_or_insert_with(|| prev.to_vec());
+                        for anchor in one.drain(..) {
+                            match list.iter_mut().find(|a| {
+                                a.selector == anchor.selector
+                                    && a.subject == anchor.subject
+                                    && a.has_selector == anchor.has_selector
+                            }) {
+                                Some(known) => known.reach = known.reach.max(anchor.reach),
+                                None => list.push(anchor),
+                            }
+                        }
+                    }
+                    if !valid {
+                        None
+                    } else if let Some(list) = all {
+                        Some(list.into())
+                    } else {
+                        Some(prev)
+                    }
+                }
+            };
+            let _ = self.has_anchors.set(next_anchors);
+        }
+        if let Some(prev_nth) = self.nth_ancestor_compounds.take() {
+            let mut extra = Vec::new();
+            for s in added {
+                s.selector.nth_ancestor_compounds(&mut extra);
+            }
+            let next_nth = if extra.is_empty() {
+                prev_nth
+            } else {
+                let mut combined = prev_nth.to_vec();
+                combined.extend(extra);
+                combined.into()
+            };
+            let _ = self.nth_ancestor_compounds.set(next_nth);
+        }
     }
 
     fn build(
