@@ -120,11 +120,13 @@
   // `exact` keeps the name's case (a no-namespace attribute set through
   // setAttributeNS or an Attr); handler attributes are lowercase then.
   const setAttribute = (handle, name, value, exact = false) => {
-    const set = () => mutated(exact ? N.setAttributeNS(handle, '', '', name, value) : N.setAttribute(handle, name, value));
-    if (!handlerAttribute(name) || (exact && /[A-Z]/.test(name))) { set(); return; }
+    if (!handlerAttribute(name) || (exact && /[A-Z]/.test(name))) {
+      mutated(exact ? N.setAttributeNS(handle, '', '', name, value) : N.setAttribute(handle, name, value));
+      return;
+    }
     const element = wrap(handle);
     seedHandlers(element);
-    set();
+    mutated(exact ? N.setAttributeNS(handle, '', '', name, value) : N.setAttribute(handle, name, value));
     applyHandlerAttribute(element, kindOf(element), name, value, false);
   };
   class Node extends EventTarget {
@@ -132,7 +134,7 @@
     get nodeType() { return nodeInfo(this).type; }
     get nodeName() { return nodeInfo(this).name; }
     get parentNode() { return wrap(N.parent(id(this))); }
-    get parentElement() { const parent = wrap(N.parent(id(this))); return parent !== null && nodeInfo(parent).type === 1 ? parent : null; }
+    get parentElement() { const parent = wrap(N.parent(id(this))); return parent !== null && kindOf(parent).type === 1 ? parent : null; }
     get ownerDocument() { return wrap(N.ownerDocument(id(this))); }
     get nodeValue() { const type = nodeInfo(this).type; return type === 3 || type === 7 || type === 8 ? N.text(id(this)) : null; }
     set nodeValue(value) { const type = nodeInfo(this).type; if (type === 3 || type === 7 || type === 8) this.textContent = value; }
@@ -166,7 +168,7 @@
     return {clearTarget: flat[0] === 1, entries};
   };
   defaultPassive = (target, type) => {
-    if (!['touchstart', 'touchmove', 'wheel', 'mousewheel'].includes(type)) return false;
+    if (type !== 'touchstart' && type !== 'touchmove' && type !== 'wheel' && type !== 'mousewheel') return false;
     if (K.realms.some(record => record !== undefined && record.global === target)) return true;
     if (handleOf(target) === undefined) return false;
     const handle = id(target), owner = documentHandle(handle);
@@ -192,9 +194,9 @@
     get namespaceURI() { return nodeInfo(this).namespace; }
     get prefix() { return nodeInfo(this).prefix; }
     get id() { return N.getAttribute(id(this), 'id') ?? ''; }
-    set id(value) { setAttribute(id(this), 'id', String(value)); }
+    set id(value) { mutated(N.setAttribute(id(this), 'id', String(value))); }
     get className() { return N.getAttribute(id(this), 'class') ?? ''; }
-    set className(value) { setAttribute(id(this), 'class', String(value)); }
+    set className(value) { mutated(N.setAttribute(id(this), 'class', String(value))); }
     get children() { return childrenFor(this); }
     get childElementCount() { return N.childElementCount(id(this)); }
     get firstElementChild() { return wrap(N.firstElement(id(this))); }
