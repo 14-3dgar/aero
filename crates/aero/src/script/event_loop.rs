@@ -624,12 +624,9 @@ impl EventLoop {
             return None;
         }
         let now = self.clock.now();
-        if !self.idle_runnable(now) {
-            return None;
-        }
         let next_frame = self.pending_frame();
         let has_slack = next_frame.is_none_or(|due| due > now + 1.0);
-        let starved = self.frame_streak >= 2;
+        let starved = self.frame_streak >= 1;
         if !has_slack && !starved {
             return None;
         }
