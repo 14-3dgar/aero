@@ -1,6 +1,6 @@
 // Live classList binding, following DOM Standard §7.1. This hand-written binding
 // does not replace the roadmap's generated WebIDL implementation.
-const tokenOwners = K.table('tokenOwners'), tokenLists = K.slots('tokenLists');
+const tokenOwners = K.table('tokenOwners'), tokenLists = K.slots('tokenLists'), classLists = K.slots('classLists');
 const tokenOwner = list => {
   const owner = tokenOwners.get(list);
   if (!owner) throw new TypeError('Illegal DOMTokenList invocation');
@@ -24,8 +24,14 @@ const tokens = list => {
   return owner.tokens;
 };
 const validateToken = token => {
-  if (!token) throw new DOMException('Token is empty', 'SyntaxError');
-  if (/[\t\n\f\r ]/.test(token)) throw new DOMException('Token contains ASCII whitespace', 'InvalidCharacterError');
+  const len = token.length;
+  if (!len) throw new DOMException('Token is empty', 'SyntaxError');
+  for (let i = 0; i < len; i++) {
+    const c = token.charCodeAt(i);
+    if (c === 32 || (c >= 9 && c <= 13 && c !== 11)) {
+      throw new DOMException('Token contains ASCII whitespace', 'InvalidCharacterError');
+    }
+  }
 };
 const updateTokens = (list, values) => {
   const owner = tokenOwner(list);
@@ -44,13 +50,46 @@ class DOMTokenList {
   contains(token) { tokenOwner(this); requireArguments(arguments.length, 1); token = domString(token); return tokens(this).includes(token); }
   add(...values) {
     tokenOwner(this);
-    values = values.map(domString); values.forEach(validateToken);
-    updateTokens(this, [...new Set([...tokens(this), ...values])]);
+    const n = values.length;
+    if (n === 1) {
+      const token = domString(values[0]);
+      validateToken(token);
+      const cur = tokens(this);
+      updateTokens(this, cur.includes(token) ? cur : [...cur, token]);
+      return;
+    }
+    const next = tokens(this).slice();
+    for (let i = 0; i < n; i++) {
+      const token = domString(values[i]);
+      validateToken(token);
+      if (!next.includes(token)) next.push(token);
+    }
+    updateTokens(this, next);
   }
   remove(...values) {
     tokenOwner(this);
-    values = values.map(domString); values.forEach(validateToken);
-    updateTokens(this, tokens(this).filter(t => !values.includes(t)));
+    const n = values.length;
+    if (n === 1) {
+      const token = domString(values[0]);
+      validateToken(token);
+      const cur = tokens(this);
+      const idx = cur.indexOf(token);
+      if (idx === -1) {
+        updateTokens(this, cur);
+        return;
+      }
+      const next = cur.slice();
+      next.splice(idx, 1);
+      updateTokens(this, next);
+      return;
+    }
+    const drop = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const token = domString(values[i]);
+      validateToken(token);
+      drop[i] = token;
+    }
+    updateTokens(this, tokens(this).filter(t => !drop.includes(t)));
   }
   toggle(token, force) {
     tokenOwner(this); requireArguments(arguments.length, 1);
@@ -93,9 +132,16 @@ const tokenIndex = key => {
 };
 const tokenListFor = (element, attribute, supported = null) => {
   id(element);
-  let lists = tokenLists.get(element);
-  if (!lists) { lists = new Map(); tokenLists.set(element, lists); }
-  if (lists.has(attribute)) return lists.get(attribute);
+  if (attribute === 'class' && supported === null) {
+    const existing = classLists.get(element);
+    if (existing !== undefined) return existing;
+  } else {
+    const lists = tokenLists.get(element);
+    if (lists !== undefined) {
+      const existing = lists.get(attribute);
+      if (existing !== undefined) return existing;
+    }
+  }
   const target = Object.create(DOMTokenList.prototype);
   const list = new Proxy(target, {
     get(target, key, receiver) { return tokenIndex(key) ? tokens(receiver)[Number(key)] : Reflect.get(target, key, receiver); },
@@ -112,7 +158,14 @@ const tokenListFor = (element, attribute, supported = null) => {
     preventExtensions() { return false; },
   });
   const owner = {element, attribute, supported, parsed: null, tokens: []};
-  tokenOwners.set(target, owner); tokenOwners.set(list, owner); lists.set(attribute, list);
+  tokenOwners.set(target, owner); tokenOwners.set(list, owner);
+  if (attribute === 'class' && supported === null) {
+    classLists.set(element, list);
+  } else {
+    let lists = tokenLists.get(element);
+    if (lists === undefined) tokenLists.set(element, lists = new Map());
+    lists.set(attribute, list);
+  }
   return list;
 };
 const classListFor = element => tokenListFor(element, 'class');

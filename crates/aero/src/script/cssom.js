@@ -9,8 +9,9 @@ const cssName = value => {
   return cssString(value);
 };
 const styleHandle = object => {
-  if (!styleSlots.has(object)) throw new TypeError('Illegal invocation');
-  return styleSlots.get(object);
+  const slot = styleSlots.get(object);
+  if (slot === undefined) throw new TypeError('Illegal invocation');
+  return slot;
 };
 // The declarations of a CSS rule (CSSStyleRule.style) live in the rule's
 // text; stylesheets.js applies operations to it: (slot, op, ...args).
@@ -53,7 +54,11 @@ for (const property of call('cssProperties')) {
 }
 cssAccessors('cssFloat', 'float');
 Object.defineProperty(CSSStyleDeclaration.prototype, Symbol.toStringTag, {value: 'CSSStyleDeclaration', configurable: true});
-const styleIndex = key => typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) && cssNumber(key) < 4294967295;
+const styleIndex = key => {
+  if (typeof key !== 'string' || !key.length) return false;
+  const first = key.charCodeAt(0);
+  return first >= 48 && first <= 57 && /^(0|[1-9][0-9]*)$/.test(key) && cssNumber(key) < 4294967295;
+};
 const declarationFor = slot => {
   const target = Object.create(CSSStyleProperties.prototype);
   const proxy = new Proxy(target, {
@@ -82,8 +87,9 @@ const declarationFor = slot => {
   return proxy;
 };
 const styleFor = node => {
-  if (!styleWrappers.has(node)) styleWrappers.set(node, declarationFor({handle: id(node), computed: false}));
-  return styleWrappers.get(node);
+  let wrapper = styleWrappers.get(node);
+  if (wrapper === undefined) styleWrappers.set(node, wrapper = declarationFor({handle: id(node), computed: false}));
+  return wrapper;
 };
 function getComputedStyle(element, pseudoElt = null) {
   if (!arguments.length) throw new TypeError('expected an Element');
