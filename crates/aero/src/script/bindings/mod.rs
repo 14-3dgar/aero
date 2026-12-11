@@ -1131,6 +1131,8 @@ const TABLE: &[(&std::ffi::CStr, JSNative, u32)] = &[
     (c"nodeBaseUrl", Some(url::node_base_url), 2),
     (c"quirks", Some(url::quirks), 1),
     (c"randomBytes", Some(url::random_bytes), 1),
+    (c"btoa", Some(url::btoa), 1),
+    (c"atob", Some(url::atob), 1),
     // fetch() (script/bindings/fetch.rs).
     (c"fetchStart", Some(fetch::fetch_start), 1),
     (c"fetchBlocking", Some(fetch::fetch_blocking), 1),

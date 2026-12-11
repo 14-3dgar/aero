@@ -2,6 +2,7 @@
 //! document state behind Location, History and Document: the realm's current
 //! document URL, its base URL and its quirks mode. Also the random bytes of
 //! `crypto.getRandomValues`.
+use super::super::host::DomError;
 use super::{Strings, native};
 
 /// The components of a parsed URL in the order `URL` (url.js) reads them:
@@ -133,5 +134,58 @@ native!(random_bytes, false, realm, |ctx| {
     let count = usize::try_from(ctx.int(0)?).unwrap_or(0).min(65_536);
     let mut bytes = vec![0; count];
     getrandom::getrandom(&mut bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(bytes.into_iter().map(char::from).collect::<String>())
+});
+// `btoa(text)`: Latin1 string to base64 (WHATWG HTML).
+native!(btoa, false, realm, |ctx| {
+    use base64::Engine as _;
+    let text = ctx.string(0)?;
+    let mut bytes = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code > 0xFF {
+            anyhow::bail!(DomError {
+                name: "InvalidCharacterError",
+                message: "The string contains characters outside of the Latin1 range",
+            });
+        }
+        bytes.push(code as u8);
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+});
+// `atob(text)`: forgiving-base64 string to Latin1 string (WHATWG Infra).
+native!(atob, false, realm, |ctx| {
+    use base64::Engine as _;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    static FORGIVING: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let text = ctx.string(0)?;
+    let mut clean: Vec<u8> = Vec::with_capacity(text.len());
+    for b in text.bytes() {
+        if !matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
+            clean.push(b);
+        }
+    }
+    if clean.len().is_multiple_of(4) {
+        if clean.ends_with(b"==") {
+            clean.truncate(clean.len() - 2);
+        } else if clean.ends_with(b"=") {
+            clean.pop();
+        }
+    }
+    if clean.len() % 4 == 1 || clean.contains(&b'=') {
+        anyhow::bail!(DomError {
+            name: "InvalidCharacterError",
+            message: "The string to be decoded is not correctly encoded",
+        });
+    }
+    let bytes = FORGIVING.decode(&clean).map_err(|_| DomError {
+        name: "InvalidCharacterError",
+        message: "The string to be decoded is not correctly encoded",
+    })?;
     Ok(bytes.into_iter().map(char::from).collect::<String>())
 });

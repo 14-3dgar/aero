@@ -58,7 +58,7 @@
   // nodes with the same type and qualified name) in private fields: the base
   // constructor returns the wrapper, so the derived class installs them on it.
   // One class serves every realm, so the brand check works across realms.
-  let handleOf, kindOf;
+  let handleOf, kindOf, requireHandle, requireKind;
   class NodeSlotBase { constructor(object) { return object; } }
   class NodeSlot extends NodeSlotBase {
     #handle; #kind;
@@ -66,6 +66,12 @@
     static {
       handleOf = object => typeof object === 'object' && object !== null && #handle in object ? object.#handle : undefined;
       kindOf = object => typeof object === 'object' && object !== null && #kind in object ? object.#kind : undefined;
+      requireHandle = object => {
+        try { return object.#handle; } catch { throw new TypeError('Illegal invocation'); }
+      };
+      requireKind = object => {
+        try { return object.#kind; } catch { throw new TypeError('Illegal invocation'); }
+      };
     }
   }
   // Private-field tables (`slots`): each table has its own private name. Keys
@@ -213,7 +219,7 @@
       if (table === undefined) tables.set(name, table = slotTable());
       return table;
     },
-    realms, wrappers, wrap, bind, handleOf, kindOf, adopted, realmOf, callbacks,
+    realms, wrappers, wrap, bind, handleOf, kindOf, requireHandle, requireKind, adopted, realmOf, callbacks,
     // Custom element state per element wrapper: {state, definition}.
     customElements,
     // Mutation observer identities and the one delivery microtask of the agent.

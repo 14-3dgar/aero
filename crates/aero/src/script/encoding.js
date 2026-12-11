@@ -181,33 +181,13 @@
   };
 
   // Forgiving base64 over binary strings (code units 0..255).
-  const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  const base64Values = new Map([...BASE64].map((char, index) => [char, index]));
   const btoa = function btoa(data) {
     if (!arguments.length) throw new TypeError('btoa requires data');
-    const text = `${data}`;
-    let output = '';
-    for (let index = 0; index < text.length; index += 3) {
-      const a = text.charCodeAt(index), b = text.charCodeAt(index + 1), c = text.charCodeAt(index + 2);
-      if (a > 0xFF || b > 0xFF || c > 0xFF) throw new DOMException('The string contains characters outside of the Latin1 range', 'InvalidCharacterError');
-      const bits = a << 16 | (b || 0) << 8 | (c || 0);
-      output += BASE64[bits >> 18] + BASE64[bits >> 12 & 63] +
-        (index + 1 < text.length ? BASE64[bits >> 6 & 63] : '=') + (index + 2 < text.length ? BASE64[bits & 63] : '=');
-    }
-    return output;
+    return N.btoa(`${data}`);
   };
   const atob = function atob(data) {
     if (!arguments.length) throw new TypeError('atob requires data');
-    let text = `${data}`.replace(/[\t\n\f\r ]/g, '');
-    if (text.length % 4 === 0) text = text.replace(/==?$/, '');
-    if (text.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(text)) throw new DOMException('The string to be decoded is not correctly encoded', 'InvalidCharacterError');
-    let output = '', buffer = 0, bits = 0;
-    for (const char of text) {
-      buffer = buffer << 6 | base64Values.get(char);
-      bits += 6;
-      if (bits >= 8) { bits -= 8; output += String.fromCharCode(buffer >> bits & 0xFF); }
-    }
-    return output;
+    return N.atob(`${data}`);
   };
 
   const INTEGER_ARRAYS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'BigInt64Array', 'BigUint64Array'];

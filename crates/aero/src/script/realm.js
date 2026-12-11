@@ -93,8 +93,8 @@
   // wrap() builds a wrapper with the prototypes of its document's realm.
   const handleOf = K.handleOf, kindOf = K.kindOf, wrap = K.wrap;
   implicitTarget = target => handleOf(target) !== undefined;
-  const id = node => { const handle = handleOf(node); if (handle === undefined) throw new TypeError('Illegal invocation'); return handle; };
-  const nodeInfo = node => { const kind = kindOf(node); if (kind === undefined) throw new TypeError('Illegal invocation'); return kind; };
+  const id = K.requireHandle;
+  const nodeInfo = K.requireKind;
   const documentThis = node => { if (nodeInfo(node).type !== 9) throw new TypeError('Illegal invocation'); };
   realm.proto = (index, kind) => {
     const existing = realm.protos[index];
