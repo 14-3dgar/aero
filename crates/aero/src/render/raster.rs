@@ -2144,6 +2144,15 @@ fn band_reach(
                     clips.pop();
                 }
             }
+            DisplayItem::PushOpacity { opacity } if *opacity <= 0. => {
+                index = skip_group(
+                    &list.items,
+                    index + 1,
+                    |i| matches!(i, DisplayItem::PushOpacity { .. }),
+                    |i| matches!(i, DisplayItem::PopOpacity),
+                );
+                continue;
+            }
             DisplayItem::PushFilter { filters } => {
                 let margin = filter_margin(filters) as u32;
                 if margin > 0 && open.contains(&None) {
@@ -2166,19 +2175,13 @@ fn band_reach(
                     continue;
                 }
                 let end = group_end(&list.items, index + 1);
-                let mut moving = false;
-                let mut has_filter = false;
-                for it in &list.items[index + 1..end] {
-                    match it {
-                        DisplayItem::PushScroll { .. }
-                        | DisplayItem::PushSticky { .. }
-                        | DisplayItem::PushFixed => moving = true,
-                        DisplayItem::PushFilter { filters } if filter_margin(filters) > 0 => {
-                            has_filter = true;
-                        }
-                        _ => {}
-                    }
-                }
+                let (moving, filter_pad) = transform_group_scan(
+                    &list.items[index + 1..end],
+                    offsets,
+                    page_scroll,
+                    height as f32,
+                );
+                let has_filter = filter_pad > 0;
                 let content = group_bounds(&list.items, index + 1);
                 if !moving && !has_filter {
                     let m = to_viewport(*matrix, scroll_x, scroll_y);
@@ -3076,6 +3079,17 @@ fn item_paint_eq(old: &DisplayList, a: &DisplayItem, new: &DisplayList, b: &Disp
         }
         (D::PushScroll { node: n1 }, D::PushScroll { node: n2 }) => n1 == n2,
         (
+            D::PushSticky {
+                sticky: s1,
+                container: c1,
+            },
+            D::PushSticky {
+                sticky: s2,
+                container: c2,
+            },
+        ) => s1 == s2 && c1 == c2,
+        (D::PushFilter { filters: f1 }, D::PushFilter { filters: f2 }) => f1 == f2,
+        (
             D::RoundedBorder {
                 outer: o1,
                 outer_radii: or1,
@@ -3215,13 +3229,52 @@ pub fn rerasterize_diff(
     let old_end = old_len - suffix;
     let new_end = new_len - suffix;
 
+    let is_stack_item = |item: &DisplayItem| {
+        matches!(
+            item,
+            DisplayItem::PushSticky { .. }
+                | DisplayItem::PushFixed
+                | DisplayItem::PushScroll { .. }
+                | DisplayItem::PopSticky
+                | DisplayItem::PopScroll
+                | DisplayItem::PushClip { .. }
+                | DisplayItem::PopClip
+                | DisplayItem::PushOpacity { .. }
+                | DisplayItem::PopOpacity
+                | DisplayItem::PushTransform { .. }
+                | DisplayItem::PopTransform
+                | DisplayItem::PushFilter { .. }
+                | DisplayItem::PopFilter
+        )
+    };
+    // When both lists have identical length and identical stack structure,
+    // only the individual items that actually changed contribute to dirty rects
+    // (e.g. hovering Link A while unhovering Link B skips everything between them).
+    let mut sparse_changed: Option<Vec<bool>> = None;
+    if old_len == new_len {
+        let mut mask = vec![false; old_end - prefix];
+        let mut ok = true;
+        for i in prefix..old_end {
+            if !item_paint_eq(old, &old.items[i], new, &new.items[i]) {
+                if is_stack_item(&old.items[i]) || is_stack_item(&new.items[i]) {
+                    ok = false;
+                    break;
+                }
+                mask[i - prefix] = true;
+            }
+        }
+        if ok {
+            sparse_changed = Some(mask);
+        }
+    }
+
     let viewport = Rect {
         x: 0.,
         y: 0.,
         width: width as f32,
         height: height as f32,
     };
-    let mut dirty: Option<Rect> = None;
+    let mut dirty_rects: Vec<Rect> = Vec::new();
     let union_rect = |acc: &mut Option<Rect>, r: Rect| {
         if r.width <= 0. || r.height <= 0. {
             return;
@@ -3236,10 +3289,54 @@ pub fn rerasterize_diff(
             None => r,
         });
     };
+    let add_dirty = |rects: &mut Vec<Rect>, r: Rect| {
+        if r.width <= 0. || r.height <= 0. {
+            return;
+        }
+        // Merge with an existing rect if overlapping or within 8px.
+        let pad = 8.;
+        for existing in rects.iter_mut() {
+            let ox0 = existing.x - pad;
+            let oy0 = existing.y - pad;
+            let ox1 = existing.x + existing.width + pad;
+            let oy1 = existing.y + existing.height + pad;
+            if r.x <= ox1 && r.x + r.width >= ox0 && r.y <= oy1 && r.y + r.height >= oy0 {
+                let x0 = existing.x.min(r.x);
+                let y0 = existing.y.min(r.y);
+                let x1 = (existing.x + existing.width).max(r.x + r.width);
+                let y1 = (existing.y + existing.height).max(r.y + r.height);
+                *existing = Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                };
+                return;
+            }
+        }
+        if rects.len() < 8 {
+            rects.push(r);
+        } else {
+            let mut merged = r;
+            for existing in rects.drain(..) {
+                let x0 = merged.x.min(existing.x);
+                let y0 = merged.y.min(existing.y);
+                let x1 = (merged.x + merged.width).max(existing.x + existing.width);
+                let y1 = (merged.y + merged.height).max(existing.y + existing.height);
+                merged = Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                };
+            }
+            rects.push(merged);
+        }
+    };
 
     let mut non_local_rects: Vec<(Rect, f32, f32)> = Vec::new();
     let mut filter_rects: Vec<(u32, Rect)> = Vec::new();
-    let mut unbounded_transform = false;
+    let mut unbounded_clips: Vec<Rect> = Vec::new();
     let mut scan =
         |list: &DisplayList, range: std::ops::Range<usize>, collect_non_local: bool| -> bool {
             let mut clips = vec![viewport];
@@ -3261,8 +3358,14 @@ pub fn rerasterize_diff(
                     union_rect(bounds, r);
                 }
             };
-            for (index, item) in list.items.iter().enumerate() {
-                let in_range = range.contains(&index);
+            let mut index = 0usize;
+            while index < list.items.len() {
+                let item = &list.items[index];
+                let in_range = if let Some(mask) = sparse_changed.as_ref() {
+                    range.contains(&index) && mask[index - prefix]
+                } else {
+                    range.contains(&index)
+                };
                 let clip = *clips.last().expect("clip stack never empties");
                 let (scroll_x, scroll_y) = shifts.scroll();
                 let scrolled = |r: &Rect| Rect {
@@ -3315,7 +3418,22 @@ pub fn rerasterize_diff(
                             }
                         }
                     }
-                    DisplayItem::PushOpacity { .. } => {
+                    DisplayItem::PushOpacity { opacity } => {
+                        if *opacity <= 0. && !in_range {
+                            let end = skip_group(
+                                &list.items,
+                                index + 1,
+                                |i| matches!(i, DisplayItem::PushOpacity { .. }),
+                                |i| matches!(i, DisplayItem::PopOpacity),
+                            );
+                            if sparse_changed.is_some()
+                                || end <= range.start
+                                || index >= range.end
+                            {
+                                index = end;
+                                continue;
+                            }
+                        }
                         if in_range {
                             range_layer_delta += 1;
                         }
@@ -3339,21 +3457,28 @@ pub fn rerasterize_diff(
                             if in_range {
                                 return false;
                             }
+                            let end = group_end(&list.items, index + 1);
+                            if (clip.width <= 0. || clip.height <= 0. || is_singular(*matrix))
+                                && (sparse_changed.is_some()
+                                    || end < range.start
+                                    || index >= range.end)
+                            {
+                                index = end + 1;
+                                continue;
+                            }
                             non_local_depth += 1;
                             transforms.push(true);
                             if collect_non_local && !is_singular(*matrix) {
-                                let end = group_end(&list.items, index + 1);
-                                let unbounded = list.items[index + 1..end].iter().any(|item| match item {
-                                    DisplayItem::PushScroll { .. }
-                                    | DisplayItem::PushSticky { .. }
-                                    | DisplayItem::PushFixed => true,
-                                    DisplayItem::PushFilter { filters } => {
-                                        filter_margin(filters) > 0
+                                let (moving, filter_pad) = transform_group_scan(
+                                    &list.items[index + 1..end],
+                                    offsets,
+                                    page_scroll,
+                                    height as f32,
+                                );
+                                if moving || filter_pad > 0 {
+                                    if clip.width > 0. && clip.height > 0. {
+                                        unbounded_clips.push(clip);
                                     }
-                                    _ => false,
-                                });
-                                if unbounded {
-                                    unbounded_transform = true;
                                 } else if let Some(content) = group_bounds(&list.items, index + 1) {
                                     let m = to_viewport(*matrix, scroll_x, scroll_y);
                                     let bounds =
@@ -3439,9 +3564,11 @@ pub fn rerasterize_diff(
                             return false;
                         }
                         if !in_range && (!collect_non_local || filters.is_empty()) {
+                            index += 1;
                             continue;
                         }
                         if clip.width <= 0. || clip.height <= 0. {
+                            index += 1;
                             continue;
                         }
                         let bounds = match item {
@@ -3490,7 +3617,7 @@ pub fn rerasterize_diff(
                         };
                         if let Some(b) = bounds {
                             if in_range {
-                                union_rect(&mut dirty, b);
+                                add_dirty(&mut dirty_rects, b);
                             }
                             if collect_non_local && !filters.is_empty() {
                                 add_filter_bound(&mut filters, b);
@@ -3498,6 +3625,7 @@ pub fn rerasterize_diff(
                         }
                     }
                 }
+                index += 1;
             }
             range_clip_delta == 0 && range_shift_delta == 0 && range_layer_delta == 0
         };
@@ -3505,107 +3633,124 @@ pub fn rerasterize_diff(
     if !scan(old, prefix..old_end, false) || !scan(new, prefix..new_end, true) {
         return false;
     }
-    let Some(d) = dirty else {
-        return true;
-    };
-    let x0 = d.x.floor().clamp(0., width as f32) as u32;
-    let y0 = d.y.floor().clamp(0., height as f32) as u32;
-    let x1 = (d.x + d.width).ceil().clamp(0., width as f32) as u32;
-    let y1 = (d.y + d.height).ceil().clamp(0., height as f32) as u32;
-    if x1 <= x0 || y1 <= y0 {
+    if dirty_rects.is_empty() {
         return true;
     }
-    if (x1 - x0) as u64 * (y1 - y0) as u64 >= (width as u64 * height as u64) * 2 / 3 {
-        return false;
-    }
-    if unbounded_transform {
-        return false;
-    }
-    let pad: u32 = filter_rects
-        .iter()
-        .filter(|(_, r)| {
-            let i = d.intersect(*r);
-            i.width > 0. && i.height > 0.
-        })
-        .map(|(m, _)| *m)
-        .sum();
-    let px0 = x0.saturating_sub(pad);
-    let py0 = y0.saturating_sub(pad);
-    let px1 = x1.saturating_add(pad).min(width);
-    let py1 = y1.saturating_add(pad).min(height);
-    let pd = Rect {
-        x: px0 as f32,
-        y: py0 as f32,
-        width: (px1 - px0) as f32,
-        height: (py1 - py0) as f32,
-    };
-    let (mut need_w, mut need_h) = (0f32, 0f32);
-    for &(r, tw, th) in &non_local_rects {
-        let i = pd.intersect(r);
-        if i.width > 0. && i.height > 0. {
-            need_w = need_w.max(tw);
-            need_h = need_h.max(th);
+    let mut clipped: Vec<(u32, u32, u32, u32, u32, f32)> = Vec::with_capacity(dirty_rects.len());
+    let mut total_area = 0u64;
+    for d in &dirty_rects {
+        let x0 = d.x.floor().clamp(0., width as f32) as u32;
+        let y0 = d.y.floor().clamp(0., height as f32) as u32;
+        let x1 = (d.x + d.width).ceil().clamp(0., width as f32) as u32;
+        let y1 = (d.y + d.height).ceil().clamp(0., height as f32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
         }
+        total_area += (x1 - x0) as u64 * (y1 - y0) as u64;
+        if total_area >= (width as u64 * height as u64) * 2 / 3 {
+            return false;
+        }
+        let pad: u32 = filter_rects
+            .iter()
+            .filter(|(_, r)| {
+                let i = d.intersect(*r);
+                i.width > 0. && i.height > 0.
+            })
+            .map(|(m, _)| *m)
+            .sum();
+        let px0 = x0.saturating_sub(pad);
+        let py0 = y0.saturating_sub(pad);
+        let px1 = x1.saturating_add(pad).min(width);
+        let py1 = y1.saturating_add(pad).min(height);
+        let pd = Rect {
+            x: px0 as f32,
+            y: py0 as f32,
+            width: (px1 - px0) as f32,
+            height: (py1 - py0) as f32,
+        };
+        if unbounded_clips.iter().any(|c| {
+            let i = pd.intersect(*c);
+            i.width > 0. && i.height > 0.
+        }) {
+            return false;
+        }
+        let (mut need_w, mut need_h) = (0f32, 0f32);
+        for &(r, tw, th) in &non_local_rects {
+            let i = pd.intersect(r);
+            if i.width > 0. && i.height > 0. {
+                need_w = need_w.max(tw);
+                need_h = need_h.max(th);
+            }
+        }
+        let pw = px1 - px0;
+        if need_w > pw as f32 || need_h > (py1 - py0) as f32 {
+            return false;
+        }
+        clipped.push((x0, y0, x1, y1, pad, need_h));
     }
-    let pw = px1 - px0;
-    if need_w > pw as f32 || need_h > (py1 - py0) as f32 {
-        return false;
+    if clipped.is_empty() {
+        return true;
     }
-    let skip_x = (x0 - px0) as usize * 4;
-    let copy_row = (x1 - x0) as usize * 4;
-    let rh = y1 - y0;
     let full_row = width as usize * 4;
     let dst_pixels: &mut [u8] = image;
-    let mut bands = if pw * rh >= 65_536 && rh >= 64 {
-        super::cores().min((rh / 32).max(1) as usize)
-    } else {
-        1
-    };
-    while bands > 1 && need_h > 0. {
-        let band = rh.div_ceil(bands as u32);
-        let smallest = (y0..y1)
-            .step_by(band as usize)
-            .map(|top| {
+    for (x0, y0, x1, y1, pad, need_h) in clipped {
+        let px0 = x0.saturating_sub(pad);
+        let px1 = x1.saturating_add(pad).min(width);
+        let pw = px1 - px0;
+        let skip_x = (x0 - px0) as usize * 4;
+        let copy_row = (x1 - x0) as usize * 4;
+        let rh = y1 - y0;
+        let mut bands = if pw * rh >= 65_536 && rh >= 64 {
+            super::cores().min((rh / 32).max(1) as usize)
+        } else {
+            1
+        };
+        while bands > 1 && need_h > 0. {
+            let band = rh.div_ceil(bands as u32);
+            let smallest = (y0..y1)
+                .step_by(band as usize)
+                .map(|top| {
+                    let rows = band.min(y1 - top);
+                    let (low, high) = padded_band(top, rows, pad, height);
+                    high - low
+                })
+                .min()
+                .unwrap_or(0);
+            if need_h <= smallest as f32 {
+                break;
+            }
+            bands -= 1;
+        }
+        let blit = |dst: &mut [u8], top: u32, skip_y: u32, rows: u32, part: &RgbaImage| {
+            let part_row = pw as usize * 4;
+            let src = part.as_raw();
+            for r in 0..rows as usize {
+                let dst_off = (top as usize + r) * full_row + x0 as usize * 4;
+                let src_off = (skip_y as usize + r) * part_row + skip_x;
+                dst[dst_off..dst_off + copy_row]
+                    .copy_from_slice(&src[src_off..src_off + copy_row]);
+            }
+        };
+        if bands <= 1 {
+            let (low, high) = padded_band(y0, rh, pad, height);
+            let part = rasterize_rect(new, height, page_scroll, offsets, px0, low, pw, high - low);
+            blit(dst_pixels, y0, y0 - low, rh, &part);
+        } else {
+            let band = rh.div_ceil(bands as u32);
+            let tops: Vec<u32> = (y0..y1).step_by(band as usize).collect();
+            let parts = super::parallel_map(&tops, |&top| {
                 let rows = band.min(y1 - top);
                 let (low, high) = padded_band(top, rows, pad, height);
-                high - low
-            })
-            .min()
-            .unwrap_or(0);
-        if need_h <= smallest as f32 {
-            break;
-        }
-        bands -= 1;
-    }
-    let blit = |dst: &mut [u8], top: u32, skip_y: u32, rows: u32, part: &RgbaImage| {
-        let part_row = pw as usize * 4;
-        let src = part.as_raw();
-        for r in 0..rows as usize {
-            let dst_off = (top as usize + r) * full_row + x0 as usize * 4;
-            let src_off = (skip_y as usize + r) * part_row + skip_x;
-            dst[dst_off..dst_off + copy_row]
-                .copy_from_slice(&src[src_off..src_off + copy_row]);
-        }
-    };
-    if bands <= 1 {
-        let (low, high) = padded_band(y0, rh, pad, height);
-        let part = rasterize_rect(new, height, page_scroll, offsets, px0, low, pw, high - low);
-        blit(dst_pixels, y0, y0 - low, rh, &part);
-    } else {
-        let band = rh.div_ceil(bands as u32);
-        let tops: Vec<u32> = (y0..y1).step_by(band as usize).collect();
-        let parts = super::parallel_map(&tops, |&top| {
-            let rows = band.min(y1 - top);
-            let (low, high) = padded_band(top, rows, pad, height);
-            (
-                top,
-                top - low,
-                rows,
-                rasterize_rect(new, height, page_scroll, offsets, px0, low, pw, high - low),
-            )
-        });
-        for (top, skip_y, rows, part) in parts {
-            blit(dst_pixels, top, skip_y, rows, &part);
+                (
+                    top,
+                    top - low,
+                    rows,
+                    rasterize_rect(new, height, page_scroll, offsets, px0, low, pw, high - low),
+                )
+            });
+            for (top, skip_y, rows, part) in parts {
+                blit(dst_pixels, top, skip_y, rows, &part);
+            }
         }
     }
     true

@@ -614,7 +614,7 @@ pub(super) fn hit_test_frames(x: f32, y: f32) -> anyhow::Result<PointerHit> {
                 let view = agent.entry(realm)?.view.borrow();
                 (view.inputs.scroll_y, view.inputs.height as f32)
             };
-            let hit = agent.observe(realm, |document, snapshot| {
+            let hit = agent.observe_reuse_interaction(realm, |document, snapshot| {
                 snapshot.node_at(document, x, y, scroll, height)
             })?;
             let document = Rc::clone(&agent.entry(realm)?.document);
@@ -635,8 +635,8 @@ pub(super) fn hit_test_frames(x: f32, y: f32) -> anyhow::Result<PointerHit> {
             if let Some(frame) = element
                 && let Some(child) = agent.frames.get(&frame).map(|frame| frame.realm)
                 && agent.entry(child).is_ok()
-                && let Some(content) =
-                    agent.observe(realm, |_, snapshot| snapshot.content_box(frame))?
+                && let Some(content) = agent
+                    .observe_reuse_interaction(realm, |_, snapshot| snapshot.content_box(frame))?
             {
                 let (local_x, local_y) = (x - content.x, y - (content.y - scroll));
                 if local_x >= 0.
@@ -1238,6 +1238,23 @@ impl Agent {
         let view = Rc::clone(&entry.view);
         let view = view.borrow();
         let snapshot = entry.observations.get(&document, &view, entry.epoch)?;
+        Ok(f(&document, snapshot))
+    }
+    pub(super) fn observe_reuse_interaction<T>(
+        &mut self,
+        realm: usize,
+        f: impl FnOnce(&Document, &super::observation::Snapshot) -> T,
+    ) -> anyhow::Result<T> {
+        let entry = self.entry_mut(realm)?;
+        let document = Rc::clone(&entry.document);
+        let document = document
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+        let view = Rc::clone(&entry.view);
+        let view = view.borrow();
+        let snapshot = entry
+            .observations
+            .get_reuse_interaction(&document, &view, entry.epoch)?;
         Ok(f(&document, snapshot))
     }
     fn observe_for_paint<T>(
