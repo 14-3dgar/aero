@@ -1415,6 +1415,112 @@ fn box_shadow(
         }
         return;
     }
+    // Exact 9-patch fast path for large outer rounded shadows: collapsing the
+    // straight interior spans wider than `2 * (3 * blur_radius + 2)` by exact
+    // integer pixel counts preserves subpixel edge/corner alignment and produces
+    // bit-identical blur output in a fraction of the memory and time.
+    if !inset && shape.width > 0. && shape.height > 0. {
+        let support = 3 * self::blur_radius(sigma) as isize + 2;
+        let left_r = shape_radii[0].0.max(shape_radii[3].0).ceil() as isize;
+        let right_r = shape_radii[1].0.max(shape_radii[2].0).ceil() as isize;
+        let top_r = shape_radii[0].1.max(shape_radii[1].1).ceil() as isize;
+        let bot_r = shape_radii[2].1.max(shape_radii[3].1).ceil() as isize;
+        let lx_end = shape.x.ceil() as isize + left_r + support;
+        let rx_start = (shape.x + shape.width).floor() as isize - right_r - support;
+        let shrink_x = if rx_start - lx_end >= 4 {
+            rx_start - lx_end - 2
+        } else {
+            0
+        };
+        let ly_end = shape.y.ceil() as isize + top_r + support;
+        let ry_start = (shape.y + shape.height).floor() as isize - bot_r - support;
+        let shrink_y = if ry_start - ly_end >= 4 {
+            ry_start - ly_end - 2
+        } else {
+            0
+        };
+        if shrink_x > 0 || shrink_y > 0 {
+            let patch_shape = Rect {
+                x: shape.x,
+                y: shape.y,
+                width: shape.width - shrink_x as f32,
+                height: shape.height - shrink_y as f32,
+            };
+            let px0 = patch_shape.x.floor() as isize - m - 1;
+            let py0 = patch_shape.y.floor() as isize - m - 1;
+            let px1 = (patch_shape.x + patch_shape.width).ceil() as isize + m + 2;
+            let py1 = (patch_shape.y + patch_shape.height).ceil() as isize + m + 2;
+            let pmw = (px1 - px0).max(1) as usize;
+            let pmh = (py1 - py0).max(1) as usize;
+            if pmw * pmh * 2 < mw * mh {
+                let mut mask = vec![0f32; pmw * pmh];
+                for y in 0..pmh {
+                    let py = (py0 + y as isize) as f32 + 0.5;
+                    let row = &mut mask[y * pmw..(y + 1) * pmw];
+                    let (a, b, ia, ib) = rrect_spans(py, patch_shape, &shape_radii, px0, pmw);
+                    for (x, value) in row.iter_mut().enumerate().take(b).skip(a) {
+                        if (ia..ib).contains(&x) {
+                            *value = 1.;
+                        } else {
+                            *value = rrect_coverage(
+                                (px0 + x as isize) as f32 + 0.5,
+                                py,
+                                patch_shape,
+                                &shape_radii,
+                            );
+                        }
+                    }
+                }
+                blur(&mut mask, pmw, pmh, sigma);
+                for y in y0..y1 {
+                    let py_i = y as isize;
+                    let sy_i = if shrink_y == 0 || py_i <= ly_end {
+                        py_i
+                    } else if py_i >= ry_start {
+                        py_i - shrink_y
+                    } else {
+                        ly_end + 1
+                    };
+                    if sy_i < py0 || sy_i >= py1 {
+                        continue;
+                    }
+                    let mask_row = (sy_i - py0) as usize * pmw;
+                    let py = y as f32 + 0.5;
+                    let (a, b, ia, ib) = rrect_spans(py, border_box, &box_radii, 0, canvas.width);
+                    for x in x0..x1 {
+                        if (ia..ib).contains(&x) {
+                            continue;
+                        }
+                        let px_i = x as isize;
+                        let sx_i = if shrink_x == 0 || px_i <= lx_end {
+                            px_i
+                        } else if px_i >= rx_start {
+                            px_i - shrink_x
+                        } else {
+                            lx_end + 1
+                        };
+                        if sx_i < px0 || sx_i >= px1 {
+                            continue;
+                        }
+                        let shadow_cov = mask[mask_row + (sx_i - px0) as usize];
+                        if shadow_cov <= 0. {
+                            continue;
+                        }
+                        let visible = if !(a..b).contains(&x) {
+                            1.
+                        } else {
+                            1. - rrect_coverage(x as f32 + 0.5, py, border_box, &box_radii)
+                        };
+                        let c = shadow_cov * visible;
+                        if c > 0. {
+                            canvas.blend(x, y, color, c);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
     // Coverage is computed only where it is neither 0 nor 1 for sure (near
     // the shape's edges and corners): large shadows are mostly interior.
     let mut mask = vec![if inset { 1. } else { 0. }; mw * mh];
@@ -1786,9 +1892,9 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
 
     let width = canvas.width;
     let layer = &mut canvas.layers.last_mut().expect("base layer").0;
-    let all_opaque = (x1 - x0) * (y1 - y0) >= 1024 && raw.chunks_exact(4).all(|p| p[3] == 255);
 
-    // Fast 1:1 unscaled integer-aligned path (no bilinear interpolation).
+    // Fast 1:1 unscaled integer-aligned path (no bilinear interpolation, no
+    // full-image opacity pre-scan).
     if (r.width - iw_f).abs() < 1e-3
         && (r.height - ih_f).abs() < 1e-3
         && (r.x - r.x.round()).abs() < 1e-3
@@ -1796,25 +1902,34 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
     {
         let ox = r.x.round() as i64;
         let oy = r.y.round() as i64;
-        if all_opaque
-            && x0 as i64 >= ox
+        if x0 as i64 >= ox
             && (x1 as i64 - ox) <= iw as i64
             && y0 as i64 >= oy
             && (y1 as i64 - oy) <= ih as i64
         {
             let sx0 = (x0 as i64 - ox) as usize * 4;
             let sx1 = (x1 as i64 - ox) as usize * 4;
+            let mut drew_any = false;
             for y in y0..y1 {
                 let sy = (y as i64 - oy) as usize;
                 let src_row = &raw[sy * row_bytes + sx0..sy * row_bytes + sx1];
                 let dst_row = &mut layer[y * width + x0..y * width + x1];
                 for (dst, s) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
-                    *dst = [s[0], s[1], s[2], 255];
+                    let a = s[3];
+                    if a == 255 {
+                        *dst = [s[0], s[1], s[2], 255];
+                        drew_any = true;
+                    } else if a > 0 {
+                        src_over(dst, mul255(s[0], a), mul255(s[1], a), mul255(s[2], a), a);
+                        drew_any = true;
+                    }
                 }
             }
-            let bounds = canvas.bounds.last_mut().expect("base layer");
-            bounds.add(x0, y0);
-            bounds.add(x1 - 1, y1 - 1);
+            if drew_any {
+                let bounds = canvas.bounds.last_mut().expect("base layer");
+                bounds.add(x0, y0);
+                bounds.add(x1 - 1, y1 - 1);
+            }
             return;
         }
     }
@@ -1822,112 +1937,68 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
     let inv_w = iw_f / r.width;
     let inv_h = ih_f / r.height;
 
-    // Precompute horizontal sample offsets and fractions once for all rows.
-    let mut x_samples: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(x1 - x0);
+    // Precompute horizontal sample offsets and 8-bit fixed-point weights (0..=256).
+    let mut x_samples: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(x1 - x0);
     for x in x0..x1 {
         let u = ((x as f32 + 0.5 - r.x) * inv_w - 0.5).max(0.);
         let ux = u.floor() as i64;
-        let fx = u - ux as f32;
+        let fx = ((u - ux as f32) * 256. + 0.5) as u32;
         let ux0 = ux.clamp(0, max_x) as usize * 4;
         let ux1 = (ux + 1).clamp(0, max_x) as usize * 4;
-        x_samples.push((ux0, ux1, fx, 1. - fx));
-    }
-
-    if all_opaque {
-        for y in y0..y1 {
-            let v = ((y as f32 + 0.5 - r.y) * inv_h - 0.5).max(0.);
-            let vy = v.floor() as i64;
-            let fy = v - vy as f32;
-            let vy0 = vy.clamp(0, max_y) as usize;
-            let vy1 = (vy + 1).clamp(0, max_y) as usize;
-            let row0 = &raw[vy0 * row_bytes..(vy0 + 1) * row_bytes];
-            let row1 = &raw[vy1 * row_bytes..(vy1 + 1) * row_bytes];
-            let dst_row = &mut layer[y * width + x0..y * width + x1];
-            let fy0 = 1. - fy;
-            let fy1 = fy;
-            for (dst, &(ux0, ux1, fx, one_m_fx)) in dst_row.iter_mut().zip(&x_samples) {
-                let a = &row0[ux0..ux0 + 4];
-                let b = &row0[ux1..ux1 + 4];
-                let c = &row1[ux0..ux0 + 4];
-                let d = &row1[ux1..ux1 + 4];
-                let w00 = one_m_fx * fy0;
-                let w10 = fx * fy0;
-                let w01 = one_m_fx * fy1;
-                let w11 = fx * fy1;
-                *dst = [
-                    (f32::from(a[0]) * w00
-                        + f32::from(b[0]) * w10
-                        + f32::from(c[0]) * w01
-                        + f32::from(d[0]) * w11
-                        + 0.5) as u8,
-                    (f32::from(a[1]) * w00
-                        + f32::from(b[1]) * w10
-                        + f32::from(c[1]) * w01
-                        + f32::from(d[1]) * w11
-                        + 0.5) as u8,
-                    (f32::from(a[2]) * w00
-                        + f32::from(b[2]) * w10
-                        + f32::from(c[2]) * w01
-                        + f32::from(d[2]) * w11
-                        + 0.5) as u8,
-                    255,
-                ];
-            }
-        }
-        let bounds = canvas.bounds.last_mut().expect("base layer");
-        bounds.add(x0, y0);
-        bounds.add(x1 - 1, y1 - 1);
-        return;
+        x_samples.push((ux0, ux1, fx, 256 - fx));
     }
 
     let mut drew_any = false;
     for y in y0..y1 {
         let v = ((y as f32 + 0.5 - r.y) * inv_h - 0.5).max(0.);
         let vy = v.floor() as i64;
-        let fy = v - vy as f32;
+        let fy1 = ((v - vy as f32) * 256. + 0.5) as u32;
+        let fy0 = 256 - fy1;
         let vy0 = vy.clamp(0, max_y) as usize;
         let vy1 = (vy + 1).clamp(0, max_y) as usize;
         let row0 = &raw[vy0 * row_bytes..(vy0 + 1) * row_bytes];
         let row1 = &raw[vy1 * row_bytes..(vy1 + 1) * row_bytes];
         let dst_row = &mut layer[y * width + x0..y * width + x1];
-        let fy0 = (1. - fy) * INV255;
-        let fy1 = fy * INV255;
-        for (dst, &(ux0, ux1, fx, one_m_fx)) in dst_row.iter_mut().zip(&x_samples) {
+        for (dst, &(ux0, ux1, fx1, fx0)) in dst_row.iter_mut().zip(&x_samples) {
             let a = &row0[ux0..ux0 + 4];
             let b = &row0[ux1..ux1 + 4];
             let c = &row1[ux0..ux0 + 4];
             let d = &row1[ux1..ux1 + 4];
+            let w00 = fx0 * fy0;
+            let w10 = fx1 * fy0;
+            let w01 = fx0 * fy1;
+            let w11 = fx1 * fy1;
             if a[3] & b[3] & c[3] & d[3] == 255 {
-                let w00 = one_m_fx * (1. - fy);
-                let w10 = fx * (1. - fy);
-                let w01 = one_m_fx * fy;
-                let w11 = fx * fy;
                 *dst = [
-                    (f32::from(a[0]) * w00
-                        + f32::from(b[0]) * w10
-                        + f32::from(c[0]) * w01
-                        + f32::from(d[0]) * w11
-                        + 0.5) as u8,
-                    (f32::from(a[1]) * w00
-                        + f32::from(b[1]) * w10
-                        + f32::from(c[1]) * w01
-                        + f32::from(d[1]) * w11
-                        + 0.5) as u8,
-                    (f32::from(a[2]) * w00
-                        + f32::from(b[2]) * w10
-                        + f32::from(c[2]) * w01
-                        + f32::from(d[2]) * w11
-                        + 0.5) as u8,
+                    ((u32::from(a[0]) * w00
+                        + u32::from(b[0]) * w10
+                        + u32::from(c[0]) * w01
+                        + u32::from(d[0]) * w11
+                        + 32768)
+                        >> 16) as u8,
+                    ((u32::from(a[1]) * w00
+                        + u32::from(b[1]) * w10
+                        + u32::from(c[1]) * w01
+                        + u32::from(d[1]) * w11
+                        + 32768)
+                        >> 16) as u8,
+                    ((u32::from(a[2]) * w00
+                        + u32::from(b[2]) * w10
+                        + u32::from(c[2]) * w01
+                        + u32::from(d[2]) * w11
+                        + 32768)
+                        >> 16) as u8,
                     255,
                 ];
                 drew_any = true;
                 continue;
             }
             // Interpolate premultiplied channels so transparent pixels do not bleed color.
-            let pa = f32::from(a[3]) * (one_m_fx * fy0);
-            let pb = f32::from(b[3]) * (fx * fy0);
-            let pc = f32::from(c[3]) * (one_m_fx * fy1);
-            let pd = f32::from(d[3]) * (fx * fy1);
+            const INV_Q: f32 = INV255 / 65536.;
+            let pa = f32::from(a[3]) * (w00 as f32 * INV_Q);
+            let pb = f32::from(b[3]) * (w10 as f32 * INV_Q);
+            let pc = f32::from(c[3]) * (w01 as f32 * INV_Q);
+            let pd = f32::from(d[3]) * (w11 as f32 * INV_Q);
             let alpha = (pa + pb + pc + pd).min(1.);
             if alpha <= 0. {
                 continue;
