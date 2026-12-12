@@ -249,6 +249,9 @@ pub struct ComputedStyle {
     pub clip: Option<[Option<f32>; 4]>,
     /// `clip-path: inset()` insets (top, right, bottom, left).
     pub clip_path: Option<[ComputedLengthPercentage; 4]>,
+    /// Whether any declaration applied to this style resolved a viewport unit
+    /// (`vw`/`vh`/`vmin`/`vmax`), so the style must be recomputed on resize.
+    pub uses_viewport_units: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -480,6 +483,7 @@ impl ComputedStyle {
             filter: Arc::from([]),
             clip: None,
             clip_path: None,
+            uses_viewport_units: false,
         }
     }
 
@@ -959,6 +963,7 @@ pub fn compute(
     parent: &ComputedStyle,
     cx: ComputeContext,
 ) -> ComputedStyle {
+    crate::values::reset_viewport_units_used();
     let mut style = parent.inherit_from();
     if !customs.is_empty() {
         let inherited = parent.custom_properties.as_ref();
@@ -1092,6 +1097,7 @@ pub fn compute(
     }
 
     fixup(&mut style, parent, cx);
+    style.uses_viewport_units = crate::values::take_viewport_units_used();
     style
 }
 

@@ -1062,7 +1062,8 @@ impl Stylist {
         &self.device
     }
 
-    pub fn set_device(&mut self, device: Device) {
+    /// Updates the device and returns `true` if any `@media` query result flipped.
+    pub fn set_device(&mut self, device: Device) -> bool {
         if device != self.device {
             let media_changed = self
                 .sheets
@@ -1072,6 +1073,9 @@ impl Stylist {
             if media_changed {
                 self.dirty = true;
             }
+            media_changed
+        } else {
+            false
         }
     }
 

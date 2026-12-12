@@ -229,6 +229,18 @@ pub struct LengthContext {
     pub viewport_height: f32,
 }
 
+std::thread_local! {
+    static USED_VIEWPORT_UNITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn reset_viewport_units_used() {
+    USED_VIEWPORT_UNITS.set(false);
+}
+
+pub(crate) fn take_viewport_units_used() -> bool {
+    USED_VIEWPORT_UNITS.replace(false)
+}
+
 impl Length {
     /// Unit spelling for specified-value CSSOM serialization.
     pub fn unit_name(self) -> &'static str {
@@ -292,10 +304,22 @@ impl Length {
             // Font metrics are not available here; use the conventional approximations.
             Ex => v * cx.font_size * 0.5,
             Ch => v * cx.font_size * 0.5,
-            Vw => v * cx.viewport_width / 100.0,
-            Vh => v * cx.viewport_height / 100.0,
-            Vmin => v * cx.viewport_width.min(cx.viewport_height) / 100.0,
-            Vmax => v * cx.viewport_width.max(cx.viewport_height) / 100.0,
+            Vw => {
+                USED_VIEWPORT_UNITS.set(true);
+                v * cx.viewport_width / 100.0
+            }
+            Vh => {
+                USED_VIEWPORT_UNITS.set(true);
+                v * cx.viewport_height / 100.0
+            }
+            Vmin => {
+                USED_VIEWPORT_UNITS.set(true);
+                v * cx.viewport_width.min(cx.viewport_height) / 100.0
+            }
+            Vmax => {
+                USED_VIEWPORT_UNITS.set(true);
+                v * cx.viewport_width.max(cx.viewport_height) / 100.0
+            }
             Pt => v * 96.0 / 72.0,
             Pc => v * 16.0,
             In => v * 96.0,

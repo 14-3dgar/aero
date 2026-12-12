@@ -1600,6 +1600,7 @@ fn style_snapshot<'a>(
         &Default::default(),
         None,
         false,
+        false,
         0,
     )
     .0
@@ -1993,6 +1994,7 @@ fn style_snapshot_reusing<'a>(
     resized: &aero_style::FxHashSet<NodeId>,
     dirty_scopes: &aero_style::FxHashSet<u32>,
     added_filter: Option<&aero_style::SheetFilter>,
+    device_resized: bool,
     keep: bool,
     skip_has_cooldown: u8,
 ) -> (Restyled<'a>, u8) {
@@ -2003,6 +2005,7 @@ fn style_snapshot_reusing<'a>(
     // pass falls back to a full snapshot and cools down briefly so repeated
     // broad DOM mutations avoid double cascades.
     let skip = previous.is_none()
+        && !device_resized
         && (!stylist.uses_has() || stylist.has_anchors().is_some())
         && resized.is_empty()
         && added_filter.is_none()
@@ -2019,6 +2022,7 @@ fn style_snapshot_reusing<'a>(
             resized,
             dirty_scopes,
             added_filter,
+            device_resized,
             keep,
             true,
         )
@@ -2039,6 +2043,7 @@ fn style_snapshot_reusing<'a>(
         resized,
         dirty_scopes,
         added_filter,
+        device_resized,
         keep,
         false,
     )
@@ -2051,6 +2056,7 @@ struct PriorReuse<'p, 's, 'a> {
     prior: &'p StylePrior,
     snap: &'s Snapshot<'a>,
     siblings: bool,
+    device_resized: bool,
     dirty_scopes: &'p aero_style::FxHashSet<u32>,
     added_filter: Option<&'p aero_style::SheetFilter>,
     /// By snapshot index: `Snapshot::matched_alike`.
@@ -2096,6 +2102,16 @@ impl<'s, 'a> aero_style::ReuseStyles<SnapElement<'s, 'a>> for PriorReuse<'_, 's,
             return None;
         }
         let kept = self.kept(node)?;
+        if self.device_resized
+            && (kept.style.uses_viewport_units
+                || kept
+                    .pseudos
+                    .iter()
+                    .flatten()
+                    .any(|p| p.uses_viewport_units))
+        {
+            return None;
+        }
         match (parent, &kept.parent) {
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
             (None, None) => {}
@@ -2139,6 +2155,7 @@ fn style_snapshot_pass<'a>(
     resized: &aero_style::FxHashSet<NodeId>,
     dirty_scopes: &aero_style::FxHashSet<u32>,
     added_filter: Option<&aero_style::SheetFilter>,
+    device_resized: bool,
     keep: bool,
     skip: bool,
 ) -> Option<Restyled<'a>> {
@@ -2210,6 +2227,7 @@ fn style_snapshot_pass<'a>(
         prior,
         snap: &snap,
         siblings,
+        device_resized,
         dirty_scopes,
         added_filter,
         matched_alike: matched_alike.unwrap_or_default(),
@@ -2712,14 +2730,17 @@ pub(crate) fn style_document_kept<'a>(
         had_missing_sheets,
         sheet_media,
         has_import_media,
+        media_flipped,
     ) = if let Some(prior) = reused_stylist {
         if let Some(href) = &prior.base_href {
             resources.set_base(href);
         }
         let mut stylist = prior.stylist.clone();
-        if prior.device != device {
-            stylist.set_device(device);
-        }
+        let media_flipped = if prior.device != device {
+            stylist.set_device(device)
+        } else {
+            false
+        };
         (
             stylist,
             prior.sheet_diagnostics.clone(),
@@ -2728,6 +2749,7 @@ pub(crate) fn style_document_kept<'a>(
             false,
             prior.sheet_media.clone(),
             prior.has_import_media,
+            media_flipped,
         )
     } else {
         let base_href = find_base_href(doc);
@@ -2746,6 +2768,7 @@ pub(crate) fn style_document_kept<'a>(
             had_missing_sheets,
             Arc::new(sheet_media),
             has_import_media,
+            true,
         )
     };
     let sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)> =
@@ -2776,12 +2799,18 @@ pub(crate) fn style_document_kept<'a>(
         );
     }
     let prior = prior.filter(|prior| {
+        let viewport_only_resize = prior.device.device_pixel_ratio == device.device_pixel_ratio
+            && prior.device.print == device.print
+            && prior.device.prefers_dark == device.prefers_dark
+            && prior.device.prefers_reduced_motion == device.prefers_reduced_motion
+            && !media_flipped;
         can_reuse
-            && prior.device == device
+            && (prior.device == device || viewport_only_resize)
             && prior.quirks == quirks
             && doc.flat_epoch() <= prior.version
             && compatible.is_some()
     });
+    let device_resized = prior.is_some_and(|p| p.device != device);
     let empty_dirty = aero_style::FxHashSet::default();
     let (dirty_scopes, added_filter) = match &compatible {
         Some((dirty, filter)) => (dirty, filter.as_ref()),
@@ -2810,6 +2839,7 @@ pub(crate) fn style_document_kept<'a>(
             &resized_containers,
             dirty_scopes,
             added_filter,
+            device_resized,
             keep,
             prior_cooldown,
         );
