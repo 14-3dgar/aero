@@ -76,7 +76,7 @@ impl ResourceKind {
 /// Fetch threads shared by all pages. A request cancelled while running
 /// (its page closed) keeps its worker until it ends, so a few slow servers
 /// must not starve the next page.
-const WORKERS: usize = 8;
+const WORKERS: usize = 12;
 const MAX_REQUESTS: usize = 512;
 type Fetch = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 type Completed = (u64, std::result::Result<ResourceCompletion, String>);

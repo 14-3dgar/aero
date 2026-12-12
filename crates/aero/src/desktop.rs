@@ -355,6 +355,20 @@ struct Browser {
     downloads: Vec<Arc<downloads::Progress>>,
     /// Active scrollbar thumb drag: pointer offset from top of thumb (window px).
     scrollbar_drag: Option<f32>,
+    /// Smooth interpolation state for discrete mouse-wheel notches.
+    #[cfg(feature = "script")]
+    smooth_scroll: Option<SmoothScroll>,
+}
+
+#[cfg(feature = "script")]
+struct SmoothScroll {
+    tab_id: u64,
+    x: f32,
+    y: f32,
+    remaining_dx: f32,
+    remaining_dy: f32,
+    modifiers: aero::script::process::Modifiers,
+    last: std::time::Instant,
 }
 
 enum Page {
@@ -1538,6 +1552,45 @@ impl Browser {
     #[cfg(feature = "script")]
     fn live_input(&self, event: aero::script::process::InputEvent) {
         self.tab().live_input(event);
+    }
+
+    /// Advances smooth mouse-wheel scrolling by one animation frame; returns
+    /// `true` while more frames are needed.
+    #[cfg(feature = "script")]
+    fn step_smooth_scroll(&mut self) -> bool {
+        let active_id = self.tab().id;
+        let Some(mut state) = self.smooth_scroll.take() else {
+            return false;
+        };
+        if state.tab_id != active_id {
+            return false;
+        }
+        let dt = state.last.elapsed().as_secs_f32().clamp(0.001, 0.05);
+        state.last = std::time::Instant::now();
+        let (dx, dy, done) =
+            if state.remaining_dx.abs() < 1.0 && state.remaining_dy.abs() < 1.0 {
+                (state.remaining_dx, state.remaining_dy, true)
+            } else {
+                let frac = 1.0 - (-dt / 0.045).exp();
+                let dx = state.remaining_dx * frac;
+                let dy = state.remaining_dy * frac;
+                state.remaining_dx -= dx;
+                state.remaining_dy -= dy;
+                (dx, dy, false)
+            };
+        if dx != 0. || dy != 0. {
+            self.live_input(aero::script::process::InputEvent::Wheel {
+                x: state.x,
+                y: state.y,
+                dx,
+                dy,
+                modifiers: state.modifiers,
+            });
+        }
+        if !done {
+            self.smooth_scroll = Some(state);
+        }
+        !done
     }
 
     fn open_find(&mut self, window: &mut Window) {
@@ -3275,13 +3328,62 @@ mod live_input {
                 let (x, y) = point(this, event.position);
                 let delta = event.delta.pixel_delta(px(40.));
                 let zoom = this.tab().zoom;
-                this.live_input(InputEvent::Wheel {
-                    x,
-                    y,
-                    dx: -f32::from(delta.x) / zoom,
-                    dy: -f32::from(delta.y) / zoom,
-                    modifiers: modifiers(event.modifiers),
-                });
+                let dx = -f32::from(delta.x) / zoom;
+                let dy = -f32::from(delta.y) / zoom;
+                let mods = modifiers(event.modifiers);
+                if matches!(event.delta, gpui::ScrollDelta::Lines(_)) {
+                    let tab_id = this.tab().id;
+                    // Send an immediate first slice so frame-0 responds with zero lag,
+                    // then ease out the remaining delta over subsequent animation frames.
+                    let immediate = 0.25;
+                    let (step_dx, step_dy) = (dx * immediate, dy * immediate);
+                    let (rem_dx, rem_dy) = (dx - step_dx, dy - step_dy);
+                    this.live_input(InputEvent::Wheel {
+                        x,
+                        y,
+                        dx: step_dx,
+                        dy: step_dy,
+                        modifiers: mods,
+                    });
+                    match &mut this.smooth_scroll {
+                        Some(s) if s.tab_id == tab_id => {
+                            // Cancel opposite-direction momentum immediately on reversal.
+                            if s.remaining_dy.signum() != rem_dy.signum() && rem_dy != 0. {
+                                s.remaining_dy = 0.;
+                            }
+                            if s.remaining_dx.signum() != rem_dx.signum() && rem_dx != 0. {
+                                s.remaining_dx = 0.;
+                            }
+                            s.remaining_dx += rem_dx;
+                            s.remaining_dy += rem_dy;
+                            s.x = x;
+                            s.y = y;
+                            s.modifiers = mods;
+                            s.last = std::time::Instant::now();
+                        }
+                        slot => {
+                            *slot = Some(super::SmoothScroll {
+                                tab_id,
+                                x,
+                                y,
+                                remaining_dx: rem_dx,
+                                remaining_dy: rem_dy,
+                                modifiers: mods,
+                                last: std::time::Instant::now(),
+                            });
+                        }
+                    }
+                    cx.notify();
+                } else {
+                    this.smooth_scroll = None;
+                    this.live_input(InputEvent::Wheel {
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        modifiers: mods,
+                    });
+                }
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 let (key, code, text) = dom_key(&event.keystroke);
@@ -3399,7 +3501,11 @@ impl Render for Browser {
         for image in retired {
             let _ = window.drop_image(image);
         }
-        if loading_static {
+        #[cfg(feature = "script")]
+        let animating_scroll = self.step_smooth_scroll();
+        #[cfg(not(feature = "script"))]
+        let animating_scroll = false;
+        if loading_static || animating_scroll {
             window.request_animation_frame();
         }
         let title = if self.tab().title.is_empty() {
@@ -3789,6 +3895,8 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                             suggestion: None,
                             downloads: Vec::new(),
                             scrollbar_drag: None,
+                            #[cfg(feature = "script")]
+                            smooth_scroll: None,
                         };
                         // Only the shown tab loads now; the others when shown.
                         for (index, (location, root)) in start_tabs.into_iter().enumerate() {

@@ -321,6 +321,10 @@ impl Fetcher {
             // Redirects are followed in `execute`, so each hop's cookies
             // are stored and sent.
             .max_redirects(0)
+            // Keep warm TLS/TCP connections per host (like Chrome/Firefox's
+            // 6+ per-origin pool) so concurrent fetches/XHRs avoid repeated handshakes.
+            .max_idle_connections(64)
+            .max_idle_connections_per_host(8)
             // Error pages are documents too: report the status instead of failing.
             .http_status_as_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
