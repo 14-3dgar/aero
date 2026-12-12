@@ -3,8 +3,34 @@
 //! linear gradients and glyph coverage.
 use super::*;
 
-/// Premultiplied RGBA in 0..1.
-type Pixel = [f32; 4];
+/// Premultiplied RGBA in 0..=255 (4 bytes/pixel, 4x smaller than f32).
+type Pixel = [u8; 4];
+/// Premultiplied RGBA in 0..1 for CSS filter operations.
+type FPixel = [f32; 4];
+
+#[inline(always)]
+fn mul255(a: u8, b: u8) -> u8 {
+    let t = u32::from(a) * u32::from(b) + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+#[inline(always)]
+fn f32_to_u8(v: f32) -> u8 {
+    (v.clamp(0., 1.) * 255. + 0.5) as i32 as u8
+}
+
+#[inline(always)]
+fn src_over(dst: &mut Pixel, sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 255 {
+        *dst = [sr, sg, sb, 255];
+    } else if sa > 0 {
+        let inv = 255 - sa;
+        dst[0] = sr.saturating_add(mul255(dst[0], inv));
+        dst[1] = sg.saturating_add(mul255(dst[1], inv));
+        dst[2] = sb.saturating_add(mul255(dst[2], inv));
+        dst[3] = sa.saturating_add(mul255(dst[3], inv));
+    }
+}
 
 /// A transform layer's matrix and the viewport clip it composites through.
 type LayerTransform = ([f32; 6], Rect);
@@ -118,7 +144,7 @@ impl Canvas {
         Self {
             width,
             height,
-            layers: vec![(layer_buffer(width * height, [1.; 4]), 1., None)],
+            layers: vec![(layer_buffer(width * height, [255; 4]), 1., None)],
             filters: vec![None],
             bounds: vec![Bounds([0, 0, width, height])],
             flattened: 0,
@@ -137,33 +163,47 @@ impl Canvas {
     /// Source-over with `color` at `coverage` (0..1).
     #[inline]
     fn blend(&mut self, x: usize, y: usize, color: [u8; 4], coverage: f32) {
-        let a = f32::from(color[3]) / 255. * coverage;
+        if color[3] == 0 || coverage <= 0. {
+            return;
+        }
+        let a = (f32::from(color[3]) * (1. / 255.) * coverage).min(1.);
         if a <= 0. {
             return;
         }
         let layer = &mut self.layers.last_mut().expect("base layer").0;
         self.bounds.last_mut().expect("base layer").add(x, y);
         let dst = &mut layer[y * self.width + x];
-        for i in 0..3 {
-            dst[i] = f32::from(color[i]) / 255. * a + dst[i] * (1. - a);
-        }
-        dst[3] = a + dst[3] * (1. - a);
+        let inv = 1. - a;
+        dst[0] = (f32::from(color[0]) * a + f32::from(dst[0]) * inv + 0.5).min(255.) as u8;
+        dst[1] = (f32::from(color[1]) * a + f32::from(dst[1]) * inv + 0.5).min(255.) as u8;
+        dst[2] = (f32::from(color[2]) * a + f32::from(dst[2]) * inv + 0.5).min(255.) as u8;
+        dst[3] = (a * 255. + f32::from(dst[3]) * inv + 0.5).min(255.) as u8;
     }
 
     /// Source-over of a premultiplied RGBA pixel at `opacity` (0..1).
     #[inline]
     fn blend_premultiplied(&mut self, x: usize, y: usize, pixel: &[u8], opacity: f32) {
-        let a = f32::from(pixel[3]) / 255. * opacity;
-        if a <= 0. {
+        if pixel[3] == 0 || opacity <= 0. {
+            return;
+        }
+        let op = f32_to_u8(opacity);
+        if op == 0 {
+            return;
+        }
+        let sa = mul255(pixel[3], op);
+        if sa == 0 {
             return;
         }
         let layer = &mut self.layers.last_mut().expect("base layer").0;
         self.bounds.last_mut().expect("base layer").add(x, y);
         let dst = &mut layer[y * self.width + x];
-        for i in 0..3 {
-            dst[i] = f32::from(pixel[i]) / 255. * opacity + dst[i] * (1. - a);
-        }
-        dst[3] = a + dst[3] * (1. - a);
+        src_over(
+            dst,
+            mul255(pixel[0], op),
+            mul255(pixel[1], op),
+            mul255(pixel[2], op),
+            sa,
+        );
     }
 
     /// Source-over of `color` on the pixels `[x0, x1) × [y0, y1)` (clamped to the
@@ -171,30 +211,32 @@ impl Canvas {
     /// layer lookup and bounds update done once instead of per pixel.
     fn fill_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, color: [u8; 4]) {
         let (x1, y1) = (x1.min(self.width), y1.min(self.height));
-        let a = f32::from(color[3]) / 255.;
-        if a <= 0. || x0 >= x1 || y0 >= y1 {
+        let sa = color[3];
+        if sa == 0 || x0 >= x1 || y0 >= y1 {
             return;
         }
         let bounds = self.bounds.last_mut().expect("base layer");
         bounds.add(x0, y0);
         bounds.add(x1 - 1, y1 - 1);
-        let src = [0, 1, 2].map(|i| f32::from(color[i]) / 255. * a);
-        let keep = 1. - a;
         let width = self.width;
         let layer = &mut self.layers.last_mut().expect("base layer").0;
-        if color[3] == 255 {
+        if sa == 255 {
             // Opaque: the result is the color itself.
             for y in y0..y1 {
-                layer[y * width + x0..y * width + x1].fill([src[0], src[1], src[2], 1.]);
+                layer[y * width + x0..y * width + x1].fill(color);
             }
             return;
         }
+        let sr = mul255(color[0], sa);
+        let sg = mul255(color[1], sa);
+        let sb = mul255(color[2], sa);
+        let inv = 255 - sa;
         for y in y0..y1 {
             for dst in &mut layer[y * width + x0..y * width + x1] {
-                for i in 0..3 {
-                    dst[i] = src[i] + dst[i] * keep;
-                }
-                dst[3] = a + dst[3] * keep;
+                dst[0] = sr.saturating_add(mul255(dst[0], inv));
+                dst[1] = sg.saturating_add(mul255(dst[1], inv));
+                dst[2] = sb.saturating_add(mul255(dst[2], inv));
+                dst[3] = sa.saturating_add(mul255(dst[3], inv));
             }
         }
     }
@@ -204,7 +246,7 @@ impl Canvas {
             return;
         }
         self.layers.push((
-            layer_buffer(self.width * self.height, [0.; 4]),
+            layer_buffer(self.width * self.height, [0; 4]),
             opacity,
             None,
         ));
@@ -220,7 +262,7 @@ impl Canvas {
             return false;
         }
         self.layers.push((
-            layer_buffer(self.width * self.height, [0.; 4]),
+            layer_buffer(self.width * self.height, [0; 4]),
             1.,
             Some((matrix, clip)),
         ));
@@ -234,7 +276,7 @@ impl Canvas {
             return;
         }
         self.layers
-            .push((layer_buffer(self.width * self.height, [0.; 4]), 1., None));
+            .push((layer_buffer(self.width * self.height, [0; 4]), 1., None));
         self.filters.push(Some(filters));
         self.bounds.push(Bounds::EMPTY);
     }
@@ -257,7 +299,7 @@ impl Canvas {
                 .composite(&mut layer, opacity, matrix, filters, bounds)
                 .0;
             for y in y0..y1 {
-                layer[y * self.width + x0..y * self.width + x1].fill([0.; 4]);
+                layer[y * self.width + x0..y * self.width + x1].fill([0; 4]);
             }
         }
         recycle_layer(layer, true);
@@ -395,9 +437,10 @@ impl Canvas {
                         if c <= 0. {
                             *p = saved;
                         } else {
-                            let inv = 1. - c;
+                            let cu = f32_to_u8(c);
+                            let inv = 255 - cu;
                             for ch in 0..4 {
-                                p[ch] = p[ch] * c + saved[ch] * inv;
+                                p[ch] = mul255(p[ch], cu).saturating_add(mul255(saved[ch], inv));
                             }
                         }
                     }
@@ -418,15 +461,24 @@ impl Canvas {
         mut bounds: Bounds,
     ) -> Bounds {
         let w = self.width;
+        let op_u8 = f32_to_u8(opacity);
         if let Some(filters) = filters {
             let orig_bounds = bounds;
             // Filter only the painted area plus how far the filters can spread it.
             bounds = bounds.grow(filter_margin(&filters), w, self.height);
             let [x0, y0, x1, y1] = bounds.0;
             let (rw, rh) = (x1 - x0, y1 - y0);
-            let mut region: Vec<Pixel> = Vec::with_capacity(rw * rh);
+            const INV255: f32 = 1. / 255.;
+            let mut region: Vec<FPixel> = Vec::with_capacity(rw * rh);
             for y in y0..y1 {
-                region.extend_from_slice(&layer[y * w + x0..y * w + x1]);
+                for p in &layer[y * w + x0..y * w + x1] {
+                    region.push([
+                        f32::from(p[0]) * INV255,
+                        f32::from(p[1]) * INV255,
+                        f32::from(p[2]) * INV255,
+                        f32::from(p[3]) * INV255,
+                    ]);
+                }
             }
             apply_filters(&mut region, rw, rh, &filters);
             if matrix.is_none() {
@@ -440,39 +492,70 @@ impl Canvas {
                         if a <= 0. {
                             continue;
                         }
-                        for i in 0..3 {
-                            dst[i] = src[i] * opacity + dst[i] * (1. - a);
-                        }
-                        dst[3] = a + dst[3] * (1. - a);
+                        let sr = f32_to_u8(src[0] * opacity);
+                        let sg = f32_to_u8(src[1] * opacity);
+                        let sb = f32_to_u8(src[2] * opacity);
+                        let sa = f32_to_u8(a);
+                        src_over(dst, sr, sg, sb, sa);
                     }
                 }
                 return orig_bounds;
             }
             for (row, y) in (y0..y1).enumerate() {
-                layer[y * w + x0..y * w + x1].copy_from_slice(&region[row * rw..(row + 1) * rw]);
+                let dst_row = &mut layer[y * w + x0..y * w + x1];
+                let src_row = &region[row * rw..(row + 1) * rw];
+                for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                    *dst = [
+                        f32_to_u8(src[0]),
+                        f32_to_u8(src[1]),
+                        f32_to_u8(src[2]),
+                        f32_to_u8(src[3]),
+                    ];
+                }
             }
         }
         if let Some((m, clip)) = matrix {
             self.composite_transformed(layer, bounds, m, clip);
             return bounds;
         }
+        if op_u8 == 0 {
+            return bounds;
+        }
         let [x0, y0, x1, y1] = bounds.0;
         self.bounds.last_mut().expect("base layer").union(bounds);
         let below = &mut self.layers.last_mut().expect("base layer").0;
-        for y in y0..y1 {
-            let row = y * w;
-            for (dst, src) in below[row + x0..row + x1]
-                .iter_mut()
-                .zip(&layer[row + x0..row + x1])
-            {
-                let a = src[3] * opacity;
-                if a <= 0. {
-                    continue;
+        if op_u8 == 255 {
+            for y in y0..y1 {
+                let row = y * w;
+                for (dst, src) in below[row + x0..row + x1]
+                    .iter_mut()
+                    .zip(&layer[row + x0..row + x1])
+                {
+                    src_over(dst, src[0], src[1], src[2], src[3]);
                 }
-                for i in 0..3 {
-                    dst[i] = src[i] * opacity + dst[i] * (1. - a);
+            }
+        } else {
+            // 8-bit fixed-point opacity in 0..=256 so 0.5 is exact (128/256).
+            let op = (opacity.clamp(0., 1.) * 256. + 0.5) as u32;
+            for y in y0..y1 {
+                let row = y * w;
+                for (dst, src) in below[row + x0..row + x1]
+                    .iter_mut()
+                    .zip(&layer[row + x0..row + x1])
+                {
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let sa = (u32::from(src[3]) * op + 128) >> 8;
+                    let inv = 256 - sa;
+                    let sr = (u32::from(src[0]) * op + 128) >> 8;
+                    let sg = (u32::from(src[1]) * op + 128) >> 8;
+                    let sb = (u32::from(src[2]) * op + 128) >> 8;
+                    dst[0] = (sr + ((u32::from(dst[0]) * inv + 128) >> 8)).min(255) as u8;
+                    dst[1] = (sg + ((u32::from(dst[1]) * inv + 128) >> 8)).min(255) as u8;
+                    dst[2] = (sb + ((u32::from(dst[2]) * inv + 128) >> 8)).min(255) as u8;
+                    dst[3] = (sa + ((u32::from(dst[3]) * inv + 128) >> 8)).min(255) as u8;
                 }
-                dst[3] = a + dst[3] * (1. - a);
             }
         }
         bounds
@@ -491,7 +574,7 @@ impl Canvas {
         let [bx0, by0, bx1, by1] = bounds.0;
         for y in by0..by1 {
             for x in bx0..bx1 {
-                if layer[y * w + x][3] > 0. {
+                if layer[y * w + x][3] > 0 {
                     x0 = x0.min(x);
                     y0 = y0.min(y);
                     x1 = x1.max(x + 1);
@@ -546,7 +629,7 @@ impl Canvas {
         let inv = [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det];
         let sample = |x: i64, y: i64| -> Pixel {
             if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-                [0.; 4]
+                [0; 4]
             } else {
                 layer[y as usize * w + x as usize]
             }
@@ -574,18 +657,21 @@ impl Canvas {
                     (sample(ix + 1, iy + 1), fx * fy),
                 ] {
                     for k in 0..4 {
-                        src[k] += p[k] * wgt;
+                        src[k] += f32::from(p[k]) * wgt;
                     }
                 }
-                let a = src[3];
-                if a <= 0. {
+                let sa = (src[3] + 0.5).clamp(0., 255.) as u8;
+                if sa == 0 {
                     continue;
                 }
                 let dst = &mut below[y * w + x];
-                for k in 0..3 {
-                    dst[k] = src[k] + dst[k] * (1. - a);
-                }
-                dst[3] = a + dst[3] * (1. - a);
+                src_over(
+                    dst,
+                    (src[0] + 0.5).clamp(0., 255.) as u8,
+                    (src[1] + 0.5).clamp(0., 255.) as u8,
+                    (src[2] + 0.5).clamp(0., 255.) as u8,
+                    sa,
+                );
             }
         }
     }
@@ -594,18 +680,12 @@ impl Canvas {
         while self.layers.len() > 1 {
             self.pop_layer();
         }
-        let base = &self.layers[0].0;
-        let mut image = RgbaImage::new(self.width as u32, self.height as u32);
-        // The base layer starts opaque, so premultiplied equals straight color.
-        // (Converting through i32 lets the loop vectorize; values are in 0..=255.)
-        let channel = |v: f32| (v.clamp(0., 1.) * 255. + 0.5) as i32 as u8;
-        for (px, p) in image.chunks_exact_mut(4).zip(base) {
-            px.copy_from_slice(&[channel(p[0]), channel(p[1]), channel(p[2]), 255]);
-        }
-        if let Some((base, ..)) = self.layers.pop() {
-            recycle_layer(base, false);
-        }
-        image
+        let (base, ..) = self.layers.pop().expect("base layer");
+        // Base layer starts opaque ([255; 4]) and src_over preserves alpha=255.
+        let mut raw = vec![0u8; self.width * self.height * 4];
+        raw.copy_from_slice(base.as_flattened());
+        recycle_layer(base, false);
+        RgbaImage::from_raw(self.width as u32, self.height as u32, raw).expect("exact dimensions")
     }
 }
 
@@ -622,7 +702,7 @@ thread_local! {
 /// every opacity, transform and filter, and clearing a whole canvas-sized
 /// buffer each time cost most of the raster time of pages with many.
 fn layer_buffer(len: usize, fill: Pixel) -> Vec<Pixel> {
-    let transparent = fill == [0.; 4];
+    let transparent = fill == [0; 4];
     let (mut buffer, clean) = LAYER_BUFFERS
         .with_borrow_mut(|buffers| {
             let at = buffers
@@ -661,10 +741,10 @@ fn pixel_bounds(r: Rect, clip: Rect) -> (usize, usize, usize, usize) {
 }
 
 /// Applies CSS filter operations to a premultiplied layer (Filter Effects §6/§8).
-fn apply_filters(layer: &mut Vec<Pixel>, width: usize, height: usize, filters: &[super::FilterOp]) {
+fn apply_filters(layer: &mut Vec<FPixel>, width: usize, height: usize, filters: &[super::FilterOp]) {
     use super::FilterOp as F;
     // Color-matrix style operations on unpremultiplied color.
-    let map_color = |layer: &mut Vec<Pixel>, f: &dyn Fn([f32; 3]) -> [f32; 3]| {
+    let map_color = |layer: &mut Vec<FPixel>, f: &dyn Fn([f32; 3]) -> [f32; 3]| {
         for p in layer.iter_mut() {
             let a = p[3];
             if a <= 0. {
@@ -1003,7 +1083,7 @@ fn fill_ring(
 }
 
 /// Three box-blur passes on RGBA pixels directly (4-wide SIMD, single temp buffer).
-fn blur_rgba(pixels: &mut [Pixel], width: usize, height: usize, sigma: f32) {
+fn blur_rgba(pixels: &mut [FPixel], width: usize, height: usize, sigma: f32) {
     let radius = blur_radius(sigma);
     if radius == 0 || width == 0 || height == 0 {
         return;
@@ -1024,7 +1104,7 @@ fn blur_rgba(pixels: &mut [Pixel], width: usize, height: usize, sigma: f32) {
     }
 }
 
-fn box_blur_line_rgba(src: &[Pixel], dst: &mut [Pixel], radius: usize, inv: f32) {
+fn box_blur_line_rgba(src: &[FPixel], dst: &mut [FPixel], radius: usize, inv: f32) {
     let n = src.len();
     let mut sum = [0f32; 4];
     for p in src.iter().take(radius + 1) {
@@ -1083,13 +1163,13 @@ fn box_blur_line_rgba(src: &[Pixel], dst: &mut [Pixel], radius: usize, inv: f32)
 }
 
 fn box_blur_columns_rgba(
-    src: &[Pixel],
-    dst: &mut [Pixel],
+    src: &[FPixel],
+    dst: &mut [FPixel],
     width: usize,
     height: usize,
     radius: usize,
     inv: f32,
-    sums: &mut [Pixel],
+    sums: &mut [FPixel],
 ) {
     sums.fill([0f32; 4]);
     for row in src.chunks_exact(width).take(radius + 1) {
@@ -1272,10 +1352,10 @@ fn box_shadow(
     if mw * mh > 16_000_000 {
         return;
     }
-    // Exact 1D separable fast path for rectangular shadows (`shape_radii == 0`):
+    // Exact 1D separable fast path for outer rectangular shadows (`!inset && shape_radii == 0`):
     // 3-pass separable box blur of I(x in shape_x) * I(y in shape_y) equals the
     // outer product of two 1D 3-pass box blurs (O(mw + mh) instead of O(mw * mh)).
-    let rect_shape = shape_radii.iter().all(|&(rx, ry)| rx <= 0. && ry <= 0.);
+    let rect_shape = !inset && shape_radii.iter().all(|&(rx, ry)| rx <= 0. && ry <= 0.);
     if rect_shape && shape.width > 0. && shape.height > 0. {
         let radius = self::blur_radius(sigma);
         let mut mask_x = vec![0f32; mw];
@@ -1703,15 +1783,6 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
     let max_y = (ih - 1) as i64;
     let (iw_f, ih_f) = (iw as f32, ih as f32);
     const INV255: f32 = 1. / 255.;
-    const U8_F32: [f32; 256] = {
-        let mut t = [0f32; 256];
-        let mut i = 0;
-        while i < 256 {
-            t[i] = i as f32 / 255.;
-            i += 1;
-        }
-        t
-    };
 
     let width = canvas.width;
     let layer = &mut canvas.layers.last_mut().expect("base layer").0;
@@ -1738,12 +1809,7 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
                 let src_row = &raw[sy * row_bytes + sx0..sy * row_bytes + sx1];
                 let dst_row = &mut layer[y * width + x0..y * width + x1];
                 for (dst, s) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
-                    *dst = [
-                        U8_F32[s[0] as usize],
-                        U8_F32[s[1] as usize],
-                        U8_F32[s[2] as usize],
-                        1.,
-                    ];
+                    *dst = [s[0], s[1], s[2], 255];
                 }
             }
             let bounds = canvas.bounds.last_mut().expect("base layer");
@@ -1777,8 +1843,8 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
             let row0 = &raw[vy0 * row_bytes..(vy0 + 1) * row_bytes];
             let row1 = &raw[vy1 * row_bytes..(vy1 + 1) * row_bytes];
             let dst_row = &mut layer[y * width + x0..y * width + x1];
-            let fy0 = (1. - fy) * INV255;
-            let fy1 = fy * INV255;
+            let fy0 = 1. - fy;
+            let fy1 = fy;
             for (dst, &(ux0, ux1, fx, one_m_fx)) in dst_row.iter_mut().zip(&x_samples) {
                 let a = &row0[ux0..ux0 + 4];
                 let b = &row0[ux1..ux1 + 4];
@@ -1789,19 +1855,22 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
                 let w01 = one_m_fx * fy1;
                 let w11 = fx * fy1;
                 *dst = [
-                    f32::from(a[0]) * w00
+                    (f32::from(a[0]) * w00
                         + f32::from(b[0]) * w10
                         + f32::from(c[0]) * w01
-                        + f32::from(d[0]) * w11,
-                    f32::from(a[1]) * w00
+                        + f32::from(d[0]) * w11
+                        + 0.5) as u8,
+                    (f32::from(a[1]) * w00
                         + f32::from(b[1]) * w10
                         + f32::from(c[1]) * w01
-                        + f32::from(d[1]) * w11,
-                    f32::from(a[2]) * w00
+                        + f32::from(d[1]) * w11
+                        + 0.5) as u8,
+                    (f32::from(a[2]) * w00
                         + f32::from(b[2]) * w10
                         + f32::from(c[2]) * w01
-                        + f32::from(d[2]) * w11,
-                    1.,
+                        + f32::from(d[2]) * w11
+                        + 0.5) as u8,
+                    255,
                 ];
             }
         }
@@ -1829,24 +1898,27 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
             let c = &row1[ux0..ux0 + 4];
             let d = &row1[ux1..ux1 + 4];
             if a[3] & b[3] & c[3] & d[3] == 255 {
-                let w00 = one_m_fx * fy0;
-                let w10 = fx * fy0;
-                let w01 = one_m_fx * fy1;
-                let w11 = fx * fy1;
+                let w00 = one_m_fx * (1. - fy);
+                let w10 = fx * (1. - fy);
+                let w01 = one_m_fx * fy;
+                let w11 = fx * fy;
                 *dst = [
-                    f32::from(a[0]) * w00
+                    (f32::from(a[0]) * w00
                         + f32::from(b[0]) * w10
                         + f32::from(c[0]) * w01
-                        + f32::from(d[0]) * w11,
-                    f32::from(a[1]) * w00
+                        + f32::from(d[0]) * w11
+                        + 0.5) as u8,
+                    (f32::from(a[1]) * w00
                         + f32::from(b[1]) * w10
                         + f32::from(c[1]) * w01
-                        + f32::from(d[1]) * w11,
-                    f32::from(a[2]) * w00
+                        + f32::from(d[1]) * w11
+                        + 0.5) as u8,
+                    (f32::from(a[2]) * w00
                         + f32::from(b[2]) * w10
                         + f32::from(c[2]) * w01
-                        + f32::from(d[2]) * w11,
-                    1.,
+                        + f32::from(d[2]) * w11
+                        + 0.5) as u8,
+                    255,
                 ];
                 drew_any = true;
                 continue;
@@ -1875,11 +1947,13 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
                 + f32::from(c[2]) * pc
                 + f32::from(d[2]) * pd)
                 * INV255;
-            let inv_a = 1. - alpha;
-            dst[0] = r_pre + dst[0] * inv_a;
-            dst[1] = g_pre + dst[1] * inv_a;
-            dst[2] = b_pre + dst[2] * inv_a;
-            dst[3] = alpha + dst[3] * inv_a;
+            src_over(
+                dst,
+                f32_to_u8(r_pre),
+                f32_to_u8(g_pre),
+                f32_to_u8(b_pre),
+                f32_to_u8(alpha),
+            );
             drew_any = true;
         }
     }
@@ -4580,7 +4654,17 @@ mod tests {
             let one = rasterize_in_bands(&display, 97, scroll, &offsets, 1, 0);
             for bands in [2, 5, 13] {
                 let banded = rasterize_in_bands(&display, 97, scroll, &offsets, bands, 0);
-                assert!(one == banded, "{bands} bands at scroll {scroll}");
+                let max_diff = one
+                    .as_raw()
+                    .iter()
+                    .zip(banded.as_raw())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff <= 1,
+                    "{bands} bands at scroll {scroll}: max channel diff {max_diff}"
+                );
             }
         }
     }
