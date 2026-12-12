@@ -1790,6 +1790,12 @@ pub(crate) struct StylePrior {
     base_href: Option<String>,
     sheet_diagnostics: Arc<Vec<String>>,
     had_missing_sheets: bool,
+    /// `media` attributes on document `<link>`/`<style>` elements; if none
+    /// change match result on a viewport resize, the prior stylist can be
+    /// reused with `set_device`.
+    sheet_media: Arc<Vec<String>>,
+    /// True if any sheet contains `@import` (which may carry its own media query).
+    has_import_media: bool,
     /// Holding the sheets keeps their addresses from being reused.
     sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)>,
     /// The tree scope of each sheet, and of each shadow root: the same sheets
@@ -2629,40 +2635,61 @@ pub(crate) fn style_document_kept<'a>(
     let sheet_epoch = doc.sheet_epoch();
     let flat_epoch = doc.flat_epoch();
     let reused_stylist = prior.filter(|prior| {
-        prior.device == device
-            && prior.quirks == quirks
+        prior.quirks == quirks
             && prior.sheet_epoch == sheet_epoch
             && prior.flat_epoch == flat_epoch
             && !prior.had_missing_sheets
+            && (prior.device == device
+                || (!prior.has_import_media
+                    && prior.sheet_media.iter().all(|m| {
+                        aero_style::media_matches(m, &prior.device)
+                            == aero_style::media_matches(m, &device)
+                    })))
     });
-    let (mut stylist, sheet_diagnostics, scopes, base_href, had_missing_sheets) =
-        if let Some(prior) = reused_stylist {
-            if let Some(href) = &prior.base_href {
-                resources.set_base(href);
-            }
-            (
-                prior.stylist.clone(),
-                prior.sheet_diagnostics.clone(),
-                prior.shadow_scopes.clone(),
-                prior.base_href.clone(),
-                false,
-            )
-        } else {
-            let base_href = find_base_href(doc);
-            if let Some(href) = &base_href {
-                resources.set_base(href);
-            }
-            let missing_before = resources.missing_len();
-            let (stylist, sheet_diagnostics, scopes) = author_stylist(doc, device, resources);
-            let had_missing_sheets = resources.missing_len() > missing_before;
-            (
-                stylist,
-                Arc::new(sheet_diagnostics),
-                scopes,
-                base_href,
-                had_missing_sheets,
-            )
-        };
+    let (
+        mut stylist,
+        sheet_diagnostics,
+        scopes,
+        base_href,
+        had_missing_sheets,
+        sheet_media,
+        has_import_media,
+    ) = if let Some(prior) = reused_stylist {
+        if let Some(href) = &prior.base_href {
+            resources.set_base(href);
+        }
+        let mut stylist = prior.stylist.clone();
+        if prior.device != device {
+            stylist.set_device(device);
+        }
+        (
+            stylist,
+            prior.sheet_diagnostics.clone(),
+            prior.shadow_scopes.clone(),
+            prior.base_href.clone(),
+            false,
+            prior.sheet_media.clone(),
+            prior.has_import_media,
+        )
+    } else {
+        let base_href = find_base_href(doc);
+        if let Some(href) = &base_href {
+            resources.set_base(href);
+        }
+        let missing_before = resources.missing_len();
+        let (stylist, sheet_diagnostics, scopes, sheet_media, has_import_media) =
+            author_stylist(doc, device, resources);
+        let had_missing_sheets = resources.missing_len() > missing_before;
+        (
+            stylist,
+            Arc::new(sheet_diagnostics),
+            scopes,
+            base_href,
+            had_missing_sheets,
+            Arc::new(sheet_media),
+            has_import_media,
+        )
+    };
     let sheets: Vec<(Origin, Arc<aero_style::Stylesheet>)> =
         stylist.stylesheets().cloned().collect();
     // `:has()` anchors are followed (`mark_has_changes`), except in
@@ -2761,6 +2788,8 @@ pub(crate) fn style_document_kept<'a>(
             base_href,
             sheet_diagnostics: sheet_diagnostics.clone(),
             had_missing_sheets,
+            sheet_media,
+            has_import_media,
             sheets,
             sheet_scopes,
             shadow_scopes: scopes.clone(),
@@ -2811,14 +2840,19 @@ fn author_stylist(
     doc: &Document,
     device: Device,
     resources: &mut Subresources<'_>,
-) -> (Stylist, Vec<String>, ShadowScopes) {
+) -> (Stylist, Vec<String>, ShadowScopes, Vec<String>, bool) {
     let mut stylist = Stylist::new(device);
     stylist.quirks_mode = doc.quirks == html5ever::interface::QuirksMode::Quirks;
     if stylist.quirks_mode {
         stylist.add_stylesheet(Origin::UserAgent, aero_style::ua_quirks_stylesheet());
     }
     let mut sheet_diagnostics = Vec::new();
-    let loaded: Vec<LoadedSheet> = collect_stylesheets(doc)
+    let collected = collect_stylesheets(doc);
+    let sheet_media: Vec<String> = collected
+        .iter()
+        .filter_map(|(_, media)| media.clone())
+        .collect();
+    let loaded: Vec<LoadedSheet> = collected
         .into_iter()
         .enumerate()
         .filter(|(_, (_, media))| {
@@ -2829,13 +2863,20 @@ fn author_stylist(
         .filter_map(|(i, (source, _))| load_source(source, i, resources, &mut sheet_diagnostics))
         .collect();
     parse_sheets_ahead(&loaded, resources);
+    let mut has_import_media = false;
     for sheet in loaded {
+        if sheet.0.contains("@import") {
+            has_import_media = true;
+        }
         add_loaded(&mut stylist, sheet, resources, &mut sheet_diagnostics);
     }
     // Constructed sheets in `document.adoptedStyleSheets` follow the
     // document's own sheets.
     #[cfg(feature = "script")]
     for (i, css) in doc.adopted_sheets(doc.root).iter().enumerate() {
+        if css.contains("@import") {
+            has_import_media = true;
+        }
         add_sheet(
             &mut stylist,
             css,
@@ -2847,7 +2888,13 @@ fn author_stylist(
         );
     }
     let scopes = shadow_scopes(doc, &mut stylist, resources, &mut sheet_diagnostics);
-    (stylist, sheet_diagnostics, scopes)
+    (
+        stylist,
+        sheet_diagnostics,
+        scopes,
+        sheet_media,
+        has_import_media,
+    )
 }
 
 /// Connected shadow roots in a deterministic shadow-including tree order.
@@ -3356,7 +3403,7 @@ mod tests {
         doc.interaction.hover = doc.node(doc.get_element_by_id("b7").unwrap()).first_child;
         doc.interaction.focus = doc.get_element_by_id("b9");
         let root = document_element(&doc).unwrap();
-        let (mut stylist, _, scopes) =
+        let (mut stylist, _, scopes, _, _) =
             author_stylist(&doc, Device::default(), &mut Subresources::none());
         let expected = stylist.style_tree(root, presentational_hints);
         assert!(expected.styles.len() > PARALLEL_STYLE_MIN_ELEMENTS);

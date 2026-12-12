@@ -101,6 +101,12 @@ struct Tab {
     /// Whether the "not responding" banner is shown.
     hung: bool,
     image: Option<Arc<RenderImage>>,
+    /// Logical size (window pixels) of `image`, so resizing never stretches a
+    /// stale frame before the newly laid-out frame arrives.
+    image_size: (f32, f32),
+    /// Edge background color (0xRRGGBB) sampled from `image` to pad newly
+    /// exposed area while growing the window without flashing white on dark pages.
+    image_bg: u32,
     /// Whether `image` was part of a rendered window frame (so GPUI may
     /// hold a texture of it).
     image_shown: bool,
@@ -265,6 +271,8 @@ impl TabFactory {
             failure: None,
             hung: false,
             image: None,
+            image_size: (viewport.0 as f32, viewport.1 as f32),
+            image_bg: 0xffffff,
             image_shown: false,
             retired: Vec::new(),
             status: String::new(),
@@ -824,7 +832,7 @@ impl Tab {
                 unreachable!()
             };
             live.page.open_streaming(self.epoch, source, fetch, self.viewport);
-        } else if live.size != Some(self.viewport) {
+        } else if present && live.size != Some(self.viewport) {
             live.size = Some(self.viewport);
             live.page.resize(self.viewport.0, self.viewport.1);
         }
@@ -832,7 +840,7 @@ impl Tab {
             unreachable!()
         };
         let scale = self.zoom * self.screen_scale;
-        if live.scale != scale {
+        if present && live.scale != scale {
             live.scale = scale;
             live.page.set_scale(scale);
         }
@@ -877,6 +885,15 @@ impl Tab {
             && let Some(frame) = live.page.take_frame()
             && frame.epoch == self.epoch
         {
+            let bg = frame
+                .pixels
+                .chunks_exact(4)
+                .next_back()
+                .map_or(0xffffff, |px| {
+                    ((px[2] as u32) << 16) | ((px[1] as u32) << 8) | (px[0] as u32)
+                });
+            let logical_w = frame.width as f32 / self.screen_scale.max(0.25);
+            let logical_h = frame.height as f32 / self.screen_scale.max(0.25);
             if let Some(buffer) =
                 image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
             {
@@ -898,6 +915,8 @@ impl Tab {
                 self.image = Some(Arc::new(RenderImage::new(smallvec::smallvec![
                     image::Frame::new(buffer)
                 ])));
+                self.image_size = (logical_w, logical_h);
+                self.image_bg = bg;
                 self.presented = (frame.scroll_y, frame.content_height);
                 self.status.clear();
                 self.metrics = format!(
@@ -1044,6 +1063,7 @@ impl Tab {
                             this.presented = (scroll, page.content_height);
                             this.retire_image();
                             this.image = Some(image);
+                            this.image_size = (key.1 as f32, key.2 as f32);
                         }
                     }
                     Err(error) => {
@@ -2827,13 +2847,14 @@ impl Browser {
             .w_full()
             .flex_1()
             .overflow_hidden()
-            .bg(rgb(0xffffff))
+            .bg(rgb(tab.image_bg))
             .relative()
             .cursor(tab.cursor())
             .children(tab.image.as_ref().map(|image| {
                 img(image.clone())
-                    .w(px(tab.surface.0 as f32))
-                    .h(px(tab.surface.1 as f32))
+                    .w(px(tab.image_size.0))
+                    .h(px(tab.image_size.1))
+                    .flex_shrink_0()
             }))
             .children(tab.scroll_thumb())
             .children(tab.status_bubble())

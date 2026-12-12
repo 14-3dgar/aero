@@ -866,6 +866,28 @@ pub static STYLE_STATS_ON: std::sync::atomic::AtomicBool =
 
 /// The rules of a sheet set flattened and indexed for one device and quirks mode.
 /// Immutable once built and shared: re-renders with the same sheets reuse it.
+fn rules_media_changed(rules: &[crate::stylesheet::CssRule], old: &Device, new: &Device) -> bool {
+    for rule in rules {
+        match rule {
+            crate::stylesheet::CssRule::Style(_) => {}
+            crate::stylesheet::CssRule::Media { query, rules } => {
+                let was = query.matches(old);
+                let now = query.matches(new);
+                if was != now || (now && rules_media_changed(rules, old, new)) {
+                    return true;
+                }
+            }
+            crate::stylesheet::CssRule::Supports { rules }
+            | crate::stylesheet::CssRule::Container { rules, .. } => {
+                if rules_media_changed(rules, old, new) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct RuleData {
     /// `@keyframes` by tree scope (tree-scoped names, CSS Scoping 1 §3.5), then by
@@ -1038,8 +1060,14 @@ impl Stylist {
 
     pub fn set_device(&mut self, device: Device) {
         if device != self.device {
+            let media_changed = self
+                .sheets
+                .iter()
+                .any(|(_, sheet)| rules_media_changed(&sheet.rules, &self.device, &device));
             self.device = device;
-            self.dirty = true;
+            if media_changed {
+                self.dirty = true;
+            }
         }
     }
 
