@@ -151,7 +151,7 @@ pub(super) struct Snapshot {
     /// The layout's items (without box metrics), whose kept groups are
     /// expanded into `flat` when painting or hit testing first needs them.
     display_list: crate::render::DisplayList,
-    flat: std::sync::OnceLock<crate::render::DisplayList>,
+    flat: std::sync::OnceLock<std::sync::Arc<crate::render::DisplayList>>,
     /// Layout results for the next snapshot of the same document, which
     /// replays the subtrees that did not change.
     kept: Option<protocol::KeptLayout>,
@@ -727,8 +727,26 @@ impl Snapshot {
     /// The paint items of the document, for compositing into its embedder
     /// (`document` is the snapshot's, unchanged since).
     pub fn display_list(&self, document: &Document) -> &crate::render::DisplayList {
-        self.flat
-            .get_or_init(|| crate::render::flatten_kept_list(document, &self.display_list))
+        self.flat.get_or_init(|| {
+            std::sync::Arc::new(crate::render::flatten_kept_list(
+                document,
+                &self.display_list,
+            ))
+        })
+    }
+
+    /// Shared handle to the flattened display list (zero-copy when no
+    /// selection/find/iframe/scrollbar mutations are needed).
+    pub fn display_list_arc(
+        &self,
+        document: &Document,
+    ) -> std::sync::Arc<crate::render::DisplayList> {
+        std::sync::Arc::clone(self.flat.get_or_init(|| {
+            std::sync::Arc::new(crate::render::flatten_kept_list(
+                document,
+                &self.display_list,
+            ))
+        }))
     }
 
     /// The topmost node hit at viewport point (`x`, `y`), as `node_at`

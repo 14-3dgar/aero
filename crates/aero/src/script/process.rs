@@ -561,7 +561,7 @@ struct RasterJob {
     frame_id: u64,
     /// The list, offsets and viewport as rasterized: already multiplied by
     /// `scale`.
-    list: crate::render::DisplayList,
+    list: std::sync::Arc<crate::render::DisplayList>,
     offsets: crate::render::ScrollOffsets,
     viewport: super::ScriptViewport,
     scale: f32,
@@ -582,12 +582,12 @@ fn fitting_scale(viewport: super::ScriptViewport, width: u32, scale: f32) -> f32
 
 /// `list`, `offsets` and `viewport` multiplied by `scale` for rasterizing.
 fn scale_frame(
-    list: crate::render::DisplayList,
+    list: std::sync::Arc<crate::render::DisplayList>,
     offsets: crate::render::ScrollOffsets,
     viewport: super::ScriptViewport,
     scale: f32,
 ) -> (
-    crate::render::DisplayList,
+    std::sync::Arc<crate::render::DisplayList>,
     crate::render::ScrollOffsets,
     super::ScriptViewport,
 ) {
@@ -603,7 +603,7 @@ fn scale_frame(
         height: (viewport.height as f32 * scale).round() as u32,
         scroll_y: viewport.scroll_y * scale,
     };
-    (list.scaled(scale), offsets, viewport)
+    (std::sync::Arc::new(list.scaled(scale)), offsets, viewport)
 }
 
 /// How often the raster thread looks for new video pictures while one plays.
@@ -774,13 +774,14 @@ fn raster_job(
                     )
                 };
                 scroll_ok
-                    && crate::render::rerasterize_diff(
-                        &old.list,
-                        &job.list,
-                        image,
-                        job.viewport.scroll_y,
-                        &job.offsets,
-                    )
+                    && (std::sync::Arc::ptr_eq(&old.list, &job.list)
+                        || crate::render::rerasterize_diff(
+                            &old.list,
+                            &job.list,
+                            image,
+                            job.viewport.scroll_y,
+                            &job.offsets,
+                        ))
             } else {
                 false
             };
@@ -813,9 +814,13 @@ fn raster_job(
             job.layout_us = 0;
             let (height, scroll) = (job.viewport.height, job.viewport.scroll_y);
             let mut changed = vec![false; job.list.images.len()];
+            if std::sync::Arc::get_mut(&mut job.list).is_none() {
+                job.list = std::sync::Arc::new(job.list.paint_copy());
+            }
+            let list = std::sync::Arc::get_mut(&mut job.list).expect("unique list");
             for (index, picture) in newer {
                 changed[index] = true;
-                job.list.images[index] = picture;
+                list.images[index] = picture;
             }
             if !crate::render::rerasterize_images(
                 &job.list,
@@ -852,9 +857,13 @@ fn raster_job(
                 Vec::new()
             } else {
                 let mut c = vec![false; job.list.images.len()];
+                if std::sync::Arc::get_mut(&mut job.list).is_none() {
+                    job.list = std::sync::Arc::new(job.list.paint_copy());
+                }
+                let list = std::sync::Arc::get_mut(&mut job.list).expect("unique list");
                 for (index, picture) in newer {
                     c[index] = true;
-                    job.list.images[index] = picture;
+                    list.images[index] = picture;
                 }
                 c
             };

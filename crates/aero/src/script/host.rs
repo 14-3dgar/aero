@@ -527,7 +527,7 @@ pub(super) fn compose_frames(list: &mut crate::render::DisplayList) {
 /// Uses (and refreshes) the observation snapshots, so a paint after script
 /// layout reads replays their layout and the next read reuses the paint's.
 pub(super) fn paint() -> anyhow::Result<(
-    crate::render::DisplayList,
+    std::sync::Arc<crate::render::DisplayList>,
     crate::render::ScrollOffsets,
     Vec<String>,
 )> {
@@ -541,10 +541,18 @@ pub(super) fn paint() -> anyhow::Result<(
         };
         let (offsets, mut missing) = agent.observe(0, |document, snapshot| {
             let offsets = &document.scroll_offsets;
-            list.add_scrollbars(|node| {
-                let offset = offsets.get(&node).copied().unwrap_or_default();
-                snapshot.scrollbar_thumbs(document, node, viewport, offset)
-            });
+            let has_scroll_containers = list
+                .items
+                .iter()
+                .any(|item| matches!(item, crate::render::DisplayItem::PushScroll { .. }));
+            if has_scroll_containers {
+                let mut owned = list.paint_copy();
+                owned.add_scrollbars(|node| {
+                    let offset = offsets.get(&node).copied().unwrap_or_default();
+                    snapshot.scrollbar_thumbs(document, node, viewport, offset)
+                });
+                list = std::sync::Arc::new(owned);
+            }
             (offsets.clone(), snapshot.missing().to_vec())
         })?;
         {
@@ -1284,7 +1292,11 @@ impl Agent {
     }
     /// The paint items of realm `realm`'s document with its own browsing
     /// contexts composited in (nesting is bounded).
-    fn frame_paint(&mut self, realm: usize, depth: usize) -> Option<crate::render::DisplayList> {
+    fn frame_paint(
+        &mut self,
+        realm: usize,
+        depth: usize,
+    ) -> Option<std::sync::Arc<crate::render::DisplayList>> {
         // `AERO_PAINT_TIMINGS=1`: per-realm layout and display-list copy times.
         static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let timing = *TIMING.get_or_init(|| std::env::var_os("AERO_PAINT_TIMINGS").is_some());
@@ -1293,13 +1305,13 @@ impl Agent {
         if self.render_blocked(realm) {
             // Nothing of the document shows until its stylesheets are in.
             let width = self.entry(realm).ok()?.view.borrow().inputs.width;
-            return Some(crate::render::DisplayList {
+            return Some(std::sync::Arc::new(crate::render::DisplayList {
                 items: Vec::new(),
                 boxes: Vec::new(),
                 content_height: 0.,
                 width,
                 images: Vec::new(),
-            });
+            }));
         }
         let start = std::time::Instant::now();
         self.observe_for_paint(realm, |_, _| ()).ok()?;
@@ -1309,8 +1321,11 @@ impl Agent {
             .filter(|(owner, _)| *owner == realm)
             .map(|(_, range)| range);
         let find = self.find.clone().filter(|_| realm == 0);
-        let mut list = self
+        let list = self
             .observe_for_paint(realm, |document, snapshot| {
+                if selection.is_none() && find.is_none() {
+                    return snapshot.display_list_arc(document);
+                }
                 let mut list = snapshot.display_list(document).paint_copy();
                 if let Some(range) = selection {
                     crate::render::selection::highlight(&mut list, document, range);
@@ -1318,7 +1333,7 @@ impl Agent {
                 if let Some((query, active)) = find.as_ref() {
                     crate::render::selection::highlight_found(&mut list, document, query, *active);
                 }
-                list
+                std::sync::Arc::new(list)
             })
             .ok()?;
         if timing {
@@ -1330,40 +1345,45 @@ impl Agent {
             );
         }
         if depth < 8 {
-            for (frame, child) in self.child_frames(realm) {
-                let content = self
-                    .observe(realm, |_, snapshot| snapshot.content_box(frame))
-                    .ok()
-                    .flatten();
-                let Some(content) = content else {
-                    continue;
-                };
-                // The frame's document lays out in the iframe's content box
-                // as it now is (CSS or script may have resized it since the
-                // document was created).
-                if content.width > 0.
-                    && content.height > 0.
-                    && let Ok(entry) = self.entry(child)
-                {
-                    let mut view = entry.view.borrow_mut();
-                    let current = view.inputs.viewport();
-                    let width = (content.width.round() as u32).clamp(64, 4096);
-                    let height = (content.height.round() as u32).clamp(1, 4096);
-                    if (width, height) != (current.width, current.height)
-                        && view
-                            .viewport(super::ScriptViewport {
-                                width,
-                                height,
-                                scroll_y: current.scroll_y,
-                            })
-                            .is_ok()
+            let children = self.child_frames(realm);
+            if !children.is_empty() {
+                let mut owned = list.paint_copy();
+                for (frame, child) in children {
+                    let content = self
+                        .observe(realm, |_, snapshot| snapshot.content_box(frame))
+                        .ok()
+                        .flatten();
+                    let Some(content) = content else {
+                        continue;
+                    };
+                    // The frame's document lays out in the iframe's content box
+                    // as it now is (CSS or script may have resized it since the
+                    // document was created).
+                    if content.width > 0.
+                        && content.height > 0.
+                        && let Ok(entry) = self.entry(child)
                     {
-                        note_resized(child);
+                        let mut view = entry.view.borrow_mut();
+                        let current = view.inputs.viewport();
+                        let width = (content.width.round() as u32).clamp(64, 4096);
+                        let height = (content.height.round() as u32).clamp(1, 4096);
+                        if (width, height) != (current.width, current.height)
+                            && view
+                                .viewport(super::ScriptViewport {
+                                    width,
+                                    height,
+                                    scroll_y: current.scroll_y,
+                                })
+                                .is_ok()
+                        {
+                            note_resized(child);
+                        }
+                    }
+                    if let Some(painted) = self.frame_paint(child, depth + 1) {
+                        owned.embed(frame, &painted, content);
                     }
                 }
-                if let Some(painted) = self.frame_paint(child, depth + 1) {
-                    list.embed(frame, &painted, content);
-                }
+                return Some(std::sync::Arc::new(owned));
             }
         }
         Some(list)
