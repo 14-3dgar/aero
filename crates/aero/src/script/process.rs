@@ -21,6 +21,7 @@ pub struct Request {
 #[derive(Serialize, Deserialize)]
 pub enum Command {
     Open {
+        #[serde(with = "crate::protocol::base64_vec")]
         html: Vec<u8>,
         budget_ms: u64,
         url: Option<String>,
@@ -29,11 +30,13 @@ pub enum Command {
         view: Option<super::ScriptView>,
     },
     OpenConcurrent {
+        #[serde(with = "crate::protocol::base64_vec")]
         html: Vec<u8>,
         budget_ms: u64,
         view: super::ScriptView,
     },
     OpenProgressive {
+        #[serde(with = "crate::protocol::base64_vec")]
         html: Vec<u8>,
         budget_ms: u64,
         view: super::ScriptView,
@@ -47,6 +50,7 @@ pub enum Command {
     },
     /// Appends HTML bytes to a streaming document parser.
     FeedHtml {
+        #[serde(with = "crate::protocol::base64_vec")]
         chunk: Vec<u8>,
         eof: bool,
     },

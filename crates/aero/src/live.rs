@@ -482,18 +482,14 @@ impl LivePage {
 impl Drop for LivePage {
     fn drop(&mut self) {
         // Disconnecting the channel ends the driver, which closes its renderer.
+        // Do not sleep on the UI thread waiting for the driver thread to exit:
+        // detaching avoids up to 1s stalls when closing tabs.
         self.end_busy_renderer(Duration::ZERO);
         self.commands.take();
-        // The driver may be waiting on the network for the document; do not
-        // hold the window for it (the thread ends on its own afterwards).
-        if let Some(thread) = self.thread.take() {
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while !thread.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if thread.is_finished() {
-                let _ = thread.join();
-            }
+        if let Some(thread) = self.thread.take()
+            && thread.is_finished()
+        {
+            let _ = thread.join();
         }
     }
 }

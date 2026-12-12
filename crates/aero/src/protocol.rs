@@ -15,6 +15,7 @@ pub const MAX_MESSAGE: usize = 96 * 1024 * 1024;
 pub struct RenderRequest {
     pub version: u32,
     pub request_id: u64,
+    #[serde(with = "base64_vec")]
     pub html: Vec<u8>,
     pub width: u32,
     pub height: u32,

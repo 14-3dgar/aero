@@ -580,15 +580,30 @@ impl Drop for Inner {
 pub struct NavigationLoader(Arc<Inner>);
 impl NavigationLoader {
     pub fn http(fetcher: Arc<crate::net::Fetcher>) -> Self {
-        Self::new(move |url| {
-            let request = crate::net::HttpRequest::decode(url);
-            LoadedDocument::from_response_with_fetcher(
-                fetcher.navigate(url, request.as_ref())?,
-                Some(Arc::clone(&fetcher)),
-            )
-        })
+        Self::http_with_wake(fetcher, Arc::new(|| {}))
+    }
+    pub fn http_with_wake(
+        fetcher: Arc<crate::net::Fetcher>,
+        on_ready: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self::new_with_wake(
+            move |url| {
+                let request = crate::net::HttpRequest::decode(url);
+                LoadedDocument::from_response_with_fetcher(
+                    fetcher.navigate(url, request.as_ref())?,
+                    Some(Arc::clone(&fetcher)),
+                )
+            },
+            on_ready,
+        )
     }
     pub fn new(fetch: impl Fn(&str) -> Result<LoadedDocument> + Send + Sync + 'static) -> Self {
+        Self::new_with_wake(fetch, Arc::new(|| {}))
+    }
+    fn new_with_wake(
+        fetch: impl Fn(&str) -> Result<LoadedDocument> + Send + Sync + 'static,
+        on_ready: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let fetch: Arc<Fetch> = Arc::new(fetch);
         let queue = Arc::new(Queue {
             state: Mutex::new(QueueState {
@@ -603,6 +618,7 @@ impl NavigationLoader {
         for _ in 0..WORKERS {
             let queue = Arc::clone(&queue);
             let fetch = Arc::clone(&fetch);
+            let on_ready = Arc::clone(&on_ready);
             workers.push(thread::spawn(move || {
                 loop {
                     let job = {
@@ -628,6 +644,7 @@ impl NavigationLoader {
                                 Ok(document)
                             });
                     job.load.publish(result);
+                    on_ready();
                 }
             }));
         }

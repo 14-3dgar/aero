@@ -260,7 +260,10 @@ impl TabFactory {
             fetcher: Arc::clone(&self.fetcher),
             storage: Arc::clone(&self.storage),
             dialogs: self.dialogs.clone(),
-            navigation: aero::navigation::NavigationLoader::http(Arc::clone(&self.fetcher)),
+            navigation: aero::navigation::NavigationLoader::http_with_wake(
+                Arc::clone(&self.fetcher),
+                Arc::clone(&self.wake),
+            ),
             document: None,
             epoch: 0,
             viewport,
@@ -317,9 +320,6 @@ struct Browser {
     shown_dialog: Option<u64>,
     dialog_edit: address::LineEdit,
     dialog_focus: FocusHandle,
-    /// Whether a timer will drive the tabs again (a navigation waits for
-    /// its response).
-    polling: bool,
     /// The shown select list: (tab id, its `popups` count) when it opened,
     /// the highlighted entry, and its focus.
     shown_popup: Option<(u64, u64)>,
@@ -329,6 +329,8 @@ struct Browser {
     zooms: std::collections::HashMap<String, f32>,
     /// The session as last saved.
     saved_session: session::Session,
+    /// Last window title passed to `window.set_window_title` (avoids per-frame IPC).
+    window_title: String,
     /// Pages visited in this profile (address bar suggestions).
     history: history::History,
     bookmarks: bookmarks::Bookmarks,
@@ -1377,21 +1379,6 @@ impl Browser {
             requests.extend(asked.into_iter().map(|request| (tab.id, request)));
         }
         self.record_history();
-        // Nothing wakes the window when a response arrives: look again soon.
-        if !self.polling && self.tabs.iter().any(Tab::awaiting_response) {
-            self.polling = true;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(30))
-                    .await;
-                let _ = this.update(cx, |this: &mut Browser, cx| {
-                    this.polling = false;
-                    this.drive_tabs(cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
         for (id, request) in requests {
             match request {
                 TabRequest::Copy(text) => {
@@ -3294,7 +3281,10 @@ impl Render for Browser {
         } else {
             format!("{} — Aero", self.tab().title)
         };
-        window.set_window_title(&title);
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
         if self.address.is_some() && !self.address_focus.is_focused(window) {
             self.address = None;
             self.suggestions.clear();
@@ -3353,7 +3343,12 @@ impl Render for Browser {
             .children(dialog);
         let session = self.session();
         if session != self.saved_session {
-            session.save();
+            let to_save = session.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    to_save.save();
+                })
+                .detach();
             self.saved_session = session;
         }
         let address = self.address_bar(window, cx);
@@ -3652,8 +3647,8 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                             address: None,
                             find: None,
                             find_focus: cx.focus_handle(),
-                            polling: false,
                             saved_session: session::Session::default(),
+                            window_title: String::new(),
                             zooms: std::collections::HashMap::new(),
                             shown_popup: None,
                             popup_highlight: 0,
