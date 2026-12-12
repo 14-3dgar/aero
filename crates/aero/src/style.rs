@@ -2667,7 +2667,8 @@ pub(crate) fn style_document_kept<'a>(
         stylist.stylesheets().cloned().collect();
     // `:has()` anchors are followed (`mark_has_changes`), except in
     // `::slotted()` and `:host()`: there a change may restyle anything.
-    let keep = keep && (!stylist.uses_has() || stylist.has_anchors().is_some());
+    let can_reuse = !stylist.uses_has() || stylist.has_anchors().is_some();
+    let keep = keep && can_reuse;
     let sheet_scopes = stylist.sheet_scopes().to_vec();
     let compatible_sheets = reused_stylist.is_some();
     let compatible = if compatible_sheets {
@@ -2681,7 +2682,7 @@ pub(crate) fn style_document_kept<'a>(
         && let Some(prior) = prior
     {
         eprintln!(
-            "prior: keep {keep} device {} quirks {} interaction {} epoch {} sheets {}",
+            "prior: can_reuse {can_reuse} keep {keep} device {} quirks {} interaction {} epoch {} sheets {}",
             prior.device == device,
             prior.quirks == quirks,
             prior.interaction == doc.interaction,
@@ -2690,7 +2691,8 @@ pub(crate) fn style_document_kept<'a>(
         );
     }
     let prior = prior.filter(|prior| {
-        keep && prior.device == device
+        can_reuse
+            && prior.device == device
             && prior.quirks == quirks
             && doc.flat_epoch() <= prior.version
             && compatible.is_some()

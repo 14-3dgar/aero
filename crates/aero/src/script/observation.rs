@@ -273,6 +273,7 @@ impl ObservationCache {
         if self.key != Some(key) && self.styles.as_ref().is_some_and(|(k, _)| *k == key) {
             self.mixed = true;
         }
+        let for_paint = for_paint || self.snapshot.as_ref().is_some_and(|s| s.for_paint);
         self.snapshot(document, view, key, for_paint)?;
         self.layout_read = true;
         Ok(self.snapshot.as_ref().expect("matching observation"))
@@ -326,14 +327,17 @@ impl ObservationCache {
             &inputs.resources,
             previous,
         )?;
-        let style = styled.as_ref().and_then(|styled| {
+        let cursor = match styled.as_ref().and_then(|styled| {
             let elem = crate::style::DomElement::new(document, node)?;
             styled.style_for(elem)
-        });
-        Ok(match style {
+        }) {
             Some(style) => super::computed_style::value(style, None, LonghandId::Cursor),
             None => String::new(),
-        })
+        };
+        if let Some(table) = styled.and_then(|styled| styled.table) {
+            self.styles = Some((key, CachedStyles::Table(table)));
+        }
+        Ok(cursor)
     }
 
     fn snapshot(
