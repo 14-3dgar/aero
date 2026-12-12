@@ -187,6 +187,8 @@ pub struct ComputedStyle {
     pub border_spacing: (f32, f32),
     pub caption_side: CaptionSide,
     pub table_layout: TableLayout,
+    pub appearance: Appearance,
+    pub dominant_baseline: DominantBaseline,
     /// Corner radii (horizontal, vertical) in TL, TR, BR, BL order.
     pub border_radius: [(ComputedLengthPercentage, ComputedLengthPercentage); 4],
     pub box_shadow: Arc<[ComputedShadow]>,
@@ -417,6 +419,8 @@ impl ComputedStyle {
             border_spacing: (0.0, 0.0),
             caption_side: CaptionSide::Top,
             table_layout: TableLayout::Auto,
+            appearance: Appearance::Auto,
+            dominant_baseline: DominantBaseline::Auto,
             border_radius: [(
                 ComputedLengthPercentage::Px(0.0),
                 ComputedLengthPercentage::Px(0.0),
@@ -790,6 +794,8 @@ impl ComputedStyle {
             ),
             L::CaptionSide => self.caption_side.as_str().into(),
             L::TableLayout => self.table_layout.as_str().into(),
+            L::Appearance => self.appearance.as_str().into(),
+            L::DominantBaseline => self.dominant_baseline.as_str().into(),
             L::BorderTopLeftRadius
             | L::BorderTopRightRadius
             | L::BorderBottomRightRadius
@@ -1271,6 +1277,8 @@ fn copy_property(style: &mut ComputedStyle, from: &ComputedStyle, id: LonghandId
         L::BorderSpacing => style.border_spacing = from.border_spacing,
         L::CaptionSide => style.caption_side = from.caption_side,
         L::TableLayout => style.table_layout = from.table_layout,
+        L::Appearance => style.appearance = from.appearance,
+        L::DominantBaseline => style.dominant_baseline = from.dominant_baseline,
         L::BorderTopLeftRadius
         | L::BorderTopRightRadius
         | L::BorderBottomRightRadius
@@ -1462,6 +1470,8 @@ fn apply_value(
         }
         (L::CaptionSide, Value::CaptionSide(v)) => style.caption_side = *v,
         (L::TableLayout, Value::TableLayout(v)) => style.table_layout = *v,
+        (L::Appearance, Value::Appearance(v)) => style.appearance = *v,
+        (L::DominantBaseline, Value::DominantBaseline(v)) => style.dominant_baseline = *v,
         (
             L::BorderTopLeftRadius
             | L::BorderTopRightRadius

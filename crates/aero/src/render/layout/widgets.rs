@@ -148,10 +148,15 @@ impl<'a> Layout<'a> {
                 // script render.
                 Some(match kind {
                     InputType::Hidden | InputType::Image => return None,
-                    InputType::Checkbox | InputType::Radio => Widget::Check {
-                        checked: self.doc.checkedness(e.id),
-                        radio: kind == InputType::Radio,
-                    },
+                    InputType::Checkbox | InputType::Radio => {
+                        if self.style(e).appearance == aero_style::Appearance::None {
+                            return None;
+                        }
+                        Widget::Check {
+                            checked: self.doc.checkedness(e.id),
+                            radio: kind == InputType::Radio,
+                        }
+                    }
                     InputType::Submit => {
                         Widget::Button(attr("value").unwrap_or_else(|| "Submit".into()))
                     }

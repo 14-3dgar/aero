@@ -492,6 +492,20 @@ fn is_block_level(d: Display) -> bool {
     !d.is_inline_level() && !matches!(d, Display::None | Display::Contents)
 }
 
+fn is_table_internal(d: Display) -> bool {
+    matches!(
+        d,
+        Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableRow
+            | Display::TableCell
+            | Display::TableColumn
+            | Display::TableColumnGroup
+            | Display::TableCaption
+    )
+}
+
 fn is_out_of_flow(s: &ComputedStyle) -> bool {
     s.float != Float::None || matches!(s.position, Position::Absolute | Position::Fixed)
 }
@@ -844,23 +858,23 @@ impl<'a> Layout<'a> {
         }
         let mut children = Vec::new();
         let mut run: Vec<Flow<'a>> = Vec::new();
-        let meaningful = |run: &[Flow<'a>]| {
-            run.iter().any(|&n| match n {
-                Flow::Text(id) => match &self.doc.node(id).kind {
-                    NodeKind::Text(t) => {
-                        !is_collapsible_space(t)
-                            || self.text_style(id).is_some_and(|s| {
-                                matches!(
-                                    s.white_space,
-                                    WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
-                                )
-                            })
-                    }
-                    _ => false,
-                },
+        let mut table_run: Vec<Flow<'a>> = Vec::new();
+        let is_ignorable_ws = |n: Flow<'a>| match n {
+            Flow::Text(id) => match &self.doc.node(id).kind {
+                NodeKind::Text(t) => {
+                    is_collapsible_space(t)
+                        && self.text_style(id).is_none_or(|s| {
+                            !matches!(
+                                s.white_space,
+                                WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
+                            )
+                        })
+                }
                 _ => true,
-            })
+            },
+            _ => false,
         };
+        let meaningful = |run: &[Flow<'a>]| run.iter().any(|&n| !is_ignorable_ws(n));
         let flush_run = |run: &mut Vec<Flow<'a>>, children: &mut Vec<Child<'a>>| {
             if meaningful(run) {
                 children.push(Child::Inline(std::mem::take(run)));
@@ -868,8 +882,23 @@ impl<'a> Layout<'a> {
                 run.clear();
             }
         };
+        let flush_table = |table_run: &mut Vec<Flow<'a>>, children: &mut Vec<Child<'a>>| {
+            if !table_run.is_empty() {
+                children.push(Child::AnonymousTable(std::mem::take(table_run)));
+            }
+        };
         for n in nodes {
             match n {
+                // Consecutive table-internal children of a non-table container
+                // generate an anonymous table box (CSS 2 §17.2.1).
+                Flow::Box(e)
+                    if is_table_internal(self.style(e).display)
+                        && !is_out_of_flow(self.style(e)) =>
+                {
+                    flush_run(&mut run, &mut children);
+                    table_run.push(n);
+                }
+                _ if !table_run.is_empty() && is_ignorable_ws(n) => {}
                 // A float amid inline content belongs to that content's
                 // anonymous block, so it can sit beside the current line.
                 // So does an absolutely positioned box that was inline-level:
@@ -880,12 +909,17 @@ impl<'a> Layout<'a> {
                             || (is_absolute(self.style(e)) && self.style(e).inline_static))
                             && meaningful(&run)) =>
                 {
+                    flush_table(&mut table_run, &mut children);
                     flush_run(&mut run, &mut children);
                     children.push(Child::Block(e));
                 }
-                _ => run.push(n),
+                _ => {
+                    flush_table(&mut table_run, &mut children);
+                    run.push(n);
+                }
             }
         }
+        flush_table(&mut table_run, &mut children);
         flush_run(&mut run, &mut children);
         children
     }
@@ -933,7 +967,7 @@ impl<'a> Layout<'a> {
                     margin = margin.join(Collapse::of(bottom.unwrap_or(0.)));
                 }
                 Child::Inline(nodes) if self.is_blank_run(&nodes) => continue,
-                Child::Inline(_) => return margin,
+                Child::Inline(_) | Child::AnonymousTable(_) => return margin,
             }
         }
         margin
@@ -973,6 +1007,7 @@ impl<'a> Layout<'a> {
         self.classify(e).into_iter().all(|child| match child {
             Child::Block(c) => is_out_of_flow(self.style(c)) || self.is_empty_through(c, depth + 1),
             Child::Inline(nodes) => self.is_blank_run(&nodes),
+            Child::AnonymousTable(_) => false,
         })
     }
 
@@ -1156,6 +1191,11 @@ impl<'a> Layout<'a> {
                     }
                     let (cmin, cmax) = acc.finish();
                     (cmin, cmax, true)
+                }
+                Child::AnonymousTable(table_nodes) => {
+                    let (cmin, cmax) =
+                        self.table_intrinsic_from_children(s, &table_nodes, depth + 1);
+                    (cmin, cmax, false)
                 }
             };
             min = min.max(cmin);
@@ -2412,6 +2452,39 @@ impl<'a> Layout<'a> {
                     cursor += out.height;
                     pending = Collapse::default();
                     seen_in_flow = true;
+                }
+                Child::AnonymousTable(table_nodes) => {
+                    let gap = if !seen_in_flow && collapse_top {
+                        0.
+                    } else {
+                        pending.value()
+                    };
+                    let child_y = cursor + gap;
+                    let (child_x, child_cb) = float_space(
+                        self.floats(),
+                        child_y,
+                        1.,
+                        content_x,
+                        content_x + h.content_width,
+                    );
+                    let available = (child_cb - child_x).max(0.);
+                    let (min_w, max_w) =
+                        self.table_intrinsic_from_children(s, &table_nodes, depth + 1);
+                    let table_w = available.max(min_w).min(max_w);
+                    let (height, baseline) = self.table_from_children(
+                        s,
+                        &table_nodes,
+                        child_x,
+                        child_y,
+                        table_w,
+                        true,
+                        depth + 1,
+                    )?;
+                    cursor = child_y + height;
+                    seen_in_flow = true;
+                    pending = Collapse::default();
+                    first_baseline = first_baseline.or(baseline);
+                    last_baseline = baseline.or(last_baseline);
                 }
             }
         }
@@ -3880,6 +3953,8 @@ enum Child<'a> {
     Block(BoxRef<'a>),
     /// A run of inline-level nodes wrapped in an anonymous block.
     Inline(Vec<Flow<'a>>),
+    /// A run of table-internal boxes wrapped in an anonymous table (CSS 2 §17.2.1).
+    AnonymousTable(Vec<Flow<'a>>),
 }
 
 #[derive(Clone, Copy)]
@@ -4068,10 +4143,40 @@ fn split_neutral_edges<'s>(line: &mut Vec<LineItem<'s>>) {
             out.push(item);
             continue;
         }
-        let core_start = item.text.find(|c| !neutral(c)).unwrap_or(item.text.len());
-        let core_end = item.text.rfind(|c| !neutral(c)).map_or(core_start, |i| {
+        let mut core_start = item.text.find(|c| !neutral(c)).unwrap_or(item.text.len());
+        let mut core_end = item.text.rfind(|c| !neutral(c)).map_or(core_start, |i| {
             i + item.text[i..].chars().next().map_or(1, char::len_utf8)
         });
+        // UAX #9 W5: European number terminators (e.g. `%`, `$`) adjacent to EN
+        // stay attached to the number rather than splitting off as neutrals.
+        if core_start < core_end {
+            if item.text[core_start..]
+                .chars()
+                .next()
+                .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::EN)
+            {
+                while let Some((i, c)) = item.text[..core_start].char_indices().next_back() {
+                    if unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::ET {
+                        core_start = i;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if item.text[..core_end]
+                .chars()
+                .next_back()
+                .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::EN)
+            {
+                while let Some(c) = item.text[core_end..].chars().next() {
+                    if unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::ET {
+                        core_end += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         if core_start >= core_end || (core_start == 0 && core_end == item.text.len()) {
             out.push(item);
             continue;
@@ -7608,5 +7713,94 @@ mod cache_tests {
             assert_eq!((items, boxes), fresh(&document), "after {name}");
             memo = next;
         }
+    }
+
+    #[test]
+    fn grid_1fr_row_shrinks_overflow_auto_item_to_keep_footer_inside() {
+        let html = br#"<!doctype html><style>
+            body { margin: 0 }
+            .grid { display: grid; width: 400px; height: 200px; grid-template-rows: auto 1fr auto; }
+            .hdr { height: 40px; }
+            .body { overflow-y: auto; }
+            .tall { height: 600px; }
+            .ftr { height: 50px; background: rgb(0, 128, 0); }
+        </style><div class=grid>
+            <div class=hdr></div>
+            <div class=body><div class=tall></div></div>
+            <div class=ftr></div>
+        </div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 500, 500).unwrap();
+        let body_id = document.get_element_by_id("body");
+        let _ = body_id;
+        let ftr = list
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Rect { rect, color } if *color == [0, 128, 0, 255] => Some(*rect),
+                _ => None,
+            })
+            .expect("footer rect");
+        assert_eq!(ftr.y, 150.0, "footer should sit at 200 - 50 = 150, got {ftr:?}");
+        assert_eq!(ftr.height, 50.0);
+    }
+
+    #[test]
+    fn blockified_table_wraps_table_internal_children_in_anonymous_table() {
+        let html = br#"<!doctype html><style>
+            body { margin: 0 }
+            .grid { display: grid; grid-template-columns: 100px 1fr; width: 400px; }
+            table.legend { display: inline; border-collapse: collapse; }
+            table.legend td { padding: 0; }
+        </style><div class=grid><div>plot</div><table class=legend><tr><td id=a>One</td><td id=b>Two</td></tr></table></div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 500, 300).unwrap();
+        let a_id = document.get_element_by_id("a").unwrap();
+        let b_id = document.get_element_by_id("b").unwrap();
+        let a = list.boxes.iter().find(|b| b.metrics.node == a_id).unwrap().metrics.border_box;
+        let b = list.boxes.iter().find(|b| b.metrics.node == b_id).unwrap().metrics.border_box;
+        assert!(
+            (a.y - b.y).abs() < 0.5 && b.x > a.x + a.width - 0.5,
+            "cells should lay out horizontally in one row: a={a:?}, b={b:?}"
+        );
+    }
+
+    #[test]
+    fn checkbox_with_appearance_none_renders_after_pseudo_element() {
+        let html = r#"<!doctype html><style>
+            body { margin: 0 }
+            input { display: inline-block; appearance: none; width: 1em; height: 1em; border: none; background: none; }
+            input::after { content: "▶"; display: inline-block; }
+        </style><input type=checkbox>"#
+            .as_bytes();
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 200, 100).unwrap();
+        let has_arrow = list.items.iter().any(|item| match item {
+            DisplayItem::Text { text, .. } => text.contains('▶'),
+            _ => false,
+        });
+        assert!(has_arrow, "expected ::after arrow on appearance:none checkbox");
+    }
+
+    #[test]
+    fn rtl_bidi_keeps_percent_attached_to_number() {
+        let html = br#"<!doctype html><style>
+            body { margin: 0 }
+            .rtl { direction: rtl; text-align: left; }
+        </style><div class=rtl>7.36 (4.6%)</div>"#;
+        let document = crate::parser::parse(html).unwrap();
+        let list = layout_viewport(&document, 300, 100).unwrap();
+        let texts: Vec<&str> = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Text { text, .. } => Some(&**text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("4.6%")),
+            "expected '4.6%' to stay together in RTL, got {texts:?}"
+        );
     }
 }

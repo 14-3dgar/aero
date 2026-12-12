@@ -119,7 +119,7 @@ input::placeholder, textarea::placeholder { color: #757575; }
 input, select, button, textarea { font-size: 13.333px; font-family: sans-serif; white-space: pre; }
 button { white-space: normal; }
 textarea { white-space: pre-wrap; font-family: monospace; }
-input:not([type=image i]), textarea { overflow: clip !important; }
+input:not([type=image i]):not([type=checkbox i]):not([type=radio i]), textarea { overflow: clip !important; }
 select { padding-right: 20px; }
 input:disabled, textarea:disabled, select:disabled {
   color: rgb(84, 84, 84); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3);

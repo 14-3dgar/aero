@@ -885,7 +885,44 @@ impl<'a> Layout<'a> {
         }
         let row_contrib: Vec<_> = items
             .iter()
-            .map(|i| (i.rows, i.height, i.height, i.height))
+            .map(|i| {
+                let minimum = match &i.source {
+                    GridSource::Element(_) => {
+                        let st = i.style;
+                        let area = (col_offsets[i.cols.1]
+                            - col_offsets[i.cols.0]
+                            - if i.cols.1 < col_count { col_gap } else { 0. })
+                        .max(0.);
+                        let box_frame = st.border_width[TOP]
+                            + st.border_width[BOTTOM]
+                            + lp(st.padding[TOP], area)
+                            + lp(st.padding[BOTTOM], area);
+                        let margins = st.margin[TOP].resolve(area).unwrap_or(0.)
+                            + st.margin[BOTTOM].resolve(area).unwrap_or(0.);
+                        match st.min_height {
+                            ComputedSize::LengthPercentage(min_lp)
+                                if !min_lp.has_percentage() || definite_height.is_some() =>
+                            {
+                                let v = min_lp.resolve(definite_height.unwrap_or(0.));
+                                margins
+                                    + match st.box_sizing {
+                                        aero_style::BoxSizing::BorderBox => v.max(box_frame),
+                                        aero_style::BoxSizing::ContentBox => v + box_frame,
+                                    }
+                            }
+                            // Scroll containers have no content-based automatic minimum (CSS Grid §6.6).
+                            ComputedSize::Auto if st.overflow_y != Overflow::Visible => {
+                                box_frame + margins
+                            }
+                            ComputedSize::Auto
+                            | ComputedSize::Intrinsic(_)
+                            | ComputedSize::LengthPercentage(_) => i.height,
+                        }
+                    }
+                    GridSource::Anonymous(_) => i.height,
+                };
+                (i.rows, minimum, i.height, i.height)
+            })
             .collect();
         let row_sizes = size_tracks(
             &rows,

@@ -957,10 +957,18 @@ fn svg_paint_css(
         ("stroke-width", differs(&|s| s.stroke_width.to_string())),
         ("fill-opacity", differs(&|s| s.fill_opacity.to_string())),
         ("stroke-opacity", differs(&|s| s.stroke_opacity.to_string())),
+        (
+            "dominant-baseline",
+            differs(&|s| s.dominant_baseline.as_str().to_owned()),
+        ),
+        ("font-size", differs(&|s| format!("{}px", s.font_size))),
     ] {
         if let Some(value) = value {
             css.push_str(&format!("{name}:{value};"));
         }
+    }
+    if (style.opacity - 1.0).abs() > 1e-6 {
+        css.push_str(&format!("opacity:{};", style.opacity));
     }
     css
 }

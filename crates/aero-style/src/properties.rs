@@ -208,6 +208,20 @@ keyword_enum!(BoxOrient {
 keyword_enum!(BorderCollapse { Separate = "separate", Collapse = "collapse" });
 keyword_enum!(CaptionSide { Top = "top", Bottom = "bottom" });
 keyword_enum!(TableLayout { Auto = "auto", Fixed = "fixed" });
+keyword_enum!(Appearance { Auto = "auto", None = "none" });
+keyword_enum!(DominantBaseline {
+    Auto = "auto",
+    Ideographic = "ideographic",
+    Alphabetic = "alphabetic",
+    Hanging = "hanging",
+    Mathematical = "mathematical",
+    Central = "central",
+    Middle = "middle",
+    TextAfterEdge = "text-after-edge",
+    TextBeforeEdge = "text-before-edge",
+    TextTop = "text-top",
+    TextBottom = "text-bottom",
+});
 keyword_enum!(FontVariantCaps {
     Normal = "normal", SmallCaps = "small-caps", AllSmallCaps = "all-small-caps",
     PetiteCaps = "petite-caps", AllPetiteCaps = "all-petite-caps", Unicase = "unicase",
@@ -492,6 +506,8 @@ longhands! {
     BorderSpacing = "border-spacing", inherited: true;
     CaptionSide = "caption-side", inherited: true;
     TableLayout = "table-layout", inherited: false;
+    Appearance = "appearance", inherited: false;
+    DominantBaseline = "dominant-baseline", inherited: true;
     BorderTopLeftRadius = "border-top-left-radius", inherited: false;
     BorderTopRightRadius = "border-top-right-radius", inherited: false;
     BorderBottomRightRadius = "border-bottom-right-radius", inherited: false;
@@ -610,6 +626,8 @@ pub enum Value {
     BorderSpacing(Length, Length),
     CaptionSide(CaptionSide),
     TableLayout(TableLayout),
+    Appearance(Appearance),
+    DominantBaseline(DominantBaseline),
     /// Horizontal and vertical corner radii.
     Radius(LengthPercentage, LengthPercentage),
     Shadows(Vec<Shadow>),
@@ -1622,6 +1640,20 @@ pub fn parse_longhand<'i>(id: LonghandId, input: &mut Parser<'i>) -> ParseResult
         }
         L::CaptionSide => Value::CaptionSide(CaptionSide::parse(input)?),
         L::TableLayout => Value::TableLayout(TableLayout::parse(input)?),
+        L::Appearance => {
+            let ident = input.expect_ident()?;
+            let v = match ident.to_ascii_lowercase().as_str() {
+                "none" => Appearance::None,
+                "auto" | "button" | "checkbox" | "listbox" | "menulist" | "menulist-button"
+                | "meter" | "progress-bar" | "push-button" | "radio" | "searchfield"
+                | "slider-horizontal" | "square-button" | "textarea" | "textfield" => {
+                    Appearance::Auto
+                }
+                _ => return Err(crate::values::err()),
+            };
+            Value::Appearance(v)
+        }
+        L::DominantBaseline => Value::DominantBaseline(DominantBaseline::parse(input)?),
         L::BorderTopLeftRadius
         | L::BorderTopRightRadius
         | L::BorderBottomRightRadius

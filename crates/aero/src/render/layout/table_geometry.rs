@@ -23,7 +23,8 @@ impl<'a> Layout<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn table_column_boxes(
         &mut self,
-        table: BoxRef<'a>,
+        s: &'a ComputedStyle,
+        children: &[Flow<'a>],
         content_x: f32,
         top: f32,
         height: f32,
@@ -31,11 +32,9 @@ impl<'a> Layout<'a> {
         spacing: f32,
         grid_width: f32,
     ) {
-        let mut children = Vec::new();
-        self.flat_children(table, &mut children, 0);
         let mut owners = Vec::new();
         let mut column = 0usize;
-        for child in children {
+        for &child in children {
             let Flow::Box(child) = child else { continue };
             match self.style(child).display {
                 Display::TableColumn => {
@@ -70,7 +69,7 @@ impl<'a> Layout<'a> {
             starts.push(x);
             x += width + spacing;
         }
-        let rtl = self.style(table).direction == aero_style::Direction::Rtl;
+        let rtl = s.direction == aero_style::Direction::Rtl;
         for (owner, start, span) in owners {
             // The current table sizing algorithm discovers tracks from cells.
             // A declared column outside that grid has no represented native box.

@@ -42,14 +42,12 @@ fn span_attr(b: BoxRef<'_>, name: &str, max: usize) -> usize {
 }
 
 impl<'a> Layout<'a> {
-    fn table_grid(&self, table: BoxRef<'a>) -> Grid<'a> {
+    fn table_grid(&self, children: &[Flow<'a>]) -> Grid<'a> {
         let (mut header, mut body, mut footer) = (Vec::new(), Vec::new(), Vec::new());
         let (mut top_captions, mut bottom_captions) = (Vec::new(), Vec::new());
-        let mut children = Vec::new();
-        self.flat_children(table, &mut children, 0);
         // The previous child went into an anonymous row that can take more cells.
         let mut open_anonymous = false;
-        for flow in children {
+        for &flow in children {
             let Flow::Box(c) = flow else {
                 continue;
             };
@@ -238,8 +236,18 @@ impl<'a> Layout<'a> {
 
     /// Table (min, max) content widths for shrink-to-fit sizing.
     pub(super) fn table_intrinsic(&self, table: BoxRef<'a>, depth: usize) -> (f32, f32) {
-        let s = self.style(table);
-        let grid = self.table_grid(table);
+        let mut children = Vec::new();
+        self.flat_children(table, &mut children, 0);
+        self.table_intrinsic_from_children(self.style(table), &children, depth)
+    }
+
+    pub(super) fn table_intrinsic_from_children(
+        &self,
+        s: &'a ComputedStyle,
+        children: &[Flow<'a>],
+        depth: usize,
+    ) -> (f32, f32) {
+        let grid = self.table_grid(children);
         let (sh, _) = Self::table_spacing(s);
         let cols = self.column_intrinsics(&grid, sh, depth);
         let gaps = if grid.columns > 0 {
@@ -259,19 +267,19 @@ impl<'a> Layout<'a> {
 
     fn column_widths(
         &self,
-        table: BoxRef<'a>,
+        s: &'a ComputedStyle,
+        is_anonymous: bool,
         grid: &Grid<'a>,
         width: f32,
         spacing: f32,
         depth: usize,
     ) -> Vec<f32> {
-        let s = self.style(table);
         let n = grid.columns;
         if n == 0 {
             return Vec::new();
         }
         let available = (width - spacing * (n + 1) as f32).max(0.);
-        if s.table_layout == aero_style::TableLayout::Fixed && !s.width.is_auto() {
+        if !is_anonymous && s.table_layout == aero_style::TableLayout::Fixed && !s.width.is_auto() {
             // Fixed layout: widths from the first row's cells; the rest share what remains.
             let mut widths = vec![None; n];
             for cell in grid.cells.iter().filter(|c| c.row == 0) {
@@ -349,9 +357,33 @@ impl<'a> Layout<'a> {
         content_width: f32,
         depth: usize,
     ) -> anyhow::Result<(f32, Option<f32>)> {
-        let mut grid = self.table_grid(table);
+        let mut children = Vec::new();
+        self.flat_children(table, &mut children, 0);
+        self.table_from_children(
+            s,
+            &children,
+            content_x,
+            content_top,
+            content_width,
+            false,
+            depth,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn table_from_children(
+        &mut self,
+        s: &'a ComputedStyle,
+        children: &[Flow<'a>],
+        content_x: f32,
+        content_top: f32,
+        content_width: f32,
+        is_anonymous: bool,
+        depth: usize,
+    ) -> anyhow::Result<(f32, Option<f32>)> {
+        let mut grid = self.table_grid(children);
         let (sh, sv) = Self::table_spacing(s);
-        let widths = self.column_widths(table, &grid, content_width, sh, depth);
+        let widths = self.column_widths(s, is_anonymous, &grid, content_width, sh, depth);
         let grid_width: f32 = widths.iter().sum::<f32>() + sh * (widths.len() + 1) as f32;
         let mut col_x = Vec::with_capacity(widths.len());
         let mut x = content_x + sh;
@@ -505,7 +537,8 @@ impl<'a> Layout<'a> {
             .zip(row_heights.last())
             .map_or(0., |(last, height)| last + height - grid_top);
         self.table_column_boxes(
-            table,
+            s,
+            children,
             content_x,
             grid_top,
             grid_height,
