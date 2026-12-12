@@ -478,16 +478,22 @@ fn respond_with(
     Ok(())
 }
 
-/// A length-prefixed message followed by raw trailer bytes.
-fn framed(response: &Response, trailer: &[u8]) -> Result<Vec<u8>> {
+/// A length-prefixed JSON header (ready to be followed by raw trailer bytes).
+fn framed_header(response: &Response) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(response)?;
     anyhow::ensure!(
         json.len() <= protocol::MAX_MESSAGE,
         "IPC message exceeds limit"
     );
-    let mut bytes = Vec::with_capacity(4 + json.len() + trailer.len());
+    let mut bytes = Vec::with_capacity(4 + json.len());
     bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&json);
+    Ok(bytes)
+}
+
+/// A length-prefixed message followed by raw trailer bytes.
+fn framed(response: &Response, trailer: &[u8]) -> Result<Vec<u8>> {
+    let mut bytes = framed_header(response)?;
     bytes.extend_from_slice(trailer);
     Ok(bytes)
 }
@@ -506,6 +512,17 @@ impl SharedOutput {
             .lock()
             .map_err(|_| std::io::Error::other("renderer output poisoned"))?;
         output.write_all(bytes)?;
+        output.flush()
+    }
+    fn send_framed(&self, header: &[u8], trailer: &[u8]) -> std::io::Result<()> {
+        let mut output = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("renderer output poisoned"))?;
+        output.write_all(header)?;
+        if !trailer.is_empty() {
+            output.write_all(trailer)?;
+        }
         output.flush()
     }
 }
@@ -894,7 +911,8 @@ fn raster_job(
         }),
         pixels: Vec::new(),
     };
-    output.send(&framed(&response, pixels)?)?;
+    let header = framed_header(&response)?;
+    output.send_framed(&header, pixels)?;
     Ok(())
 }
 

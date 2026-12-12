@@ -90,6 +90,15 @@ impl<Response: Message> ProcessClient<Response> {
             .context("start renderer")?;
         let input = child.stdin.take();
         let mut output = child.stdout.take().expect("piped renderer output");
+        // Larger pipe capacity on Linux reduces context switches and mutex hold
+        // time when streaming multi-megabyte RGBA frames from aero-raster.
+        #[cfg(all(target_os = "linux", feature = "script"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc::fcntl(output.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024);
+            }
+        }
         let (sender, responses) = mpsc::channel();
         let reader = thread::spawn(move || {
             loop {

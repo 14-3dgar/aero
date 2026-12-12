@@ -112,8 +112,9 @@ pub(crate) fn precompile_on_spare(url: String, bytes: Vec<u8>) {
     }
 }
 
-/// Shortest time between two paints (one 60 Hz display frame).
-const FRAME_INTERVAL: Duration = Duration::from_micros(16_000);
+/// Shortest time between two paints (125 Hz cap: avoids 60 Hz beat jitter and
+/// supports 120 Hz displays; `RasterSlot` and `Shared::frame` drop stale frames).
+const FRAME_INTERVAL: Duration = Duration::from_micros(8_000);
 /// How often a loading page is polled for resource completions.
 const LOADING_POLL: Duration = Duration::from_millis(4);
 /// Active VM budget of each script during load and of each turn (ms): a
@@ -654,7 +655,11 @@ impl Driver {
             dump_frame(frame.width, frame.height, &frame.pixels);
             if bgra {
                 for pixel in frame.pixels.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
+                    let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                    pixel[0] = b;
+                    pixel[1] = g;
+                    pixel[2] = r;
+                    pixel[3] = a;
                 }
             }
             if let Ok(mut shared) = shared.lock() {
