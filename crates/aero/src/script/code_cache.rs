@@ -12,6 +12,7 @@
 //! cached sources exceed [`MAX_SOURCE_BYTES`].
 use mozjs::context::JSContext;
 use mozjs::jsapi::{self, JSScript};
+use mozjs::rooted;
 use mozjs::rust::{CompileOptionsWrapper, JSEngineHandle, Runtime};
 use mozjs::rust::wrappers2::{CompileGlobalScriptToStencil, InstantiateGlobalStencil};
 use sha2::{Digest, Sha256};
@@ -91,6 +92,22 @@ impl BackgroundPool {
                 .name(format!("aero-stencil-{i}"))
                 .spawn(move || {
                     let mut runtime = Runtime::new(handle);
+                    let cx = runtime.cx();
+                    let realm_options = mozjs::rust::RealmOptions::default();
+                    rooted!(&in(cx) let global = unsafe {
+                        mozjs::rust::wrappers2::JS_NewGlobalObject(
+                            cx,
+                            &mozjs::rust::SIMPLE_GLOBAL_CLASS,
+                            std::ptr::null_mut(),
+                            jsapi::OnNewGlobalHookOption::FireOnNewGlobalHook,
+                            &*realm_options,
+                        )
+                    });
+                    if global.get().is_null() {
+                        return;
+                    }
+                    let mut realm = mozjs::realm::AutoRealm::new_from_handle(cx, global.handle());
+                    let (_, cx) = realm.global_and_reborrow();
                     loop {
                         let job = {
                             let Ok(guard) = rx.lock() else { break };
@@ -100,7 +117,6 @@ impl BackgroundPool {
                         let compiled = std::ffi::CString::new(job.url.replace('\0', "%00"))
                             .ok()
                             .and_then(|name| {
-                                let cx = runtime.cx();
                                 let options = CompileOptionsWrapper::new(cx, name, 1);
                                 let mut source =
                                     mozjs::rust::transform_str_to_source_text(&job.code);
