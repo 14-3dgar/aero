@@ -419,6 +419,7 @@ impl Canvas {
     ) -> Bounds {
         let w = self.width;
         if let Some(filters) = filters {
+            let orig_bounds = bounds;
             // Filter only the painted area plus how far the filters can spread it.
             bounds = bounds.grow(filter_margin(&filters), w, self.height);
             let [x0, y0, x1, y1] = bounds.0;
@@ -428,6 +429,25 @@ impl Canvas {
                 region.extend_from_slice(&layer[y * w + x0..y * w + x1]);
             }
             apply_filters(&mut region, rw, rh, &filters);
+            if matrix.is_none() {
+                self.bounds.last_mut().expect("base layer").union(bounds);
+                let below = &mut self.layers.last_mut().expect("base layer").0;
+                for (row_idx, y) in (y0..y1).enumerate() {
+                    let row = y * w;
+                    let src_row = &region[row_idx * rw..(row_idx + 1) * rw];
+                    for (dst, src) in below[row + x0..row + x1].iter_mut().zip(src_row) {
+                        let a = src[3] * opacity;
+                        if a <= 0. {
+                            continue;
+                        }
+                        for i in 0..3 {
+                            dst[i] = src[i] * opacity + dst[i] * (1. - a);
+                        }
+                        dst[3] = a + dst[3] * (1. - a);
+                    }
+                }
+                return orig_bounds;
+            }
             for (row, y) in (y0..y1).enumerate() {
                 layer[y * w + x0..y * w + x1].copy_from_slice(&region[row * rw..(row + 1) * rw]);
             }
@@ -1199,6 +1219,9 @@ fn box_shadow(
     inset: bool,
     clip: Rect,
 ) {
+    if color[3] == 0 {
+        return;
+    }
     let sigma = blur_radius / 2.;
     let margin = (sigma * 3.).ceil() + 1.;
     let grow = |r: Rect, d: f32| Rect {
@@ -1249,6 +1272,69 @@ fn box_shadow(
     if mw * mh > 16_000_000 {
         return;
     }
+    // Exact 1D separable fast path for rectangular shadows (`shape_radii == 0`):
+    // 3-pass separable box blur of I(x in shape_x) * I(y in shape_y) equals the
+    // outer product of two 1D 3-pass box blurs (O(mw + mh) instead of O(mw * mh)).
+    let rect_shape = shape_radii.iter().all(|&(rx, ry)| rx <= 0. && ry <= 0.);
+    if rect_shape && shape.width > 0. && shape.height > 0. {
+        let radius = self::blur_radius(sigma);
+        let mut mask_x = vec![0f32; mw];
+        let mut mask_y = vec![0f32; mh];
+        let sx0 = shape.x;
+        let sx1 = shape.x + shape.width;
+        let sy0 = shape.y;
+        let sy1 = shape.y + shape.height;
+        for (i, v) in mask_x.iter_mut().enumerate() {
+            let px = (mx0 + i as isize) as f32 + 0.5;
+            if px >= sx0 && px <= sx1 {
+                *v = 1.;
+            }
+        }
+        for (i, v) in mask_y.iter_mut().enumerate() {
+            let py = (my0 + i as isize) as f32 + 0.5;
+            if py >= sy0 && py <= sy1 {
+                *v = 1.;
+            }
+        }
+        if radius > 0 {
+            let mut tmp_x = vec![0f32; mw];
+            let mut tmp_y = vec![0f32; mh];
+            for _ in 0..3 {
+                box_blur_line(&mask_x, &mut tmp_x, radius);
+                std::mem::swap(&mut mask_x, &mut tmp_x);
+                box_blur_line(&mask_y, &mut tmp_y, radius);
+                std::mem::swap(&mut mask_y, &mut tmp_y);
+            }
+        }
+        for y in y0..y1 {
+            let my = mask_y[(y as isize - my0) as usize];
+            if !inset && my <= 0. {
+                continue;
+            }
+            let py = y as f32 + 0.5;
+            let (a, b, ia, ib) = rrect_spans(py, border_box, &box_radii, 0, canvas.width);
+            for x in x0..x1 {
+                let raw = mask_x[(x as isize - mx0) as usize] * my;
+                let shadow_cov = if inset { 1. - raw } else { raw };
+                if shadow_cov <= 0. {
+                    continue;
+                }
+                let visible = if (ia..ib).contains(&x) {
+                    if inset { 1. } else { continue }
+                } else if !(a..b).contains(&x) {
+                    if inset { continue } else { 1. }
+                } else {
+                    let inside_box = rrect_coverage(x as f32 + 0.5, py, border_box, &box_radii);
+                    if inset { inside_box } else { 1. - inside_box }
+                };
+                let c = shadow_cov * visible;
+                if c > 0. {
+                    canvas.blend(x, y, color, c);
+                }
+            }
+        }
+        return;
+    }
     // Coverage is computed only where it is neither 0 nor 1 for sure (near
     // the shape's edges and corners): large shadows are mostly interior.
     let mut mask = vec![if inset { 1. } else { 0. }; mw * mh];
@@ -1272,6 +1358,10 @@ fn box_shadow(
         let (a, b, ia, ib) = rrect_spans(py, border_box, &box_radii, 0, canvas.width);
         let mask_row = (y as isize - my0) as usize * mw;
         for x in x0..x1 {
+            let shadow_cov = mask[mask_row + (x as isize - mx0) as usize];
+            if shadow_cov <= 0. {
+                continue;
+            }
             // Outer shadows show only outside the border box; inset ones only inside.
             let visible = if (ia..ib).contains(&x) {
                 if inset { 1. } else { continue }
@@ -1281,8 +1371,10 @@ fn box_shadow(
                 let inside_box = rrect_coverage(x as f32 + 0.5, py, border_box, &box_radii);
                 if inset { inside_box } else { 1. - inside_box }
             };
-            let c = mask[mask_row + (x as isize - mx0) as usize] * visible;
-            canvas.blend(x, y, color, c);
+            let c = shadow_cov * visible;
+            if c > 0. {
+                canvas.blend(x, y, color, c);
+            }
         }
     }
 }
