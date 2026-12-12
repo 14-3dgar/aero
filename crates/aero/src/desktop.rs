@@ -76,9 +76,11 @@ struct Tab {
     executable: PathBuf,
     root: PathBuf,
     location: Location,
-    history: Vec<Location>,
+    history: Vec<HistoryEntry>,
     /// Locations gone back from, most recent last.
-    forward: Vec<Location>,
+    forward: Vec<HistoryEntry>,
+    /// Scroll offset to restore once a Back/Forward/Reload navigation paints.
+    pending_scroll: Option<f32>,
     fetcher: Arc<aero::net::Fetcher>,
     /// localStorage and sessionStorage of every origin (profile.rs).
     storage: Arc<aero::storage::WebStorage>,
@@ -139,6 +141,13 @@ struct Tab {
     #[cfg(feature = "script")]
     context_menu: Option<aero::script::process::ContextMenu>,
     page: Page,
+}
+
+/// One back/forward session history entry with its saved scroll position.
+#[derive(Clone)]
+struct HistoryEntry {
+    location: Location,
+    scroll_y: f32,
 }
 
 /// What a tab showed before a navigation.
@@ -257,6 +266,7 @@ impl TabFactory {
             location,
             history: Vec::new(),
             forward: Vec::new(),
+            pending_scroll: None,
             fetcher: Arc::clone(&self.fetcher),
             storage: Arc::clone(&self.storage),
             dialogs: self.dialogs.clone(),
@@ -343,6 +353,8 @@ struct Browser {
     find_focus: FocusHandle,
     /// Downloads still listed (running, or ended a short while ago).
     downloads: Vec<Arc<downloads::Progress>>,
+    /// Active scrollbar thumb drag: pointer offset from top of thumb (window px).
+    scrollbar_drag: Option<f32>,
 }
 
 enum Page {
@@ -430,9 +442,13 @@ impl Tab {
                 }
                 location => location.clone(),
             };
-            self.history.push(entry);
+            self.history.push(HistoryEntry {
+                location: entry,
+                scroll_y: self.presented.0,
+            });
             self.forward.clear();
         }
+        self.pending_scroll = None;
         self.location = location;
         self.epoch = epoch;
         self.page_url = None;
@@ -626,13 +642,22 @@ impl Tab {
         } else {
             &self.history
         };
-        let Some(location) = stack.last().cloned() else {
+        let Some(entry) = stack.last().cloned() else {
             return;
         };
-        let current = self.location.clone();
-        if let Err(error) = self.navigate(location, false) {
+        let current = HistoryEntry {
+            location: self.location.clone(),
+            scroll_y: self.presented.0,
+        };
+        if let Err(error) = self.navigate(entry.location, false) {
             self.status = format!("Navigation failed: {error:#}");
             return;
+        }
+        if entry.scroll_y > 0. {
+            self.pending_scroll = Some(entry.scroll_y);
+            if let Page::Static(page) = &mut self.page {
+                page.scroll = entry.scroll_y;
+            }
         }
         let (from, to) = if forward {
             (&mut self.forward, &mut self.history)
@@ -646,7 +671,7 @@ impl Tab {
     fn reload(&mut self) {
         let scroll = match &self.page {
             Page::Static(page) => page.scroll,
-            Page::Live(_) => 0.,
+            Page::Live(_) => self.presented.0,
         };
         // The page's current URL (after pushState), not the one it loaded.
         let location = match (&self.location, &self.page_url) {
@@ -655,6 +680,9 @@ impl Tab {
         };
         match self.navigate(location, false) {
             Ok(()) => {
+                if scroll > 0. {
+                    self.pending_scroll = Some(scroll);
+                }
                 if let Page::Static(page) = &mut self.page {
                     page.scroll = scroll;
                 }
@@ -887,6 +915,7 @@ impl Tab {
             && let Some(frame) = live.page.take_frame()
             && frame.epoch == self.epoch
         {
+            let loading = live.page.is_loading();
             let bg = frame
                 .pixels
                 .chunks_exact(4)
@@ -920,6 +949,13 @@ impl Tab {
                 self.image_size = (logical_w, logical_h);
                 self.image_bg = bg;
                 self.presented = (frame.scroll_y, frame.content_height);
+                if let Some(target) = self.pending_scroll {
+                    let max_scroll = (frame.content_height - self.viewport.1 as f32).max(0.);
+                    if max_scroll >= target || (!loading && max_scroll > 0.) {
+                        self.pending_scroll = None;
+                        self.scroll_to(target.min(max_scroll));
+                    }
+                }
                 self.status.clear();
                 self.metrics = format!(
                     "{} paint items · layout {:.1} ms · raster {:.1} ms",
@@ -1093,27 +1129,35 @@ impl Tab {
         }
     }
 
-    /// A thin indicator of the visible part of a document taller than the
-    /// viewport.
-    fn scroll_thumb(&self) -> Option<gpui::Div> {
+    /// Scrollbar geometry: `(shown_height, thumb_height, thumb_top, max_scroll)`.
+    fn scrollbar_metrics(&self) -> Option<(f32, f32, f32, f32)> {
         let (scroll, content) = self.presented;
         let height = self.viewport.1 as f32;
         if content <= height + 1. {
             return None;
         }
+        let max_scroll = content - height;
         let shown = self.surface.1 as f32;
         let thumb = (shown * height / content).max(24.).min(shown);
-        let top = (scroll / (content - height)).clamp(0., 1.) * (shown - thumb);
-        Some(
-            div()
-                .absolute()
-                .top(px(top))
-                .right(px(2.))
-                .w(px(6.))
-                .h(px(thumb))
-                .rounded(px(3.))
-                .bg(gpui::rgba(0x2029_3466)),
-        )
+        let top = (scroll / max_scroll).clamp(0., 1.) * (shown - thumb);
+        Some((shown, thumb, top, max_scroll))
+    }
+
+    fn scroll_to(&mut self, y: f32) {
+        let max_scroll = (self.presented.1 - self.viewport.1 as f32).max(0.);
+        let y = y.clamp(0., max_scroll);
+        match &mut self.page {
+            Page::Static(page) => page.scroll = y,
+            #[cfg(feature = "script")]
+            Page::Live(live) => {
+                live.page.input(
+                    self.epoch,
+                    aero::script::process::InputEvent::ScrollTo { y },
+                );
+            }
+            #[cfg(not(feature = "script"))]
+            Page::Live(never) => match *never {},
+        }
     }
 
     /// The URL of the link under the pointer (absolute), if any.
@@ -2826,6 +2870,63 @@ impl Browser {
         )
     }
 
+    /// Interactive vertical scrollbar overlay (click track to jump, drag thumb).
+    fn scrollbar(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let (_, thumb, top, _) = self.tab().scrollbar_metrics()?;
+        let dragging = self.scrollbar_drag.is_some();
+        Some(
+            div()
+                .id("scrollbar-track")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(14.))
+                .cursor_default()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let y = f32::from(event.position.y) - PAGE_TOP;
+                        let Some((_, thumb, top, _)) = this.tab().scrollbar_metrics() else {
+                            return;
+                        };
+                        if y >= top && y <= top + thumb {
+                            this.scrollbar_drag = Some(y - top);
+                        } else {
+                            this.scrollbar_drag = Some(thumb / 2.);
+                            this.drag_scrollbar(y, cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(top))
+                        .right(px(2.))
+                        .w(px(if dragging { 8. } else { 6. }))
+                        .h(px(thumb))
+                        .rounded(px(4.))
+                        .bg(gpui::rgba(if dragging { 0x2029_34aa } else { 0x2029_3466 }))
+                        .hover(|thumb| thumb.w(px(8.)).bg(gpui::rgba(0x2029_3499))),
+                ),
+        )
+    }
+
+    fn drag_scrollbar(&mut self, y: f32, cx: &mut Context<Self>) {
+        let Some(offset) = self.scrollbar_drag else {
+            return;
+        };
+        let Some((shown, thumb, _, max_scroll)) = self.tab().scrollbar_metrics() else {
+            return;
+        };
+        let travel = (shown - thumb).max(1.);
+        let frac = ((y - offset) / travel).clamp(0., 1.);
+        self.tab_mut().scroll_to(frac * max_scroll);
+        cx.notify();
+    }
+
     fn web_surface(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let tab = self.tab();
         let surface = div()
@@ -2843,13 +2944,30 @@ impl Browser {
                     .h(px(tab.image_size.1))
                     .flex_shrink_0()
             }))
-            .children(tab.scroll_thumb())
+            .children(self.scrollbar(cx))
             .children(tab.status_bubble())
             .children(self.downloads_view(cx))
             .children(self.failure_panel(cx))
             .children(self.hang_banner(cx));
         match &tab.page {
             Page::Static(_) => surface
+                .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                    if this.scrollbar_drag.is_some() {
+                        this.drag_scrollbar(f32::from(event.position.y) - PAGE_TOP, cx);
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.scrollbar_drag = None;
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.scrollbar_drag = None;
+                    }),
+                )
                 .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
                     let this = this.tab_mut();
                     let height = this.viewport.1 as f32;
@@ -3081,8 +3199,12 @@ mod live_input {
         this: &mut Browser,
         event: &gpui::MouseUpEvent,
         _: &mut gpui::Window,
-        _: &mut Context<Browser>,
+        cx: &mut Context<Browser>,
     ) {
+        if this.scrollbar_drag.take().is_some() {
+            cx.notify();
+            return;
+        }
         let Some(button) = button(event.button) else {
             return;
         };
@@ -3101,7 +3223,11 @@ mod live_input {
         cx: &mut Context<Browser>,
     ) -> gpui::Stateful<gpui::Div> {
         surface
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if this.scrollbar_drag.is_some() {
+                    this.drag_scrollbar(f32::from(event.position.y) - super::PAGE_TOP, cx);
+                    return;
+                }
                 let (x, y) = point(this, event.position);
                 this.live_input(InputEvent::PointerMove {
                     x,
@@ -3662,6 +3788,7 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                             suggestions: Vec::new(),
                             suggestion: None,
                             downloads: Vec::new(),
+                            scrollbar_drag: None,
                         };
                         // Only the shown tab loads now; the others when shown.
                         for (index, (location, root)) in start_tabs.into_iter().enumerate() {

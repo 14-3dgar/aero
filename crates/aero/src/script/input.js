@@ -577,6 +577,7 @@
     else if (kind === 2) report(pointer('up', target, a, b, c, d, e));
     else if (kind === 3) report(pointer('leave', 0, 0, 0, 0, 0, 0));
     else if (kind === 4) report(wheel(target, a, b, c, d, e));
+    else if (kind === 5) { scrollViewportTo(a); report(true); }
   });
   Object.defineProperty(globalThis, Symbol.for('aero.input'), {value: Object.freeze({
     pointer(...args) { report(pointer(...args)); },

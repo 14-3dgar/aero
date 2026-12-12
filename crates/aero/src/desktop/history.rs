@@ -222,6 +222,7 @@ impl History {
         if text.is_empty() {
             return Vec::new();
         }
+        let ascii = text.is_ascii();
         let words: Vec<&str> = text.split_whitespace().collect();
         let now = now();
         let mut found: Vec<(f64, &Entry)> = self
@@ -229,24 +230,37 @@ impl History {
             .values()
             .filter(|entry| entry.visits > 0)
             .filter_map(|entry| {
-                let url = entry.url.to_lowercase();
-                let title = entry.title.to_lowercase();
-                if !words
-                    .iter()
-                    .all(|word| url.contains(word) || title.contains(word))
-                {
-                    return None;
-                }
+                let (matched, starts_host) = if ascii {
+                    let matched = words.iter().all(|word| {
+                        contains_ascii_ci(&entry.url, word)
+                            || contains_ascii_ci(&entry.title, word)
+                    });
+                    if !matched {
+                        return None;
+                    }
+                    let bare = strip_scheme_www(&entry.url);
+                    let starts = starts_with_ascii_ci(bare, &text);
+                    (true, (starts, bare))
+                } else {
+                    let url = entry.url.to_lowercase();
+                    let title = entry.title.to_lowercase();
+                    if !words
+                        .iter()
+                        .all(|word| url.contains(word) || title.contains(word))
+                    {
+                        return None;
+                    }
+                    let bare = strip_scheme_www(&entry.url);
+                    let starts = bare.to_lowercase().starts_with(&text);
+                    (true, (starts, bare))
+                };
+                debug_assert!(matched);
                 let days = now.saturating_sub(entry.last) as f64 / 86_400.;
                 let mut score = f64::from(entry.visits) / (1. + days / 7.);
-                let bare = url
-                    .split_once("://")
-                    .map_or(url.as_str(), |(_, rest)| rest)
-                    .trim_start_matches("www.");
-                if bare.starts_with(&text) {
+                if starts_host.0 {
                     score *= 8.;
                     // The site itself before its pages.
-                    score /= 1. + bare.matches('/').count().saturating_sub(1) as f64 * 0.1;
+                    score /= 1. + starts_host.1.matches('/').count().saturating_sub(1) as f64 * 0.1;
                 }
                 Some((score, entry))
             })
@@ -261,6 +275,44 @@ impl History {
             .map(|(_, entry)| entry)
             .collect()
     }
+}
+
+fn strip_scheme_www(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("www.") {
+        &rest[4..]
+    } else {
+        rest
+    }
+}
+
+fn starts_with_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    h.len() >= n.len() && h[..n.len()].eq_ignore_ascii_case(n)
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = h.len() - n.len();
+    let mut i = 0;
+    while i <= end {
+        let b = h[i];
+        if (b == first || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]

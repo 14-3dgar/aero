@@ -717,8 +717,10 @@ impl Driver {
                         .into_iter()
                         .peekable();
                     while let Some(mut command) = queued.next() {
-                        if is_pointer_move(&command)
-                            && queued.peek().is_some_and(is_pointer_move)
+                        if (is_pointer_move(&command)
+                            && queued.peek().is_some_and(is_pointer_move))
+                            || (is_scroll_to(&command)
+                                && queued.peek().is_some_and(is_scroll_to))
                         {
                             continue;
                         }
@@ -1318,6 +1320,16 @@ fn is_pointer_move(command: &Command) -> bool {
     )
 }
 
+fn is_scroll_to(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Input {
+            event: InputEvent::ScrollTo { .. },
+            ..
+        }
+    )
+}
+
 fn input_kind(event: &InputEvent) -> &'static str {
     match event {
         InputEvent::PointerMove { .. } => "move",
@@ -1325,6 +1337,7 @@ fn input_kind(event: &InputEvent) -> &'static str {
         InputEvent::PointerUp { .. } => "up",
         InputEvent::PointerLeave => "leave",
         InputEvent::Wheel { .. } => "wheel",
+        InputEvent::ScrollTo { .. } => "scroll",
         InputEvent::KeyDown { .. } => "keydown",
         InputEvent::KeyUp { .. } => "keyup",
         InputEvent::Paste { .. } => "paste",

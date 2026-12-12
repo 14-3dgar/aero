@@ -170,6 +170,9 @@ pub enum InputEvent {
         dy: f32,
         modifiers: Modifiers,
     },
+    /// Scroll the top-level viewport directly to `y` CSS px (scrollbar drag/click,
+    /// history scroll restoration).
+    ScrollTo { y: f32 },
     /// `key` and `code` are DOM `KeyboardEvent` values; `text` is what the
     /// key types (None for keys that type nothing, or shortcuts).
     KeyDown {
@@ -1751,6 +1754,18 @@ fn input_source(
                 4,
                 [f64::from(*dx), f64::from(*dy), f64::from(modifiers.bits())],
             )?
+        }
+        InputEvent::ScrollTo { y } => {
+            anyhow::ensure!(y.is_finite(), "invalid scroll target");
+            (
+                super::SessionAction::CallInput(vec![super::InputCall {
+                    realm: 0,
+                    kind: 5,
+                    target: 0,
+                    args: [f64::from(*y), 0., 0., 0., 0.],
+                }]),
+                None,
+            )
         }
         InputEvent::KeyDown {
             key,
