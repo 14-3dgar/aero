@@ -482,6 +482,95 @@ impl Selector {
         }
     }
 
+    /// Collects non-subject compounds (and `:host-context(...)` arguments) that
+    /// test an interaction [`ElementState`] (`HOVER`, `ACTIVE`, `FOCUS`,
+    /// `FOCUS_VISIBLE`, `FOCUS_WITHIN`), stripped of those state checks, paired
+    /// with the bitmask of interaction states they test. An element whose DOM
+    /// did not change and whose interaction state changed by `diff` can only
+    /// change selector matching for its descendants if it matches some
+    /// `(sel, mask)` here with `(mask & diff) != 0`.
+    pub fn interaction_ancestor_compounds(&self, out: &mut Vec<(Selector, u16)>) {
+        const INTERACTION: u16 = ElementState::HOVER.0
+            | ElementState::ACTIVE.0
+            | ElementState::FOCUS.0
+            | ElementState::FOCUS_VISIBLE.0
+            | ElementState::FOCUS_WITHIN.0;
+
+        fn simple_interaction_mask(s: &Simple) -> u16 {
+            match s {
+                Simple::State(st) => st.0 & INTERACTION,
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => list
+                    .iter()
+                    .fold(0, |acc, sel| acc | selector_interaction_mask(sel)),
+                Simple::Has(list) => list
+                    .iter()
+                    .fold(0, |acc, (_, sel)| acc | selector_interaction_mask(sel)),
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
+                    selector_interaction_mask(arg)
+                }
+                _ => 0,
+            }
+        }
+        fn selector_interaction_mask(sel: &Selector) -> u16 {
+            let mut m = 0u16;
+            for c in &sel.compounds {
+                for s in &c.simples {
+                    m |= simple_interaction_mask(s);
+                }
+            }
+            for s in sel.slotted.iter().flatten() {
+                m |= simple_interaction_mask(s);
+            }
+            m
+        }
+        fn push_compound(compound: &Compound, out: &mut Vec<(Selector, u16)>) {
+            let mask = compound
+                .simples
+                .iter()
+                .fold(0, |acc, s| acc | simple_interaction_mask(s));
+            if mask != 0 {
+                let simples: Vec<Simple> = compound
+                    .simples
+                    .iter()
+                    .filter(|s| simple_interaction_mask(s) == 0 && !s.uses_has())
+                    .cloned()
+                    .collect();
+                let sel = compound_selector(simples);
+                if let Some(existing) = out.iter_mut().find(|(s, _)| *s == sel) {
+                    existing.1 |= mask;
+                } else {
+                    out.push((sel, mask));
+                }
+            }
+        }
+        fn visit_selector(sel: &Selector, include_subject: bool, out: &mut Vec<(Selector, u16)>) {
+            let start = if include_subject { 0 } else { 1 };
+            for compound in sel.compounds.iter().skip(start) {
+                push_compound(compound, out);
+            }
+            for compound in &sel.compounds {
+                for s in &compound.simples {
+                    match s {
+                        Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                            for inner in list {
+                                visit_selector(inner, include_subject, out);
+                            }
+                        }
+                        Simple::HostContext(arg) => {
+                            // `:host-context(...)` matches any ancestor of the shadow host.
+                            visit_selector(arg, true, out);
+                        }
+                        Simple::Host(Some(arg)) => {
+                            visit_selector(arg, include_subject, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        visit_selector(self, false, out);
+    }
+
     /// Whether the selector has a `+` or `~` combinator (at any depth), so an
     /// element's match can depend on its earlier siblings' attributes and state.
     pub fn uses_sibling_combinators(&self) -> bool {
