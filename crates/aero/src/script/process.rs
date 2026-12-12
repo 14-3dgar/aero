@@ -734,16 +734,29 @@ fn raster_job(
             let updated = if let Some((old, image)) = last.as_mut()
                 && old.viewport.width == job.viewport.width
                 && old.viewport.height == job.viewport.height
-                && old.viewport.scroll_y.to_bits() == job.viewport.scroll_y.to_bits()
                 && old.offsets == job.offsets
             {
-                crate::render::rerasterize_diff(
-                    &old.list,
-                    &job.list,
-                    image,
-                    job.viewport.scroll_y,
-                    &job.offsets,
-                )
+                let scroll_ok = if old.viewport.scroll_y.to_bits()
+                    == job.viewport.scroll_y.to_bits()
+                {
+                    true
+                } else {
+                    crate::render::scroll_image(
+                        &old.list,
+                        image,
+                        old.viewport.scroll_y,
+                        job.viewport.scroll_y,
+                        &old.offsets,
+                    )
+                };
+                scroll_ok
+                    && crate::render::rerasterize_diff(
+                        &old.list,
+                        &job.list,
+                        image,
+                        job.viewport.scroll_y,
+                        &job.offsets,
+                    )
             } else {
                 false
             };

@@ -707,18 +707,54 @@ impl Driver {
             match command {
                 Ok(command) => {
                     // Apply everything queued before running the page again;
-                    // only the newest of consecutive pointer moves matters.
+                    // coalesce consecutive pointer moves (keep newest) and
+                    // consecutive wheel events with the same epoch/modifiers
+                    // (sum deltas, keep newest pointer position).
                     let mut queued = std::iter::once(command)
                         .chain(commands.try_iter())
                         .collect::<Vec<_>>()
                         .into_iter()
                         .peekable();
-                    while let Some(command) = queued.next() {
-                        if !(is_pointer_move(&command)
-                            && queued.peek().is_some_and(is_pointer_move))
+                    while let Some(mut command) = queued.next() {
+                        if is_pointer_move(&command)
+                            && queued.peek().is_some_and(is_pointer_move)
                         {
-                            self.handle(command);
+                            continue;
                         }
+                        if let Command::Input {
+                            epoch,
+                            event:
+                                InputEvent::Wheel {
+                                    x,
+                                    y,
+                                    dx,
+                                    dy,
+                                    modifiers,
+                                },
+                        } = &mut command
+                        {
+                            while let Some(Command::Input {
+                                epoch: next_epoch,
+                                event:
+                                    InputEvent::Wheel {
+                                        x: next_x,
+                                        y: next_y,
+                                        dx: next_dx,
+                                        dy: next_dy,
+                                        modifiers: next_mods,
+                                    },
+                            }) = queued.peek()
+                                && *next_epoch == *epoch
+                                && *next_mods == *modifiers
+                            {
+                                *x = *next_x;
+                                *y = *next_y;
+                                *dx += *next_dx;
+                                *dy += *next_dy;
+                                queued.next();
+                            }
+                        }
+                        self.handle(command);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}

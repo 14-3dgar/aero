@@ -693,6 +693,13 @@ fn refresh_revision() {
         with_loop(|event_loop| event_loop.revision = revision);
     }
 }
+pub(super) fn note_scroll() {
+    with_loop(|event_loop| {
+        if !event_loop.renders.is_empty() {
+            event_loop.render_forced = true;
+        }
+    });
+}
 pub(super) fn next(horizon: f64) -> Option<Task> {
     refresh_revision();
     with_loop(|event_loop| event_loop.next(horizon)).flatten()

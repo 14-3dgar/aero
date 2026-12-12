@@ -1625,7 +1625,11 @@ impl Agent {
         let mut view = view.borrow_mut();
         if view.inputs.scroll_y != y {
             view.inputs.scroll_y = y;
-            self.touch();
+            if index != 0 {
+                self.touch();
+            } else {
+                super::event_loop::note_scroll();
+            }
         }
         Ok(y)
     }
