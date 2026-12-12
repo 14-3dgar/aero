@@ -133,7 +133,10 @@ struct Layout<'a> {
     /// Link target of an `<a>` around a block laid out inside an inline (block-in-inline).
     link: Option<String>,
     /// `counter()`/`counters()` texts of pseudo-elements.
-    counter_texts: super::counters::CounterTexts,
+    counter_texts: std::sync::Arc<super::counters::CounterTexts>,
+    /// Whether `counter_texts` is identical to `memo.counters` (so unchanged
+    /// subtrees can skip walking even on documents that use CSS counters).
+    counters_unchanged: bool,
     /// Tree order of the containing block of the absolutely positioned box about to be laid out.
     abs_cb_order: Option<u32>,
     /// The tree order of the absolutely positioned box laid out next
@@ -202,7 +205,7 @@ impl MemoStyles {
 pub(crate) struct LayoutMemo {
     version: u64,
     styles: MemoStyles,
-    counters: super::counters::CounterTexts,
+    counters: std::sync::Arc<super::counters::CounterTexts>,
     blocks: aero_style::FxHashMap<MemoKey, MemoBlock>,
     flex: aero_style::FxHashMap<MemoKey, MemoFlex>,
     /// The image list the kept items index.
@@ -1911,13 +1914,14 @@ impl<'a> Layout<'a> {
             ]
             .iter()
             .all(|&p| same(self.styled.pseudo_for(e, p), memo.styles.get(id, Some(p))))
-            && [
-                PseudoElement::Before,
-                PseudoElement::After,
-                PseudoElement::Marker,
-            ]
-            .iter()
-            .all(|&p| self.counter_texts.get(&(id, p)) == memo.counters.get(&(id, p)))
+            && (self.counters_unchanged
+                || [
+                    PseudoElement::Before,
+                    PseudoElement::After,
+                    PseudoElement::Marker,
+                ]
+                .iter()
+                .all(|&p| self.counter_texts.get(&(id, p)) == memo.counters.get(&(id, p))))
     }
 
     fn flat_children_of(&self, id: NodeId) -> Vec<NodeId> {
@@ -1935,8 +1939,7 @@ impl<'a> Layout<'a> {
         // were kept by the same layout). Counters depend on earlier elements
         // and canvases change without their node, so those documents walk.
         if self.styled.is_unchanged(self.doc, root)
-            && self.counter_texts.is_empty()
-            && memo.counters.is_empty()
+            && self.counters_unchanged
             && !self.doc.has_canvas_elements()
         {
             return true;
@@ -2003,7 +2006,7 @@ impl<'a> Layout<'a> {
         LayoutMemo {
             version: self.doc.version(),
             styles,
-            counters: std::mem::take(&mut self.counter_texts),
+            counters: std::sync::Arc::clone(&self.counter_texts),
             blocks: blocks
                 .into_iter()
                 .filter(|(_, entry)| entry.escaped.deferred.is_empty())
@@ -6577,6 +6580,34 @@ pub(crate) type LaidOut<'a> = (
     Option<std::sync::Arc<crate::style::ContainerSizes>>,
 );
 
+fn same_counter_props(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    (a.display == Display::None) == (b.display == Display::None)
+        && a.counter_reset == b.counter_reset
+        && a.counter_increment == b.counter_increment
+        && a.counter_set == b.counter_set
+}
+
+fn can_reuse_counters(styled: &StyledDocument<'_>, prior: &MemoStyles) -> bool {
+    for (el, style) in &styled.tree.styles {
+        let Some(prev) = prior.get(el.id, None) else {
+            return false;
+        };
+        if !std::sync::Arc::ptr_eq(style, prev) && !same_counter_props(style, prev) {
+            return false;
+        }
+        for pseudo in [PseudoElement::Before, PseudoElement::After] {
+            match (styled.pseudo_for(*el, pseudo), prior.get(el.id, Some(pseudo))) {
+                (None, None) => {}
+                (Some(a), Some(b))
+                    if std::sync::Arc::ptr_eq(a, b)
+                        || (same_counter_props(a, b) && a.content == b.content) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 /// `layout_document_with_styles` that replays the unchanged parts of `memo`,
 /// the same document's previous layout under the same viewport, resources and
 /// fonts (the caller checks those), and returns this layout's memo if `keep`.
@@ -6601,6 +6632,21 @@ pub(crate) fn layout_document_memo<'a>(
         width: width as f32,
         height: height as f32,
     };
+    let (counter_texts, counters_unchanged) = if let Some(m) = memo.as_ref()
+        && !styled.uses_counters
+        && m.counters.is_empty()
+    {
+        (std::sync::Arc::clone(&m.counters), true)
+    } else if let Some(m) = memo.as_ref()
+        && document.version() == m.version
+        && can_reuse_counters(styled, &m.styles)
+    {
+        (std::sync::Arc::clone(&m.counters), true)
+    } else {
+        let computed = std::sync::Arc::new(super::counters::compute(document, styled));
+        let unchanged = memo.as_ref().is_some_and(|m| *computed == *m.counters);
+        (computed, unchanged)
+    };
     let mut layout = Layout {
         doc: document,
         styled,
@@ -6619,7 +6665,8 @@ pub(crate) fn layout_document_memo<'a>(
         image_list: Default::default(),
         next_anchor: 0,
         link: None,
-        counter_texts: super::counters::compute(document, styled),
+        counter_texts,
+        counters_unchanged,
         abs_cb_order: None,
         abs_tree_order: None,
         container_sizes: Default::default(),
