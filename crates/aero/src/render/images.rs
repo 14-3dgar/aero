@@ -1115,9 +1115,18 @@ impl SvgMemo {
 type SubtreeStyles = Arc<[Arc<aero_style::ComputedStyle>]>;
 
 #[derive(Clone)]
+struct SvgDep {
+    target_id: Box<str>,
+    node: Option<NodeId>,
+    /// Subtree styles of an external sprite target (`None` when unresolved or
+    /// inside the `<svg>` itself, whose styles are already in `SvgEntry::styles`).
+    styles: Option<SubtreeStyles>,
+}
+
+#[derive(Clone)]
 struct SvgEntry {
     styles: SubtreeStyles,
-    deps: Arc<[(NodeId, SubtreeStyles)]>,
+    deps: Arc<[SvgDep]>,
     has_sprites: bool,
     image: SvgImage,
 }
@@ -1192,17 +1201,21 @@ fn entry_deps_match(
     if !entry.has_sprites {
         return true;
     }
-    if prior.id_epoch != id_epoch {
-        return false;
-    }
-    entry.deps.iter().all(|(dep, dep_styles)| {
-        if doc.get(*dep).is_none() {
+    let id_changed = prior.id_epoch != id_epoch;
+    entry.deps.iter().all(|dep| {
+        if id_changed && doc.indexed_ids_under(doc.root, &dep.target_id) != Some(dep.node) {
             return false;
         }
-        if max_touched.is_none() && doc.subtree_generation(*dep) > prior.generation {
+        let (Some(node), Some(dep_styles)) = (dep.node, dep.styles.as_ref()) else {
+            return true;
+        };
+        if doc.get(node).is_none() {
             return false;
         }
-        subtree_styles_match(doc, styled, *dep, max_touched, dep_styles, walk)
+        if max_touched.is_none() && doc.subtree_generation(node) > prior.generation {
+            return false;
+        }
+        subtree_styles_match(doc, styled, node, max_touched, dep_styles, walk)
     })
 }
 
@@ -1213,12 +1226,19 @@ fn entry_can_prune(
     doc: &Document,
     styled: &crate::style::StyledDocument<'_>,
 ) -> bool {
-    !entry.has_sprites
-        || (prior.id_epoch == id_epoch
-            && entry
-                .deps
-                .iter()
-                .all(|(dep, _)| doc.get(*dep).is_some() && styled.is_unchanged(doc, *dep)))
+    if !entry.has_sprites {
+        return true;
+    }
+    let id_changed = prior.id_epoch != id_epoch;
+    entry.deps.iter().all(|dep| {
+        if id_changed && doc.indexed_ids_under(doc.root, &dep.target_id) != Some(dep.node) {
+            return false;
+        }
+        match (dep.node, dep.styles.as_ref()) {
+            (Some(node), Some(_)) => doc.get(node).is_some() && styled.is_unchanged(doc, node),
+            _ => true,
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1304,7 +1324,7 @@ fn resolve_inline_svg(
     }
 
     let has_sprites = !wanted.is_empty();
-    let mut deps: Vec<(NodeId, SubtreeStyles)> = Vec::new();
+    let mut deps: Vec<SvgDep> = Vec::new();
     if has_sprites {
         let inside: aero_style::FxHashSet<NodeId> = inside_nodes.into_iter().collect();
         for target in wanted {
@@ -1312,13 +1332,26 @@ fn resolve_inline_svg(
                 Some(hit) => hit,
                 None => by_id.get_or_insert_with(|| ids(doc)).get(&target).copied(),
             };
-            if let Some(node) = found
-                && !inside.contains(&node)
-            {
-                if !deps.iter().any(|(d, _)| *d == node) {
-                    deps.push((node, collect_subtree_styles(doc, styled, node, walk)));
-                }
-                serialize_svg(doc, styled, node, "", &mut defs, 1);
+            let is_external = found.is_some_and(|node| !inside.contains(&node));
+            if !deps.iter().any(|d| &*d.target_id == target.as_str()) {
+                let dep_styles = if is_external {
+                    Some(collect_subtree_styles(
+                        doc,
+                        styled,
+                        found.expect("external"),
+                        walk,
+                    ))
+                } else {
+                    None
+                };
+                deps.push(SvgDep {
+                    target_id: target.into_boxed_str(),
+                    node: found,
+                    styles: dep_styles,
+                });
+            }
+            if is_external {
+                serialize_svg(doc, styled, found.expect("external"), "", &mut defs, 1);
             }
         }
     }

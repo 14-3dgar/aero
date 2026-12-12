@@ -916,6 +916,7 @@ struct RuleData {
     has_anchors: std::sync::OnceLock<Option<Arc<[crate::selector::HasAnchor]>>>,
     nth_ancestor_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u8)]>>,
     interaction_ancestor_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u16)]>>,
+    interaction_sibling_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u16)]>>,
 }
 
 /// The rules of the sheets of one shadow tree scope (CSS Scoping 1).
@@ -1175,6 +1176,25 @@ impl Stylist {
                 let mut out = Vec::new();
                 for s in &rules.selectors {
                     s.selector.interaction_ancestor_compounds(&mut out);
+                }
+                out.into()
+            })
+            .clone()
+    }
+
+    /// Compounds to the left of `+`/`~` that test interaction states, stripped
+    /// of those state checks.
+    pub fn interaction_sibling_compounds(&mut self) -> Arc<[(crate::selector::Selector, u16)]> {
+        self.rebuild();
+        let rules = &self.rules;
+        rules
+            .interaction_sibling_compounds
+            .get_or_init(|| {
+                let mut out = Vec::new();
+                for s in &rules.selectors {
+                    if s.selector.uses_sibling_combinators() {
+                        s.selector.interaction_sibling_compounds(&mut out);
+                    }
                 }
                 out.into()
             })
@@ -2254,6 +2274,10 @@ impl RuleData {
         if let Some(prev) = self.interaction_ancestor_compounds.get() {
             let _ = interaction_ancestor_compounds.set(prev.clone());
         }
+        let interaction_sibling_compounds = std::sync::OnceLock::new();
+        if let Some(prev) = self.interaction_sibling_compounds.get() {
+            let _ = interaction_sibling_compounds.set(prev.clone());
+        }
         Self {
             keyframes: self.keyframes.clone(),
             selectors: self.selectors.clone(),
@@ -2268,6 +2292,7 @@ impl RuleData {
             has_anchors,
             nth_ancestor_compounds,
             interaction_ancestor_compounds,
+            interaction_sibling_compounds,
         }
     }
 
@@ -2459,6 +2484,28 @@ impl RuleData {
                 combined.into()
             };
             let _ = self.interaction_ancestor_compounds.set(next_ia);
+        }
+        if let Some(prev_is) = self.interaction_sibling_compounds.take() {
+            let mut extra = Vec::new();
+            for s in added {
+                if s.selector.uses_sibling_combinators() {
+                    s.selector.interaction_sibling_compounds(&mut extra);
+                }
+            }
+            let next_is = if extra.is_empty() {
+                prev_is
+            } else {
+                let mut combined = prev_is.to_vec();
+                for (sel, mask) in extra {
+                    if let Some(existing) = combined.iter_mut().find(|(s, _)| *s == sel) {
+                        existing.1 |= mask;
+                    } else {
+                        combined.push((sel, mask));
+                    }
+                }
+                combined.into()
+            };
+            let _ = self.interaction_sibling_compounds.set(next_is);
         }
     }
 
