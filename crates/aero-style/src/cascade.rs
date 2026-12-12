@@ -911,6 +911,8 @@ struct RuleData {
     uses_has: bool,
     /// Whether any selector uses `+` or `~`, computed during indexing.
     uses_sibling_combinators: bool,
+    /// Interaction `ElementState` bits that appear on the left of `+`/`~`.
+    interaction_sibling_states: u16,
     has_anchors: std::sync::OnceLock<Option<Arc<[crate::selector::HasAnchor]>>>,
     nth_ancestor_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u8)]>>,
 }
@@ -1164,6 +1166,11 @@ impl Stylist {
     pub fn uses_sibling_combinators(&mut self) -> bool {
         self.rebuild();
         self.rules.uses_sibling_combinators
+    }
+
+    pub fn interaction_sibling_states(&mut self) -> u16 {
+        self.rebuild();
+        self.rules.interaction_sibling_states
     }
 
     fn rebuild(&mut self) {
@@ -2234,6 +2241,7 @@ impl RuleData {
             has_layers: self.has_layers,
             uses_has: self.uses_has,
             uses_sibling_combinators: self.uses_sibling_combinators,
+            interaction_sibling_states: self.interaction_sibling_states,
             has_anchors,
             nth_ancestor_compounds,
         }
@@ -2312,6 +2320,9 @@ impl RuleData {
                 }
                 if !self.uses_sibling_combinators && selector.uses_sibling_combinators() {
                     self.uses_sibling_combinators = true;
+                }
+                if selector.uses_sibling_combinators() {
+                    self.interaction_sibling_states |= selector.interaction_sibling_states();
                 }
                 self.selectors.push(IndexedSelector {
                     selector: selector.clone(),

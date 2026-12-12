@@ -510,6 +510,92 @@ impl Selector {
         }) || self.slotted.iter().flatten().any(simple)
     }
 
+    /// Bitmask of interaction [`ElementState`] flags (`HOVER`, `ACTIVE`,
+    /// `FOCUS`, `FOCUS_VISIBLE`, `FOCUS_WITHIN`) that appear on the left side
+    /// of a `+` or `~` combinator (or inside `:has(+ ...)` / `:has(~ ...)`).
+    /// Only changes to these states can affect following siblings.
+    pub fn interaction_sibling_states(&self) -> u16 {
+        const INTERACTION: u16 = ElementState::HOVER.0
+            | ElementState::ACTIVE.0
+            | ElementState::FOCUS.0
+            | ElementState::FOCUS_VISIBLE.0
+            | ElementState::FOCUS_WITHIN.0;
+
+        fn any_interaction_in_simple(s: &Simple) -> u16 {
+            match s {
+                Simple::State(st) => st.0 & INTERACTION,
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => list
+                    .iter()
+                    .fold(0, |acc, sel| acc | any_interaction_in_selector(sel)),
+                Simple::Has(list) => list
+                    .iter()
+                    .fold(0, |acc, (_, sel)| acc | any_interaction_in_selector(sel)),
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
+                    any_interaction_in_selector(arg)
+                }
+                _ => 0,
+            }
+        }
+
+        fn any_interaction_in_selector(sel: &Selector) -> u16 {
+            let mut bits = 0u16;
+            for c in &sel.compounds {
+                for s in &c.simples {
+                    bits |= any_interaction_in_simple(s);
+                }
+            }
+            for s in sel.slotted.iter().flatten() {
+                bits |= any_interaction_in_simple(s);
+            }
+            bits
+        }
+
+        fn nested_sibling_interaction(s: &Simple) -> u16 {
+            match s {
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => list
+                    .iter()
+                    .fold(0, |acc, sel| acc | sel.interaction_sibling_states()),
+                Simple::Has(list) => list.iter().fold(0, |acc, (combinator, sel)| {
+                    let direct = if matches!(
+                        combinator,
+                        Combinator::NextSibling | Combinator::SubsequentSibling
+                    ) {
+                        any_interaction_in_selector(sel)
+                    } else {
+                        0
+                    };
+                    acc | direct | sel.interaction_sibling_states()
+                }),
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => {
+                    arg.interaction_sibling_states()
+                }
+                _ => 0,
+            }
+        }
+
+        let mut bits = 0u16;
+        let mut seen_sibling = false;
+        for c in &self.compounds {
+            for s in &c.simples {
+                if seen_sibling {
+                    bits |= any_interaction_in_simple(s);
+                } else {
+                    bits |= nested_sibling_interaction(s);
+                }
+            }
+            if matches!(
+                c.combinator,
+                Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+            ) {
+                seen_sibling = true;
+            }
+        }
+        for s in self.slotted.iter().flatten() {
+            bits |= nested_sibling_interaction(s);
+        }
+        bits
+    }
+
     /// Whether matching may depend on an ancestor's position among its
     /// siblings, its siblings or its descendants (`:nth-*`, `:empty`, `:has()`,
     /// `+`/`~`), not only on the ancestor's own name, id, classes,

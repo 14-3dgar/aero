@@ -743,17 +743,7 @@ fn apply_filters(layer: &mut Vec<Pixel>, width: usize, height: usize, filters: &
                 }
             }
             F::Blur(radius) => {
-                let sigma = radius;
-                let mut channel = vec![0f32; width * height];
-                for c in 0..4 {
-                    for (i, p) in layer.iter().enumerate() {
-                        channel[i] = p[c];
-                    }
-                    blur(&mut channel, width, height, sigma);
-                    for (i, p) in layer.iter_mut().enumerate() {
-                        p[c] = channel[i];
-                    }
-                }
+                blur_rgba(layer, width, height, radius);
             }
             F::DropShadow {
                 dx,
@@ -992,6 +982,126 @@ fn fill_ring(
     }
 }
 
+/// Three box-blur passes on RGBA pixels directly (4-wide SIMD, single temp buffer).
+fn blur_rgba(pixels: &mut [Pixel], width: usize, height: usize, sigma: f32) {
+    let radius = blur_radius(sigma);
+    if radius == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let mut tmp = vec![[0f32; 4]; pixels.len()];
+    let inv = 1.0 / (2 * radius + 1) as f32;
+    let mut sums = vec![[0f32; 4]; width];
+    for _ in 0..3 {
+        for y in 0..height {
+            box_blur_line_rgba(
+                &pixels[y * width..(y + 1) * width],
+                &mut tmp[y * width..(y + 1) * width],
+                radius,
+                inv,
+            );
+        }
+        box_blur_columns_rgba(&tmp, pixels, width, height, radius, inv, &mut sums);
+    }
+}
+
+fn box_blur_line_rgba(src: &[Pixel], dst: &mut [Pixel], radius: usize, inv: f32) {
+    let n = src.len();
+    let mut sum = [0f32; 4];
+    for p in src.iter().take(radius + 1) {
+        for c in 0..4 {
+            sum[c] += p[c];
+        }
+    }
+    if n > 2 * radius + 1 {
+        for i in 0..radius {
+            dst[i] = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+            let add = src[i + radius + 1];
+            for c in 0..4 {
+                sum[c] += add[c];
+            }
+        }
+        for i in radius..n - radius - 1 {
+            dst[i] = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+            let add = src[i + radius + 1];
+            let sub = src[i - radius];
+            for c in 0..4 {
+                sum[c] += add[c] - sub[c];
+            }
+        }
+        for i in n - radius - 1..n {
+            dst[i] = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+            if i + radius + 1 < n {
+                let add = src[i + radius + 1];
+                for c in 0..4 {
+                    sum[c] += add[c];
+                }
+            }
+            if i >= radius {
+                let sub = src[i - radius];
+                for c in 0..4 {
+                    sum[c] -= sub[c];
+                }
+            }
+        }
+    } else {
+        for i in 0..n {
+            dst[i] = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+            if i + radius + 1 < n {
+                let add = src[i + radius + 1];
+                for c in 0..4 {
+                    sum[c] += add[c];
+                }
+            }
+            if i >= radius {
+                let sub = src[i - radius];
+                for c in 0..4 {
+                    sum[c] -= sub[c];
+                }
+            }
+        }
+    }
+}
+
+fn box_blur_columns_rgba(
+    src: &[Pixel],
+    dst: &mut [Pixel],
+    width: usize,
+    height: usize,
+    radius: usize,
+    inv: f32,
+    sums: &mut [Pixel],
+) {
+    sums.fill([0f32; 4]);
+    for row in src.chunks_exact(width).take(radius + 1) {
+        for (sum, v) in sums.iter_mut().zip(row) {
+            for c in 0..4 {
+                sum[c] += v[c];
+            }
+        }
+    }
+    for y in 0..height {
+        for (d, sum) in dst[y * width..(y + 1) * width].iter_mut().zip(sums.iter()) {
+            *d = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+        }
+        if y + radius + 1 < height {
+            let add = &src[(y + radius + 1) * width..(y + radius + 2) * width];
+            for (sum, v) in sums.iter_mut().zip(add) {
+                for c in 0..4 {
+                    sum[c] += v[c];
+                }
+            }
+        }
+        if y >= radius {
+            let sub = &src[(y - radius) * width..(y - radius + 1) * width];
+            for (sum, v) in sums.iter_mut().zip(sub) {
+                for c in 0..4 {
+                    sum[c] -= v[c];
+                }
+            }
+        }
+    }
+}
+
 /// Three box-blur passes approximate a Gaussian with standard deviation `sigma`.
 fn blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
     let radius = blur_radius(sigma);
@@ -1016,7 +1126,7 @@ fn blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
 /// instead of striding through one column at a time. Each column sees the same
 /// operations in the same order, so results match the per-column version exactly.
 fn box_blur_columns(src: &[f32], dst: &mut [f32], width: usize, height: usize, radius: usize) {
-    let window = (2 * radius + 1) as f32;
+    let inv = 1.0 / (2 * radius + 1) as f32;
     let mut sums = vec![0f32; width];
     for row in src.chunks_exact(width).take(radius + 1) {
         for (sum, v) in sums.iter_mut().zip(row) {
@@ -1025,7 +1135,7 @@ fn box_blur_columns(src: &[f32], dst: &mut [f32], width: usize, height: usize, r
     }
     for y in 0..height {
         for (d, sum) in dst[y * width..(y + 1) * width].iter_mut().zip(&sums) {
-            *d = sum / window;
+            *d = sum * inv;
         }
         if y + radius + 1 < height {
             let add = &src[(y + radius + 1) * width..(y + radius + 2) * width];
@@ -1044,15 +1154,35 @@ fn box_blur_columns(src: &[f32], dst: &mut [f32], width: usize, height: usize, r
 
 fn box_blur_line(src: &[f32], dst: &mut [f32], radius: usize) {
     let n = src.len();
-    let window = (2 * radius + 1) as f32;
+    let inv = 1.0 / (2 * radius + 1) as f32;
     let mut sum: f32 = src.iter().take(radius + 1).sum();
-    for i in 0..n {
-        dst[i] = sum / window;
-        if i + radius + 1 < n {
+    if n > 2 * radius + 1 {
+        for i in 0..radius {
+            dst[i] = sum * inv;
             sum += src[i + radius + 1];
         }
-        if i >= radius {
-            sum -= src[i - radius];
+        for i in radius..n - radius - 1 {
+            dst[i] = sum * inv;
+            sum += src[i + radius + 1] - src[i - radius];
+        }
+        for i in n - radius - 1..n {
+            dst[i] = sum * inv;
+            if i + radius + 1 < n {
+                sum += src[i + radius + 1];
+            }
+            if i >= radius {
+                sum -= src[i - radius];
+            }
+        }
+    } else {
+        for i in 0..n {
+            dst[i] = sum * inv;
+            if i + radius + 1 < n {
+                sum += src[i + radius + 1];
+            }
+            if i >= radius {
+                sum -= src[i - radius];
+            }
         }
     }
 }

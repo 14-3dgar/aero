@@ -1061,6 +1061,7 @@ impl<'a> Snapshot<'a> {
         prior: Option<&StylePrior>,
         skip: bool,
         siblings: bool,
+        interaction_sibling_states: u16,
         dirty_scopes: &aero_style::FxHashSet<u32>,
     ) -> Self {
         let doc = root.doc;
@@ -1171,14 +1172,16 @@ impl<'a> Snapshot<'a> {
                 if interaction_changed
                     && let Some(p) = prior
                 {
-                    let state_changed = p
+                    let diff = p
                         .styles
                         .get(e.id)
-                        .is_none_or(|kept| kept.state != state);
-                    if state_changed {
+                        .map_or(u16::MAX, |kept| kept.state.0 ^ state.0);
+                    if diff != 0 {
                         let bump = p.version.saturating_add(1);
-                        touched = touched.max(bump);
                         self_touched = self_touched.max(bump);
+                        if (diff & interaction_sibling_states) != 0 {
+                            touched = touched.max(bump);
+                        }
                     }
                 }
                 let mut shadow_scope = NONE;
@@ -2111,7 +2114,29 @@ fn style_snapshot_pass<'a>(
     // the snapshot for `:has(+ ...)` / `:has(~ ...)` evaluation).
     let siblings = prior.is_some()
         && (stylist.uses_sibling_combinators() || (skip && stylist.uses_has()));
-    let mut snap = Snapshot::new(root, scopes, prior, skip, siblings, dirty_scopes);
+    let interaction_sibling_states = if prior.is_some() {
+        let mut bits = stylist.interaction_sibling_states();
+        if skip && stylist.uses_has() {
+            // Conservatively keep `:has(+ ...)` / `:has(~ ...)` candidates in snapshot.
+            bits |= aero_style::ElementState::HOVER.0
+                | aero_style::ElementState::ACTIVE.0
+                | aero_style::ElementState::FOCUS.0
+                | aero_style::ElementState::FOCUS_VISIBLE.0
+                | aero_style::ElementState::FOCUS_WITHIN.0;
+        }
+        bits
+    } else {
+        0
+    };
+    let mut snap = Snapshot::new(
+        root,
+        scopes,
+        prior,
+        skip,
+        siblings,
+        interaction_sibling_states,
+        dirty_scopes,
+    );
     let mut has_updates = Vec::new();
     if let Some(prior) = prior
         && stylist.uses_has()
@@ -3408,7 +3433,7 @@ mod tests {
         let expected = stylist.style_tree(root, presentational_hints);
         assert!(expected.styles.len() > PARALLEL_STYLE_MIN_ELEMENTS);
         let parallel = style_snapshot(&mut stylist, root, &scopes, |_| None, None);
-        let snap = Snapshot::new(root, &scopes, None, false, false, &Default::default());
+        let snap = Snapshot::new(root, &scopes, None, false, false, 0, &Default::default());
         let first = snap.element(0).unwrap();
         let sequential = snap.dom_tree(
             &doc,
