@@ -184,6 +184,29 @@ enum MenuAction {
     Back,
     Forward,
     Reload,
+    ToggleBookmark,
+}
+
+/// Saved state of a closed tab so Ctrl+Shift+T restores its history, scroll
+/// position, and strip position.
+struct ClosedTab {
+    location: Location,
+    root: PathBuf,
+    history: Vec<HistoryEntry>,
+    forward: Vec<HistoryEntry>,
+    scroll_y: f32,
+    index: usize,
+}
+
+/// Actions offered when right-clicking a tab in the tab strip.
+#[derive(Clone)]
+enum TabMenuAction {
+    Reload(u64),
+    Duplicate(u64),
+    Close(u64),
+    CloseOthers(u64),
+    CloseRight(u64),
+    ReopenClosed,
 }
 
 /// What a tab asks of the window.
@@ -314,8 +337,8 @@ struct Browser {
     tabs: Vec<Tab>,
     /// The shown tab.
     active: usize,
-    /// Addresses of closed tabs, most recent last (Ctrl+Shift+T).
-    closed: Vec<(String, PathBuf)>,
+    /// Closed tabs, most recent last (Ctrl+Shift+T).
+    closed: Vec<ClosedTab>,
     next_id: u64,
     factory: TabFactory,
     /// Images of closed tabs, released at the next render.
@@ -325,6 +348,8 @@ struct Browser {
     address_focus: FocusHandle,
     /// The address being typed, while the address bar has focus.
     address: Option<address::LineEdit>,
+    /// Original typed address text preserved while arrowing through suggestions.
+    address_typed: Option<String>,
     /// Dialogs pages opened, oldest first; each tab shows its first.
     dialogs: Vec<PendingDialog>,
     /// The dialog shown last, and a shown prompt's text.
@@ -340,10 +365,16 @@ struct Browser {
     /// Avoids double-calling `drive_tabs` when `woken` just drove before `render()`.
     just_drove: bool,
     /// The shown select list: (tab id, its `popups` count) when it opened,
-    /// the highlighted entry, and its focus.
+    /// the highlighted entry, its scroll handle, type-ahead buffer, and focus.
     shown_popup: Option<(u64, u64)>,
     popup_highlight: usize,
+    popup_scroll: gpui::ScrollHandle,
+    popup_typeahead: (String, std::time::Instant),
     popup_focus: FocusHandle,
+    /// Highlighted entry in the page context menu for keyboard navigation.
+    menu_highlight: Option<usize>,
+    /// Right-click context menu on a tab in the tab strip: (tab_id, window_x).
+    tab_menu: Option<(u64, f32)>,
     /// Page zoom of each site (host) zoomed away from 100%.
     zooms: std::collections::HashMap<String, f32>,
     /// The session as last saved.
@@ -546,13 +577,21 @@ impl Tab {
         true
     }
 
-    /// Stops a navigation still waiting for its response.
+    /// Stops a navigation waiting for its response or an in-progress live load.
     fn stop(&mut self) -> bool {
-        if !self.awaiting_response() {
-            return false;
+        if self.awaiting_response() {
+            self.restore_shown();
+            return true;
         }
-        self.restore_shown();
-        true
+        if self.load_progress().is_some() {
+            #[cfg(feature = "script")]
+            if let Page::Live(live) = &self.page {
+                live.page.stop();
+            }
+            self.status.clear();
+            return true;
+        }
+        false
     }
 
     /// How far the shown page has loaded (None: loaded): waiting for the
@@ -1421,7 +1460,17 @@ impl Browser {
         }
         let mut tab = self.tabs.remove(index);
         if tab.location != Location::Blank {
-            self.closed.push((tab.shown_url(), tab.root.clone()));
+            self.closed.push(ClosedTab {
+                location: tab.location.clone(),
+                root: tab.root.clone(),
+                history: std::mem::take(&mut tab.history),
+                forward: std::mem::take(&mut tab.forward),
+                scroll_y: tab.presented.0,
+                index,
+            });
+            if self.closed.len() > 32 {
+                self.closed.remove(0);
+            }
         }
         self.retired.append(&mut tab.retired);
         self.retired.extend(tab.image.take());
@@ -1430,6 +1479,7 @@ impl Browser {
         }
         if closing_active {
             self.address = None;
+            self.address_typed = None;
             self.suggestions.clear();
             self.suggestion = None;
             self.load_deferred();
@@ -1443,16 +1493,54 @@ impl Browser {
     }
 
     fn reopen_tab(&mut self, window: &mut Window) {
-        let Some((url, root)) = self.closed.pop() else {
+        let Some(closed) = self.closed.pop() else {
             return;
         };
-        match address::parse(&url) {
-            Ok((location, parsed_root)) => {
-                self.add_tab(location, parsed_root.or(Some(root)), true);
-                window.focus(&self.focus);
-            }
-            Err(error) => self.tab_mut().status = format!("{error:#}"),
+        let viewport = self.tabs.get(self.active).map_or((1000, 680), |t| t.viewport);
+        self.next_id += 1;
+        let mut tab = self
+            .factory
+            .tab(self.next_id, Location::Blank, closed.root, viewport);
+        tab.history = closed.history;
+        tab.forward = closed.forward;
+        if closed.scroll_y > 0. {
+            tab.pending_scroll = Some(closed.scroll_y);
         }
+        if let Err(error) = tab.navigate(closed.location, false) {
+            tab.status = format!("Navigation refused: {error:#}");
+        }
+        let at = closed.index.min(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.active = at;
+        self.address = None;
+        self.address_typed = None;
+        window.focus(&self.focus);
+    }
+
+    fn duplicate_tab(&mut self, index: usize, window: &mut Window) {
+        let Some(src) = self.tabs.get(index) else {
+            return;
+        };
+        let location = src.location.clone();
+        let root = src.root.clone();
+        let viewport = src.viewport;
+        let scroll_y = src.presented.0;
+        self.next_id += 1;
+        let mut tab = self
+            .factory
+            .tab(self.next_id, Location::Blank, root, viewport);
+        if scroll_y > 0. {
+            tab.pending_scroll = Some(scroll_y);
+        }
+        if let Err(error) = tab.navigate(location, false) {
+            tab.status = format!("Navigation refused: {error:#}");
+        }
+        let at = index + 1;
+        self.tabs.insert(at, tab);
+        self.active = at;
+        self.address = None;
+        self.address_typed = None;
+        window.focus(&self.focus);
     }
 
     /// Drives every tab's page (the shown one presents its frames) and acts
@@ -1814,7 +1902,7 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(popup) = &self.tab().select_popup else {
+        let Some(popup) = &self.tabs[self.active].select_popup else {
             return;
         };
         let choosable = |entry: &usize| {
@@ -1825,30 +1913,90 @@ impl Browser {
         };
         let count = popup.options.len();
         let current = self.popup_highlight;
+        let mut moved = false;
         match event.keystroke.key.as_str() {
             "down" => {
                 if let Some(next) = (current + 1..count).find(choosable) {
                     self.popup_highlight = next;
+                    moved = true;
                 }
             }
             "up" => {
                 if let Some(previous) = (0..current).rev().find(choosable) {
                     self.popup_highlight = previous;
+                    moved = true;
+                }
+            }
+            "pagedown" => {
+                let target = (current + 10).min(count.saturating_sub(1));
+                if let Some(next) = (target..count)
+                    .find(choosable)
+                    .or_else(|| (current + 1..=target).rev().find(choosable))
+                {
+                    self.popup_highlight = next;
+                    moved = true;
+                }
+            }
+            "pageup" => {
+                let target = current.saturating_sub(10);
+                if let Some(prev) = (0..=target)
+                    .rev()
+                    .find(choosable)
+                    .or_else(|| (target..current).find(choosable))
+                {
+                    self.popup_highlight = prev;
+                    moved = true;
                 }
             }
             "home" => {
                 if let Some(first) = (0..count).find(choosable) {
                     self.popup_highlight = first;
+                    moved = true;
                 }
             }
             "end" => {
                 if let Some(last) = (0..count).rev().find(choosable) {
                     self.popup_highlight = last;
+                    moved = true;
                 }
             }
             "enter" | "space" => self.close_popup(Some(current), window),
             "escape" | "tab" => self.close_popup(None, window),
+            _ if !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.platform
+                && let Some(ch) = event.keystroke.key_char.as_deref()
+                && !ch.is_empty()
+                && !ch.chars().any(char::is_control) =>
+            {
+                let now = std::time::Instant::now();
+                if now.duration_since(self.popup_typeahead.1)
+                    > std::time::Duration::from_millis(800)
+                {
+                    self.popup_typeahead.0.clear();
+                }
+                self.popup_typeahead.0.push_str(&ch.to_lowercase());
+                self.popup_typeahead.1 = now;
+                let prefix = self.popup_typeahead.0.clone();
+                let found = ((current + 1)..count)
+                    .chain(0..=current)
+                    .find(|i| {
+                        choosable(i)
+                            && popup.options[*i]
+                                .label
+                                .trim()
+                                .to_lowercase()
+                                .starts_with(&prefix)
+                    });
+                if let Some(idx) = found {
+                    self.popup_highlight = idx;
+                    moved = true;
+                }
+            }
             _ => {}
+        }
+        if moved {
+            self.popup_scroll.scroll_to_item(self.popup_highlight);
         }
         cx.stop_propagation();
         cx.notify();
@@ -1912,6 +2060,14 @@ impl Browser {
             entries.push(Some(("Forward".into(), MenuAction::Forward)));
         }
         entries.push(Some(("Reload".into(), MenuAction::Reload)));
+        if matches!(tab.location, Location::Web(_)) {
+            let label = if self.bookmarks.contains(&tab.shown_url()) {
+                "Remove bookmark"
+            } else {
+                "Bookmark page"
+            };
+            entries.push(Some((label.into(), MenuAction::ToggleBookmark)));
+        }
         entries
     }
 
@@ -1919,6 +2075,7 @@ impl Browser {
     #[cfg(feature = "script")]
     fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_mut().context_menu = None;
+        self.menu_highlight = None;
         window.focus(&self.focus);
         match action {
             MenuAction::OpenInNewTab(url) => self.open_link_in_tab(self.active, url, true),
@@ -1937,6 +2094,7 @@ impl Browser {
             MenuAction::Back => self.tab_mut().traverse(false),
             MenuAction::Forward => self.tab_mut().traverse(true),
             MenuAction::Reload => self.tab_mut().reload(),
+            MenuAction::ToggleBookmark => self.toggle_bookmark(),
         }
     }
 
@@ -1973,6 +2131,7 @@ impl Browser {
                     .h(px(1.))
                     .bg(rgb(0xe3e7ed));
             };
+            let highlighted = self.menu_highlight == Some(index);
             div()
                 .id(("menu-entry", index))
                 .h(px(ROW))
@@ -1984,8 +2143,15 @@ impl Browser {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .cursor_pointer()
+                .when(highlighted, |row| row.bg(rgb(0xe2ebf8)))
                 .hover(|row| row.bg(rgb(0xeef2f7)))
                 .child(label)
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    if this.menu_highlight != Some(index) {
+                        this.menu_highlight = Some(index);
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.menu_action(action.clone(), window, cx);
                     cx.notify();
@@ -1997,6 +2163,7 @@ impl Browser {
                 .inset_0()
                 .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                     this.tab_mut().context_menu = None;
+                    this.menu_highlight = None;
                     window.focus(&this.focus);
                     cx.notify();
                 }))
@@ -2005,12 +2172,41 @@ impl Browser {
                         .id("context-menu")
                         .track_focus(&self.popup_focus)
                         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                            if event.keystroke.key == "escape" {
-                                this.tab_mut().context_menu = None;
-                                window.focus(&this.focus);
-                                cx.notify();
+                            let Some(menu) = this.tab().context_menu.clone() else {
+                                return;
+                            };
+                            let entries = this.menu_entries(&menu);
+                            let actionable = |i: &usize| entries.get(*i).is_some_and(Option::is_some);
+                            match event.keystroke.key.as_str() {
+                                "escape" => {
+                                    this.tab_mut().context_menu = None;
+                                    this.menu_highlight = None;
+                                    window.focus(&this.focus);
+                                }
+                                "down" => {
+                                    let start = this.menu_highlight.map_or(0, |i| i + 1);
+                                    this.menu_highlight = (start..entries.len())
+                                        .chain(0..start)
+                                        .find(actionable);
+                                }
+                                "up" => {
+                                    let cur = this.menu_highlight.unwrap_or(entries.len());
+                                    this.menu_highlight = (0..cur)
+                                        .rev()
+                                        .chain((cur..entries.len()).rev())
+                                        .find(actionable);
+                                }
+                                "enter" => {
+                                    if let Some(idx) = this.menu_highlight
+                                        && let Some(Some((_, action))) = entries.get(idx)
+                                    {
+                                        this.menu_action(action.clone(), window, cx);
+                                    }
+                                }
+                                _ => {}
                             }
                             cx.stop_propagation();
+                            cx.notify();
                         }))
                         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                         .absolute()
@@ -2064,8 +2260,16 @@ impl Browser {
                     .text_color(rgb(0x4a5563))
                     .child(option.label.clone());
             }
+            let selected = usize::try_from(popup.selected).ok() == Some(entry);
             let row = row
                 .pl(px(if option.grouped { 20. } else { 8. }))
+                .gap_1()
+                .child(
+                    div()
+                        .w(px(14.))
+                        .flex_none()
+                        .child(if selected { "✓" } else { "" }),
+                )
                 .child(option.label.clone());
             if option.disabled {
                 return row.text_color(rgb(0x9aa3ae));
@@ -2088,19 +2292,17 @@ impl Browser {
             div()
                 .absolute()
                 .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.close_popup(None, window);
-                        cx.notify();
-                    }),
-                )
+                .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                    this.close_popup(None, window);
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .id("select-list")
                         .track_focus(&self.popup_focus)
+                        .track_scroll(&self.popup_scroll)
                         .on_key_down(cx.listener(Self::popup_key))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                         .absolute()
                         .left(px(left))
                         .top(px(top))
@@ -2459,17 +2661,17 @@ impl Browser {
         let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
             let active = index == self.active;
             let id = tab.id;
-            let loading = tab.status == "Loading…";
+            let loading = tab.load_progress().is_some();
             div()
                 .id(("tab", id))
                 .h(px(TAB_STRIP - 6.))
-                .min_w(px(48.))
+                .min_w(px(110.))
                 .max_w(px(220.))
                 .flex_1()
                 .flex()
                 .items_center()
                 .gap_1()
-                .pl_3()
+                .pl_2()
                 .pr_1()
                 .rounded_t(px(6.))
                 .when(active, |tab| tab.bg(rgb(0xffffff)))
@@ -2479,10 +2681,19 @@ impl Browser {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
+                        this.tab_menu = None;
                         if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
                             this.select_tab(index, window);
                             cx.notify();
                         }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        this.tab_menu = Some((id, f32::from(event.position.x)));
+                        cx.stop_propagation();
+                        cx.notify();
                     }),
                 )
                 .on_mouse_up(
@@ -2493,13 +2704,23 @@ impl Browser {
                         }
                     }),
                 )
+                .when(loading, |tab| {
+                    tab.child(
+                        div()
+                            .w(px(7.))
+                            .h(px(7.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(rgb(0x3b82f6)),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_color(rgb(if loading { 0x6b7684 } else { 0x202934 }))
+                        .text_color(rgb(if loading { 0x4a5563 } else { 0x202934 }))
                         .child(Self::tab_label(tab)),
                 )
                 .child(
@@ -2530,7 +2751,18 @@ impl Browser {
             .items_end()
             .gap_1()
             .px_2()
-            .children(tabs)
+            .child(
+                div()
+                    .id("tab-strip-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .flex()
+                    .items_end()
+                    .gap_1()
+                    .children(tabs),
+            )
             .child(
                 div()
                     .id("new-tab")
@@ -2546,13 +2778,129 @@ impl Browser {
                     .hover(|button| button.bg(rgb(0xe2e7ed)))
                     .child("+")
                     .on_click(cx.listener(|this, _, window, cx| {
+                        this.tab_menu = None;
                         this.add_tab(Location::Blank, None, true);
                         this.edit_address(window);
                         cx.notify();
                     })),
             )
     }
+
+    fn tab_menu_view(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let (tab_id, x) = self.tab_menu?;
+        let index = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let mut entries: Vec<Option<(&'static str, TabMenuAction)>> = vec![
+            Some(("Reload tab", TabMenuAction::Reload(tab_id))),
+            Some(("Duplicate tab", TabMenuAction::Duplicate(tab_id))),
+            None,
+            Some(("Close tab", TabMenuAction::Close(tab_id))),
+        ];
+        if self.tabs.len() > 1 {
+            entries.push(Some((
+                "Close other tabs",
+                TabMenuAction::CloseOthers(tab_id),
+            )));
+        }
+        if index + 1 < self.tabs.len() {
+            entries.push(Some((
+                "Close tabs to the right",
+                TabMenuAction::CloseRight(tab_id),
+            )));
+        }
+        if !self.closed.is_empty() {
+            entries.push(None);
+            entries.push(Some(("Reopen closed tab", TabMenuAction::ReopenClosed)));
+        }
+        let left = x.clamp(4., (self.tab().surface.0 as f32 - 210.).max(4.));
+        let rows = entries.into_iter().enumerate().map(|(i, entry)| {
+            let Some((label, action)) = entry else {
+                return div()
+                    .id(("tab-menu-sep", i))
+                    .my(px(4.))
+                    .h(px(1.))
+                    .bg(rgb(0xe3e7ed));
+            };
+            div()
+                .id(("tab-menu-entry", i))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .px_3()
+                .text_sm()
+                .text_color(rgb(0x202934))
+                .cursor_pointer()
+                .hover(|row| row.bg(rgb(0xeef2f7)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.tab_menu = None;
+                    match action {
+                        TabMenuAction::Reload(id) => {
+                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                                tab.reload();
+                            }
+                        }
+                        TabMenuAction::Duplicate(id) => {
+                            if let Some(idx) = this.tabs.iter().position(|t| t.id == id) {
+                                this.duplicate_tab(idx, window);
+                            }
+                        }
+                        TabMenuAction::Close(id) => {
+                            if let Some(idx) = this.tabs.iter().position(|t| t.id == id) {
+                                this.close_tab(idx, window, cx);
+                            }
+                        }
+                        TabMenuAction::CloseOthers(id) => {
+                            if let Some(keep) = this.tabs.iter().position(|t| t.id == id) {
+                                for idx in (0..this.tabs.len()).rev() {
+                                    if idx != keep {
+                                        this.close_tab(idx, window, cx);
+                                    }
+                                }
+                            }
+                        }
+                        TabMenuAction::CloseRight(id) => {
+                            if let Some(at) = this.tabs.iter().position(|t| t.id == id) {
+                                for idx in (at + 1..this.tabs.len()).rev() {
+                                    this.close_tab(idx, window, cx);
+                                }
+                            }
+                        }
+                        TabMenuAction::ReopenClosed => this.reopen_tab(window),
+                    }
+                    cx.notify();
+                }))
+        });
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    this.tab_menu = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("tab-context-menu")
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                        .absolute()
+                        .left(px(left))
+                        .top(px(TAB_STRIP - 2.))
+                        .w(px(204.))
+                        .py(px(4.))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(0xc3cad4))
+                        .bg(rgb(0xffffff))
+                        .children(rows),
+                ),
+        )
+    }
+
     fn edit_address(&mut self, window: &mut Window) {
+        self.tab_menu = None;
+        self.address_typed = None;
         self.address = Some(address::LineEdit::selected(self.tab().shown_url()));
         window.focus(&self.address_focus);
     }
@@ -2598,12 +2946,15 @@ impl Browser {
             return;
         }
         match (keystroke.key.as_str(), command, alt, shift) {
-            ("l", true, false, false) | ("d", false, true, false) | ("f6", false, false, false) => {
-                self.edit_address(window)
-            }
+            ("l", true, false, false)
+            | ("k", true, false, false)
+            | ("e", true, false, false)
+            | ("d", false, true, false)
+            | ("f6", false, false, false) => self.edit_address(window),
+            ("f11", false, false, false) => window.toggle_fullscreen(),
             ("left", false, true, false) => self.tab_mut().traverse(false),
             ("right", false, true, false) => self.tab_mut().traverse(true),
-            ("r", true, false, false) | ("f5", false, false, false) => self.tab_mut().reload(),
+            ("r", true, false, _) | ("f5", _, false, false) => self.tab_mut().reload(),
             ("t", true, false, false) => {
                 self.add_tab(Location::Blank, None, true);
                 self.edit_address(window);
@@ -2637,7 +2988,8 @@ impl Browser {
                 }
             }
             ("9", true, false, false) => self.select_tab(count - 1, window),
-            ("escape", false, false, false) if self.tab().awaiting_response() => {
+            ("escape", false, false, false) if self.tab_menu.take().is_some() => {}
+            ("escape", false, false, false) if self.tab().load_progress().is_some() => {
                 self.tab_mut().stop();
             }
             // Escape stops a page stuck in a script.
@@ -2678,33 +3030,65 @@ impl Browser {
         let count = self.suggestions.len();
         match keystroke.key.as_str() {
             "escape" if count > 0 => {
+                if let Some(typed) = self.address_typed.take() {
+                    edit.text = typed;
+                    edit.move_to(address::Motion::End, false);
+                }
                 self.suggestions.clear();
                 self.suggestion = None;
             }
             "escape" => {
                 self.address = None;
+                self.address_typed = None;
                 window.focus(&self.focus);
             }
             "enter" => {
+                let command = keystroke.modifiers.control || keystroke.modifiers.platform;
                 let typed = std::mem::take(&mut edit.text);
-                let text = match self.suggestion.and_then(|i| self.suggestions.get(i)) {
+                let mut text = match self.suggestion.and_then(|i| self.suggestions.get(i)) {
                     Some((url, _)) => url.clone(),
                     None => typed,
                 };
+                if command {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.contains(char::is_whitespace)
+                        && !trimmed.contains("://")
+                        && !trimmed.contains('.')
+                    {
+                        text = format!("https://www.{trimmed}.com/");
+                    }
+                }
                 self.close_address(window);
                 self.tab_mut().open_address(&text);
             }
             "down" if count > 0 => {
-                self.suggestion = Some(self.suggestion.map_or(0, |i| (i + 1) % count));
+                if self.suggestion.is_none() {
+                    self.address_typed = Some(edit.text.clone());
+                }
+                let next = self.suggestion.map_or(0, |i| (i + 1) % count);
+                self.suggestion = Some(next);
+                if let Some((url, _)) = self.suggestions.get(next) {
+                    edit.text.clone_from(url);
+                    edit.move_to(address::Motion::End, false);
+                }
             }
             "up" if count > 0 => {
-                self.suggestion = Some(
-                    self.suggestion
-                        .map_or(count - 1, |i| (i + count - 1) % count),
-                );
+                if self.suggestion.is_none() {
+                    self.address_typed = Some(edit.text.clone());
+                }
+                let prev = self
+                    .suggestion
+                    .map_or(count - 1, |i| (i + count - 1) % count);
+                self.suggestion = Some(prev);
+                if let Some((url, _)) = self.suggestions.get(prev) {
+                    edit.text.clone_from(url);
+                    edit.move_to(address::Motion::End, false);
+                }
             }
             _ if edit_line(edit, keystroke, cx) => {
                 if edit.text != before {
+                    self.address_typed = None;
                     let text = edit.text.clone();
                     self.suggest(&text);
                 }
@@ -2757,6 +3141,7 @@ impl Browser {
     /// Leaves the address bar for the page.
     fn close_address(&mut self, window: &mut Window) {
         self.address = None;
+        self.address_typed = None;
         self.suggestions.clear();
         self.suggestion = None;
         window.focus(&self.focus);
@@ -2830,6 +3215,22 @@ impl Browser {
 
     fn address_bar(&self, window: &Window, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let focused = self.address_focus.is_focused(window);
+        let shown = self.tab().shown_url();
+        let security_badge = (!focused).then(|| {
+            if shown.starts_with("https://") {
+                Some(("🔒", 0x15803d))
+            } else if shown.starts_with("http://")
+                && !shown.starts_with("http://localhost")
+                && !shown.starts_with("http://127.0.0.1")
+                && !shown.starts_with("http://[::1]")
+            {
+                Some(("⚠", 0xb45309))
+            } else if shown.starts_with("file://") {
+                Some(("📄", 0x4a5563))
+            } else {
+                None
+            }
+        }).flatten();
         let field = div()
             .id("address")
             .track_focus(&self.address_focus)
@@ -2842,21 +3243,37 @@ impl Browser {
             .bg(rgb(0xffffff))
             .flex()
             .items_center()
+            .gap_1()
             .overflow_hidden()
             .whitespace_nowrap()
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     if this.address.is_none() {
                         this.edit_address(window);
-                        cx.notify();
+                    } else if let Some(edit) = &mut this.address {
+                        if event.click_count >= 2 {
+                            edit.select_all();
+                        } else if edit.anchor != edit.caret {
+                            edit.move_to(address::Motion::End, false);
+                        }
                     }
+                    cx.notify();
                 }),
             )
             .on_key_down(cx.listener(Self::address_key));
         let Some(edit) = self.address.as_ref().filter(|_| focused) else {
-            return field.child(div().truncate().child(self.tab().shown_url()));
+            return field
+                .children(security_badge.map(|(icon, color)| {
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(icon)
+                }))
+                .child(div().truncate().child(shown));
         };
         line_edit_view(field, edit)
     }
@@ -2907,6 +3324,7 @@ impl Browser {
         } else {
             self.zooms.insert(key, next);
         }
+        save_zooms(&self.zooms);
     }
 
     /// Shown in place of a page that failed to load or whose renderer ended.
@@ -3092,6 +3510,10 @@ impl Browser {
                     MouseButton::Left,
                     cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                         cx.stop_propagation();
+                        #[cfg(feature = "script")]
+                        {
+                            this.smooth_scroll = None;
+                        }
                         let y = f32::from(event.position.y) - PAGE_TOP;
                         let Some((_, thumb, top, _)) = this.tab().scrollbar_metrics() else {
                             return;
@@ -3221,12 +3643,25 @@ fn edit_line(
     let extend = keystroke.modifiers.shift;
     let command = keystroke.modifiers.control || keystroke.modifiers.platform;
     match keystroke.key.as_str() {
+        "backspace" if command => edit.delete_word(false),
+        "delete" if command => edit.delete_word(true),
         "backspace" => edit.delete(false),
         "delete" => edit.delete(true),
+        "left" if command => edit.move_to(address::Motion::WordLeft, extend),
+        "right" if command => edit.move_to(address::Motion::WordRight, extend),
         "left" => edit.move_to(address::Motion::Left, extend),
         "right" => edit.move_to(address::Motion::Right, extend),
         "home" => edit.move_to(address::Motion::Start, extend),
         "end" => edit.move_to(address::Motion::End, extend),
+        "z" if command && extend => {
+            edit.redo();
+        }
+        "z" if command => {
+            edit.undo();
+        }
+        "y" if command => {
+            edit.redo();
+        }
         "a" if command => edit.select_all(),
         "c" | "x" if command => {
             let selected = edit.selected_text();
@@ -3251,7 +3686,7 @@ fn edit_line(
     true
 }
 
-/// A one-line field's text with its selection and caret.
+/// A one-line field's text with its selection and caret (keeps caret visible on long URLs).
 fn line_edit_view(
     field: gpui::Stateful<gpui::Div>,
     edit: &address::LineEdit,
@@ -3262,7 +3697,9 @@ fn line_edit_view(
         .bg(rgb(0xbfdbfe))
         .child(edit.text[range.clone()].to_owned());
     let caret_first = edit.caret == range.start;
+    let align_end = edit.text.len() > 64 && edit.caret > edit.text.len() / 2;
     field
+        .when(align_end, |field| field.justify_end())
         .child(edit.text[..range.start].to_owned())
         .when(caret_first, |field| field.child(caret()))
         .child(selected)
@@ -3647,10 +4084,13 @@ impl Render for Browser {
             match (&tab.select_popup, &tab.context_menu) {
                 (Some(popup), _) if self.shown_popup != Some(key) => {
                     self.popup_highlight = usize::try_from(popup.selected).unwrap_or(0);
+                    self.popup_scroll.scroll_to_item(self.popup_highlight);
+                    self.popup_typeahead.0.clear();
                     self.shown_popup = Some(key);
                     window.focus(&self.popup_focus);
                 }
                 (None, Some(_)) if self.shown_popup != Some(key) => {
+                    self.menu_highlight = None;
                     self.shown_popup = Some(key);
                     window.focus(&self.popup_focus);
                 }
@@ -3696,6 +4136,7 @@ impl Render for Browser {
             self.suggestion = None;
         }
         let strip = self.tab_strip(cx);
+        let tab_menu = self.tab_menu_view(cx);
         let suggestions = self.suggestion_list(cx);
         let find = self.find_bar(window, cx);
         let dialog = self.dialog_view(cx);
@@ -3781,6 +4222,35 @@ impl Render for Browser {
         div()
             .size_full()
             .capture_key_down(cx.listener(Self::shortcut))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if this.scrollbar_drag.is_some() {
+                    this.drag_scrollbar(f32::from(event.position.y) - PAGE_TOP, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| {
+                    this.tab_mut().traverse(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| {
+                    this.tab_mut().traverse(true);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .flex()
             .flex_col()
             .bg(rgb(0xeff2f5))
@@ -3799,6 +4269,15 @@ impl Render for Browser {
                     .bg(rgb(0xffffff))
                     .border_b_1()
                     .border_color(rgb(0xd5dbe3))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if this.address.is_some() {
+                                this.close_address(window);
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .children(self.tab().load_progress().map(|progress| {
                         div()
                             .absolute()
@@ -3820,7 +4299,7 @@ impl Render for Browser {
                             cx.notify();
                         },
                     )))
-                    .child(if self.tab().awaiting_response() {
+                    .child(if self.tab().load_progress().is_some() {
                         button("stop", "✕", true).on_click(cx.listener(|this, _, _, cx| {
                             this.tab_mut().stop();
                             cx.notify();
@@ -3838,6 +4317,7 @@ impl Render for Browser {
             )
             .child(surface)
             .children(suggestions)
+            .children(tab_menu)
     }
 }
 
@@ -3846,13 +4326,51 @@ const ZOOM_LEVELS: [f32; 13] = [
     0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5, 3.,
 ];
 
-/// What zoom levels are kept by: the URL's host (sites keep their zoom).
+/// What zoom levels are kept by: the URL's host for network URLs, or full
+/// file URL for local files so local documents do not share one zoom level.
 fn zoom_key(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
+    if url.scheme() == "file" {
+        return Some(url.as_str().to_owned());
+    }
     Some(
         url.host_str()
             .map_or_else(|| url.scheme().to_owned(), str::to_owned),
     )
+}
+
+fn load_zooms() -> std::collections::HashMap<String, f32> {
+    let Some(path) = aero::profile::directory().map(|dir| dir.join("zooms.json")) else {
+        return std::collections::HashMap::new();
+    };
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<std::collections::HashMap<String, f32>>(&bytes).ok())
+        .map(|mut map| {
+            map.retain(|_, v| v.is_finite() && (0.25..=5.0).contains(v));
+            map
+        })
+        .unwrap_or_default()
+}
+
+fn save_zooms(zooms: &std::collections::HashMap<String, f32>) {
+    let Some(path) = aero::profile::directory().map(|dir| dir.join("zooms.json")) else {
+        return;
+    };
+    let Ok(bytes) = serde_json::to_vec(zooms) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("aero-zoom-io".into())
+        .spawn(move || {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        });
 }
 
 /// A local document argument: a path, a path followed by `?query` or
@@ -4060,14 +4578,19 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                             focus: cx.focus_handle(),
                             address_focus: cx.focus_handle(),
                             address: None,
+                            address_typed: None,
                             find: None,
                             find_focus: cx.focus_handle(),
                             saved_session: session::Session::default(),
                             window_title: String::new(),
-                            zooms: std::collections::HashMap::new(),
+                            zooms: load_zooms(),
                             shown_popup: None,
                             popup_highlight: 0,
+                            popup_scroll: gpui::ScrollHandle::new(),
+                            popup_typeahead: (String::new(), std::time::Instant::now()),
                             popup_focus: cx.focus_handle(),
+                            menu_highlight: None,
+                            tab_menu: None,
                             dialogs: Vec::new(),
                             shown_dialog: None,
                             dialog_edit: address::LineEdit::default(),
