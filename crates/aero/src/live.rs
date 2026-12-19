@@ -19,6 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::JoinHandle,
@@ -326,6 +327,7 @@ pub struct LiveOptions {
 pub struct LivePage {
     commands: Option<Sender<Command>>,
     shared: Arc<Mutex<Shared>>,
+    closing: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -341,6 +343,7 @@ impl LivePage {
         let (commands, receiver) = mpsc::channel();
         let driver_wake = commands.clone();
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let closing = Arc::new(AtomicBool::new(false));
         let driver = Driver {
             executable,
             options,
@@ -349,6 +352,7 @@ impl LivePage {
                 shared: Arc::clone(&shared),
                 wake,
             },
+            closing: Arc::clone(&closing),
             driver_wake: Arc::new(move || {
                 let _ = driver_wake.send(Command::Wake);
             }),
@@ -382,6 +386,7 @@ impl LivePage {
         Self {
             commands: Some(commands),
             shared,
+            closing,
             thread: Some(thread),
         }
     }
@@ -536,8 +541,10 @@ impl LivePage {
 
 impl Drop for LivePage {
     fn drop(&mut self) {
-        // Terminate any active renderer immediately and disconnect the command
-        // channel so the driver thread exits promptly without blocking on IPC.
+        // Mark closing first so the driver exits quietly without reporting a
+        // spurious failure when we terminate the renderer and disconnect.
+        self.closing.store(true, Ordering::Release);
+        self.commands.take();
         let killer = {
             let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, busy_killer)) = shared.busy.take() {
@@ -548,7 +555,6 @@ impl Drop for LivePage {
         if let Some(killer) = killer {
             killer.kill();
         }
-        self.commands.take();
         if let Some(thread) = self.thread.take()
             && thread.is_finished()
         {
@@ -642,6 +648,7 @@ struct Driver {
     options: LiveOptions,
     resource_pool: ThreadedResourcePool,
     outbox: Outbox,
+    closing: Arc<AtomicBool>,
     /// Wakes `Driver::run` when a background subresource completes.
     driver_wake: Arc<dyn Fn() + Send + Sync>,
     client: Option<ScriptClient>,
@@ -766,6 +773,9 @@ impl Driver {
                 None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(wait) => commands.recv_timeout(wait),
             };
+            if self.closing.load(Ordering::Acquire) {
+                break;
+            }
             if self.session.is_some()
                 && let Some(client) = &self.client
                 && client.killer().exited()
@@ -1389,6 +1399,10 @@ impl Driver {
     }
 
     fn fail(&mut self, error: anyhow::Error) {
+        if self.closing.load(Ordering::Acquire) {
+            self.session = None;
+            return;
+        }
         let epoch = self.session.as_ref().map_or(0, |session| session.epoch);
         eprintln!("page session failed: {error:#}");
         STREAM_SCANNER.with(|slot| *slot.borrow_mut() = None);

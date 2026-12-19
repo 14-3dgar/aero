@@ -75,6 +75,57 @@
   // The value each text field had when the user started editing it; focus
   // leaving the field (or Enter in an input) commits it with `change`.
   const editedFields = new Map();
+  const fieldUndo = new Map();
+  const fieldRedo = new Map();
+  const MAX_FIELD_UNDO = 64;
+  const pushFieldUndo = (handle, value, start, end, dir) => {
+    let stack = fieldUndo.get(handle);
+    if (stack === undefined) { stack = []; fieldUndo.set(handle, stack); }
+    const last = stack[stack.length - 1];
+    if (last !== undefined && last[0] === value) return;
+    if (stack.length >= MAX_FIELD_UNDO) stack.shift();
+    stack.push([value, start, end, dir]);
+    fieldRedo.delete(handle);
+  };
+  const contentEditableHost = handle => {
+    if (handle === null || !connectedElement(handle)) return null;
+    const node = wrap(handle);
+    if (isHTML(node, 'input', 'textarea') || !node.isContentEditable) return null;
+    let host = node;
+    while (host.parentElement !== null && host.parentElement.isContentEditable) host = host.parentElement;
+    return host;
+  };
+  // Minimal DataTransfer for ClipboardEvent.clipboardData on copy/cut/paste.
+  const makeClipboardData = initial => {
+    const map = new Map();
+    if (initial !== null && initial !== undefined) map.set('text/plain', String(initial));
+    let written = false;
+    return {
+      get types() { return Array.from(map.keys()); },
+      getData(format) {
+        const key = String(format ?? '').toLowerCase();
+        if (key === 'text') return map.get('text/plain') ?? '';
+        return map.get(key) ?? '';
+      },
+      setData(format, value) {
+        const key = String(format ?? '').toLowerCase() === 'text' ? 'text/plain' : String(format ?? '').toLowerCase();
+        map.set(key, String(value ?? ''));
+        written = true;
+      },
+      clearData(format) {
+        if (format === undefined) map.clear();
+        else map.delete(String(format).toLowerCase() === 'text' ? 'text/plain' : String(format).toLowerCase());
+      },
+      _written() { return written; },
+    };
+  };
+  const fireClipboard = (node, type, initial) => {
+    const data = makeClipboardData(initial);
+    const event = new ClipboardEvent(type, {bubbles: true, cancelable: true, composed: true, clipboardData: data});
+    const allowed = trusted(node, event);
+    return {allowed, data};
+  };
+  let pasteBlocked = false;
   commitUserEdit = node => {
     const handle = handleOf(node);
     if (!editedFields.has(handle)) return;
@@ -275,77 +326,258 @@
 
   // Replaces a text field's selection with `data` (the user's edit):
   // beforeinput (cancelable), the edit with the caret after it, then input.
-  const editField = (handle, inputType, data, start, end) => {
+  const editField = (handle, inputType, data, start, end, recordUndo = true) => {
     const node = wrap(handle);
     if (!trusted(node, new InputEvent('beforeinput', {bubbles: true, cancelable: true, composed: true,
       view: globalThis, inputType, data}))) return;
     if (!editable(handle)) return;
     const value = N.controlValue(handle);
     if (!editedFields.has(handle)) editedFields.set(handle, value);
+    if (recordUndo) {
+      const [s0, e0, d0] = N.selection(handle);
+      pushFieldUndo(handle, value, s0, e0, d0);
+    }
     const stored = N.setControlValue(handle, value.slice(0, start) + (data ?? '') + value.slice(end));
     const caret = Math.min(start + (data ?? '').length, stored.length);
     N.setSelection(handle, caret, caret, 0);
     trusted(node, new InputEvent('input', {bubbles: true, composed: true, view: globalThis, inputType, data}));
   };
-  // Caret movement and deletion step over whole code points.
+  // Caret movement and deletion step over whole code points or words.
   const previousBoundary = (value, index) => index - (index >= 2 && /[\uDC00-\uDFFF]/.test(value[index - 1]) ? 2 : 1);
   const nextBoundary = (value, index) => index + (/[\uD800-\uDBFF]/.test(value[index]) ? 2 : 1);
+  const wordLeft = (value, index) => {
+    let i = index;
+    while (i > 0 && !WORD.test(value[i - 1])) i = previousBoundary(value, i);
+    while (i > 0 && WORD.test(value[i - 1])) i = previousBoundary(value, i);
+    return i;
+  };
+  const wordRight = (value, index) => {
+    let i = index;
+    while (i < value.length && !WORD.test(value[i])) i = nextBoundary(value, i);
+    while (i < value.length && WORD.test(value[i])) i = nextBoundary(value, i);
+    return i;
+  };
+  const lineStart = (value, index) => {
+    const nl = value.lastIndexOf('\n', index - 1);
+    return nl === -1 ? 0 : nl + 1;
+  };
+  const lineEnd = (value, index) => {
+    const nl = value.indexOf('\n', index);
+    return nl === -1 ? value.length : nl;
+  };
+  const moveVertical = (value, index, down) => {
+    const start = lineStart(value, index);
+    const col = index - start;
+    if (!down) {
+      if (start === 0) return 0;
+      const prevEnd = start - 1;
+      const prevStart = lineStart(value, prevEnd);
+      return Math.min(prevStart + col, prevEnd);
+    }
+    const end = lineEnd(value, index);
+    if (end >= value.length) return value.length;
+    const nextStart = end + 1;
+    const nextEnd = lineEnd(value, nextStart);
+    return Math.min(nextStart + col, nextEnd);
+  };
+  const setDirectedSelection = (handle, anchor, caret, extend) => {
+    if (!extend || anchor === caret) N.setSelection(handle, caret, caret, 0);
+    else if (caret > anchor) N.setSelection(handle, anchor, caret, 1);
+    else N.setSelection(handle, caret, anchor, 2);
+  };
   // Editing default actions of a key in a focused text field; true when
   // the key was handled.
   const editKey = (handle, key, text, bits) => {
-    const value = N.controlValue(handle), [start, end] = N.selection(handle);
+    const value = N.controlValue(handle), sel = N.selection(handle);
+    const start = Math.min(sel[0], value.length), end = Math.min(sel[1], value.length), dir = sel[2] ?? 0;
+    const anchor = dir === 2 ? end : start;
+    const focus = dir === 2 ? start : end;
     const textarea = isHTML(wrap(handle), 'textarea');
     const command = (bits & (CONTROL | META)) !== 0;
+    const extend = (bits & SHIFT) !== 0;
     if (text !== null && !command) { editField(handle, 'insertText', text, start, end); return true; }
-    switch (key) {
+    const lower = key.length === 1 ? key.toLowerCase() : key;
+    switch (lower) {
       case 'Backspace':
         if (start !== end) editField(handle, 'deleteContentBackward', null, start, end);
-        else if (start > 0) editField(handle, 'deleteContentBackward', null, previousBoundary(value, start), start);
+        else if (start > 0) {
+          const from = command ? wordLeft(value, start) : previousBoundary(value, start);
+          editField(handle, command ? 'deleteWordBackward' : 'deleteContentBackward', null, from, start);
+        }
         return true;
       case 'Delete':
         if (start !== end) editField(handle, 'deleteContentForward', null, start, end);
-        else if (start < value.length) editField(handle, 'deleteContentForward', null, start, nextBoundary(value, start));
+        else if (start < value.length) {
+          const to = command ? wordRight(value, start) : nextBoundary(value, start);
+          editField(handle, command ? 'deleteWordForward' : 'deleteContentForward', null, start, to);
+        }
         return true;
       case 'ArrowLeft': case 'ArrowRight': case 'Home': case 'End': {
-        const extend = (bits & SHIFT) !== 0;
-        let caret = key === 'Home' ? 0 : key === 'End' ? value.length
-          : key === 'ArrowLeft' ? (start !== end && !extend ? start : Math.max(0, previousBoundary(value, start)))
-          : (start !== end && !extend ? end : Math.min(value.length, nextBoundary(value, end)));
-        if (extend) N.setSelection(handle, Math.min(start, caret), Math.max(end, caret), 0);
-        else N.setSelection(handle, caret, caret, 0);
+        let caret;
+        if (lower === 'Home') caret = textarea && !command ? lineStart(value, focus) : 0;
+        else if (lower === 'End') caret = textarea && !command ? lineEnd(value, focus) : value.length;
+        else if (lower === 'ArrowLeft') {
+          if (start !== end && !extend && !command) caret = start;
+          else caret = command ? wordLeft(value, focus) : Math.max(0, previousBoundary(value, focus));
+        } else {
+          if (start !== end && !extend && !command) caret = end;
+          else caret = command ? wordRight(value, focus) : Math.min(value.length, nextBoundary(value, focus));
+        }
+        setDirectedSelection(handle, anchor, caret, extend);
         return true;
       }
+      case 'ArrowUp': case 'ArrowDown':
+        if (!textarea) return false;
+        setDirectedSelection(handle, anchor, moveVertical(value, focus, lower === 'ArrowDown'), extend);
+        return true;
       case 'Enter':
-        if (textarea) editField(handle, 'insertLineBreak', null, start, end);
+        if (textarea) editField(handle, 'insertLineBreak', '\n', start, end);
         return textarea;
       case 'a':
         if (!command) return false;
-        N.setSelection(handle, 0, value.length, 0);
+        N.setSelection(handle, 0, value.length, 1);
         return true;
+      case 'z': case 'y': {
+        if (!command) return false;
+        const redo = lower === 'y' || extend;
+        const from = redo ? fieldRedo.get(handle) : fieldUndo.get(handle);
+        if (from === undefined || from.length === 0) return true;
+        const snap = from.pop();
+        const otherMap = redo ? fieldUndo : fieldRedo;
+        let other = otherMap.get(handle);
+        if (other === undefined) { other = []; otherMap.set(handle, other); }
+        other.push([value, start, end, dir]);
+        const node = wrap(handle);
+        const inputType = redo ? 'historyRedo' : 'historyUndo';
+        if (!trusted(node, new InputEvent('beforeinput', {bubbles: true, cancelable: true, composed: true,
+          view: globalThis, inputType, data: null}))) return true;
+        N.setControlValue(handle, snap[0]);
+        N.setSelection(handle, snap[1], snap[2], snap[3]);
+        trusted(node, new InputEvent('input', {bubbles: true, composed: true, view: globalThis, inputType, data: null}));
+        return true;
+      }
       case 'c': case 'x': {
-        if (!command || start === end) return command;
-        const node = wrap(handle), type = key === 'c' ? 'copy' : 'cut';
-        if (!trusted(node, new Event(type, {bubbles: true, cancelable: true, composed: true}))) return true;
+        if (!command) return false;
+        if (start === end) return true;
+        const node = wrap(handle), type = lower === 'c' ? 'copy' : 'cut';
+        const {allowed, data} = fireClipboard(node, type, null);
+        if (!allowed) {
+          if (data._written()) call('setClipboard', 0, data.getData('text/plain'));
+          return true;
+        }
         // Password fields do not give their value away.
-        if (textarea || N.inputType(handle) !== 'password') call('setClipboard', 0, value.slice(start, end));
+        if (textarea || N.inputType(handle) !== 'password') {
+          const out = data._written() ? data.getData('text/plain') : value.slice(start, end);
+          call('setClipboard', 0, out);
+        }
         if (type === 'cut') editField(handle, 'deleteByCut', null, start, end);
         return true;
       }
     }
     return false;
   };
+  // Editing inside a `contenteditable` host using the live Selection range.
+  const ensureHostRange = host => {
+    const selection = document.getSelection();
+    if (selection === null) return null;
+    if (selection.rangeCount > 0) {
+      const range = selection.getRangeAt(0);
+      if (host.contains(range.startContainer) && host.contains(range.endContainer)) return [selection, range];
+    }
+    const range = document.createRange();
+    range.selectNodeContents(host);
+    range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return [selection, range];
+  };
+  const insertInEditable = (host, inputType, text) => {
+    if (!trusted(host, new InputEvent('beforeinput', {bubbles: true, cancelable: true, composed: true,
+      view: globalThis, inputType, data: text}))) return;
+    const pair = ensureHostRange(host);
+    if (pair === null) return;
+    const [selection, range] = pair;
+    if (!range.collapsed) range.deleteContents();
+    if (text !== null && text !== '') {
+      if (range.startContainer.nodeType === 3) {
+        const node = range.startContainer, off = range.startOffset;
+        node.insertData(off, text);
+        selection.collapse(node, off + text.length);
+      } else {
+        const tn = document.createTextNode(text);
+        range.insertNode(tn);
+        selection.collapse(tn, text.length);
+      }
+    }
+    trusted(host, new InputEvent('input', {bubbles: true, composed: true, view: globalThis, inputType, data: text}));
+  };
+  const editContentEditable = (host, key, text, bits) => {
+    const command = (bits & (CONTROL | META)) !== 0;
+    if (text !== null && !command) { insertInEditable(host, 'insertText', text); return true; }
+    const lower = key.length === 1 ? key.toLowerCase() : key;
+    if (lower === 'Enter') { insertInEditable(host, 'insertLineBreak', '\n'); return true; }
+    if (lower === 'Backspace' || lower === 'Delete') {
+      const inputType = lower === 'Backspace' ? 'deleteContentBackward' : 'deleteContentForward';
+      if (!trusted(host, new InputEvent('beforeinput', {bubbles: true, cancelable: true, composed: true,
+        view: globalThis, inputType, data: null}))) return true;
+      const pair = ensureHostRange(host);
+      if (pair === null) return true;
+      const [selection, range] = pair;
+      if (!range.collapsed) {
+        range.deleteContents();
+      } else if (range.startContainer.nodeType === 3) {
+        const node = range.startContainer, off = range.startOffset;
+        if (lower === 'Backspace' && off > 0) {
+          const from = previousBoundary(node.data, off);
+          node.deleteData(from, off - from);
+          selection.collapse(node, from);
+        } else if (lower === 'Delete' && off < node.data.length) {
+          const to = nextBoundary(node.data, off);
+          node.deleteData(off, to - off);
+          selection.collapse(node, off);
+        }
+      }
+      trusted(host, new InputEvent('input', {bubbles: true, composed: true, view: globalThis, inputType, data: null}));
+      return true;
+    }
+    if (command && lower === 'a') {
+      const selection = document.getSelection();
+      if (selection !== null) selection.selectAllChildren(host);
+      return true;
+    }
+    if (command && (lower === 'c' || lower === 'x')) {
+      const selection = document.getSelection();
+      if (selection === null || selection.isCollapsed) return true;
+      const type = lower === 'c' ? 'copy' : 'cut';
+      const {allowed, data} = fireClipboard(host, type, null);
+      if (!allowed) {
+        if (data._written()) call('setClipboard', 0, data.getData('text/plain'));
+        return true;
+      }
+      const out = data._written() ? data.getData('text/plain') : selection.toString();
+      if (out !== '') call('setClipboard', 0, out);
+      if (type === 'cut') insertInEditable(host, 'deleteByCut', null);
+      return true;
+    }
+    return false;
+  };
   // A paste (the host sends the text after the key that asked for it):
   // `paste` at the focused element, then the text replaces a text field's
-  // selection.
+  // or contenteditable host's selection.
   const paste = text => {
+    if (pasteBlocked) { pasteBlocked = false; return false; }
     const focused = N.focused(topDocument());
     const target = focused ?? N.body(topDocument());
     if (target === null) return true;
-    if (!trusted(wrap(target), new Event('paste', {bubbles: true, cancelable: true, composed: true}))) return false;
+    const {allowed} = fireClipboard(wrap(target), 'paste', text);
+    if (!allowed) return false;
     if (focused !== null && editable(focused)) {
       const [start, end] = N.selection(focused);
       const line = isHTML(wrap(focused), 'textarea') ? text : text.replace(/[\r\n]+/g, ' ');
       editField(focused, 'insertFromPaste', line, start, end);
+    } else if (focused !== null) {
+      const host = contentEditableHost(focused);
+      if (host !== null) insertInEditable(host, 'insertFromPaste', text);
     }
     return true;
   };
@@ -385,15 +617,27 @@
   };
   // The browser's context menu: what the right click was on.
   const contextMenu = (target, x, y) => {
-    let link = null, image = null, editableTarget = false;
+    let link = null, image = null, editableTarget = false, editableHandle = null;
     for (const handle of elementChain(target)) {
       const node = wrap(handle);
       if (link === null && (isHTML(node, 'a') || isHTML(node, 'area')) && node.hasAttribute('href') && node.href) link = node.href;
       if (image === null && isHTML(node, 'img') && node.currentSrc) image = node.currentSrc;
-      if (editable(handle)) editableTarget = true;
+      if (!editableTarget && editable(handle)) { editableTarget = true; editableHandle = handle; }
+      if (!editableTarget && contentEditableHost(handle) !== null) editableTarget = true;
     }
-    const selection = document.getSelection();
-    const text = selection === null ? '' : selection.toString();
+    let text = '';
+    if (editableHandle !== null) {
+      const isPassword = isHTML(wrap(editableHandle), 'input') && N.inputType(editableHandle) === 'password';
+      if (!isPassword) {
+        const value = N.controlValue(editableHandle);
+        const [s, e] = N.selection(editableHandle);
+        if (s < e) text = value.slice(s, e);
+      }
+    }
+    if (text === '') {
+      const selection = document.getSelection();
+      text = selection === null ? '' : selection.toString();
+    }
     call('contextMenu', 0, JSON.stringify({x, y, link, image, selection: text, editable: editableTarget}));
   };
   const selectKey = (handle, key) => {
@@ -516,7 +760,11 @@
         fireClick('click', target, 0, 0, 0, 0, 0);
       return allowed;
     }
-    if (!trusted(wrap(target), new KeyboardEvent('keydown', init))) return false;
+    pasteBlocked = false;
+    if (!trusted(wrap(target), new KeyboardEvent('keydown', init))) {
+      if ((bits & (CONTROL | META)) !== 0 && keyValue.toLowerCase() === 'v') pasteBlocked = true;
+      return false;
+    }
     // Keys that type characters (Enter too, as browsers do) fire keypress.
     const typed = text ?? (keyValue === 'Enter' ? '\r' : null);
     if (typed !== null && (bits & (CONTROL | META)) === 0) {
@@ -542,17 +790,26 @@
       }
       return true;
     }
-    // Select all and copy of the document's text.
-    if ((bits & (CONTROL | META)) !== 0 && (keyValue === 'a' || keyValue === 'c')) {
+    if (focused !== null) {
+      const host = contentEditableHost(focused);
+      if (host !== null && editContentEditable(host, keyValue, keyValue === 'Enter' ? null : text, bits)) return true;
+    }
+    // Select all and copy of the document's text (CapsLock-safe).
+    const lowerKey = keyValue.length === 1 ? keyValue.toLowerCase() : keyValue;
+    if ((bits & (CONTROL | META)) !== 0 && (lowerKey === 'a' || lowerKey === 'c')) {
       const selection = document.getSelection();
       if (selection === null) return true;
-      if (keyValue === 'a') {
+      if (lowerKey === 'a') {
         const body = document.body ?? document.documentElement;
         if (body !== null) selection.selectAllChildren(body);
-      } else if (!selection.isCollapsed
-        && trusted(wrap(target), new Event('copy', {bubbles: true, cancelable: true, composed: true}))) {
-        const text = call('selectedText', 0);
-        if (text !== '') call('setClipboard', 0, text);
+      } else if (!selection.isCollapsed) {
+        const {allowed, data} = fireClipboard(wrap(target), 'copy', null);
+        if (!allowed) {
+          if (data._written()) call('setClipboard', 0, data.getData('text/plain'));
+        } else {
+          const out = data._written() ? data.getData('text/plain') : call('selectedText', 0);
+          if (out !== '') call('setClipboard', 0, out);
+        }
       }
       return true;
     }

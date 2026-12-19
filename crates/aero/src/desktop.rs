@@ -3979,7 +3979,7 @@ mod live_input {
                 let (key, code, text) = dom_key(&event.keystroke);
                 let shortcut =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-                let paste = shortcut && key == "v";
+                let paste = shortcut && key.eq_ignore_ascii_case("v");
                 this.live_input(InputEvent::KeyDown {
                     key,
                     code,

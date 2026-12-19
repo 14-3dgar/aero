@@ -1002,3 +1002,167 @@ fn viewport_resizes_fire_resize_and_media_query_changes() {
     assert!(errors.is_empty(), "{errors:?}");
     check(&mut client, "log.length === 2");
 }
+
+#[test]
+fn input_directional_selection_word_motion_textarea_and_undo_redo() {
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0 }
+        #i { position: absolute; left: 10px; top: 10px; width: 200px; height: 24px }
+        #t { position: absolute; left: 10px; top: 50px; width: 200px; height: 80px }</style>
+        <input id=i value="hello world foo"><textarea id=t>alpha beta
+second line
+third</textarea><script>window.log = [];</script>"#,
+    );
+    let ctrl = Modifiers { control: true, ..NONE };
+    let shift = Modifiers { shift: true, ..NONE };
+    let ctrl_shift = Modifiers { control: true, shift: true, ..NONE };
+
+    // Focus input at index 0 and verify directional Shift+Arrow expands and shrinks cleanly.
+    client.evaluate("i.focus(); i.setSelectionRange(0, 0);".into()).unwrap();
+    key(&mut client, "ArrowRight", None, shift);
+    key(&mut client, "ArrowRight", None, shift);
+    key(&mut client, "ArrowRight", None, shift);
+    check(&mut client, "i.selectionStart === 0 && i.selectionEnd === 3 && i.selectionDirection === 'forward'");
+    key(&mut client, "ArrowLeft", None, shift);
+    check(&mut client, "i.selectionStart === 0 && i.selectionEnd === 2 && i.selectionDirection === 'forward'");
+
+    // Right-clicking selected text in <input> exposes the selection and editable flag.
+    for down in [true, false] {
+        send(
+            &mut client,
+            if down {
+                InputEvent::PointerDown { x: 20., y: 20., button: 2, clicks: 1, modifiers: NONE }
+            } else {
+                InputEvent::PointerUp { x: 20., y: 20., button: 2, clicks: 1, modifiers: NONE }
+            },
+        );
+    }
+    let menu = client.take_context_menu().expect("context menu on input");
+    assert!(menu.editable);
+    assert_eq!(menu.selection, "he");
+
+    // Word motion and word deletion ("hello world foo").
+    client.evaluate("i.setSelectionRange(0, 0);".into()).unwrap();
+    key(&mut client, "ArrowRight", None, ctrl);
+    check(&mut client, "i.selectionStart === 5 && i.selectionEnd === 5");
+    key(&mut client, "Delete", None, ctrl);
+    check(&mut client, "i.value === 'hello foo' && i.selectionStart === 5");
+    key(&mut client, "Backspace", None, ctrl);
+    check(&mut client, "i.value === ' foo' && i.selectionStart === 0");
+
+    // Undo / redo restores prior states.
+    key(&mut client, "z", None, ctrl);
+    check(&mut client, "i.value === 'hello foo'");
+    key(&mut client, "z", None, ctrl);
+    check(&mut client, "i.value === 'hello world foo'");
+    key(&mut client, "z", None, ctrl_shift);
+    check(&mut client, "i.value === 'hello foo'");
+    key(&mut client, "y", None, ctrl);
+    check(&mut client, "i.value === ' foo'");
+
+    // Textarea vertical line motion and line-local Home/End.
+    client.evaluate("t.focus(); t.setSelectionRange(3, 3);".into()).unwrap();
+    key(&mut client, "ArrowDown", None, NONE);
+    check(&mut client, "t.selectionStart === 14 && t.selectionEnd === 14"); // "alpha beta\nsec|ond line"
+    key(&mut client, "End", None, NONE);
+    check(&mut client, "t.selectionStart === 22 && t.selectionEnd === 22");
+    key(&mut client, "Home", None, NONE);
+    check(&mut client, "t.selectionStart === 11 && t.selectionEnd === 11");
+    key(&mut client, "ArrowUp", None, NONE);
+    check(&mut client, "t.selectionStart === 0 && t.selectionEnd === 0");
+    client.close().unwrap();
+}
+
+#[test]
+fn clipboard_events_provide_clipboard_data_and_respect_overrides() {
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0 } input { position: absolute; left: 10px; top: 10px; width: 200px; height: 24px }</style>
+        <input id=i value="abcdef"><script>
+          window.log = [];
+          window.blockPasteKey = false;
+          i.addEventListener('copy', e => {
+            log.push('copy:' + (e instanceof ClipboardEvent) + ':' + e.clipboardData.getData('text/plain'));
+            e.clipboardData.setData('text/plain', 'CUSTOM');
+            e.preventDefault();
+          });
+          i.addEventListener('paste', e => {
+            log.push('paste:' + (e instanceof ClipboardEvent) + ':' + e.clipboardData.getData('text/plain'));
+          });
+          i.addEventListener('keydown', e => {
+            if (window.blockPasteKey && e.ctrlKey && e.key.toLowerCase() === 'v') e.preventDefault();
+          });
+        </script>"#,
+    );
+    let ctrl = Modifiers { control: true, ..NONE };
+    client.evaluate("i.focus(); i.setSelectionRange(1, 4);".into()).unwrap();
+
+    // Custom copy via clipboardData.setData (copy's clipboardData starts empty per spec).
+    let copy_outcome = send(
+        &mut client,
+        InputEvent::KeyDown {
+            key: "c".into(),
+            code: "KeyC".into(),
+            text: None,
+            modifiers: ctrl,
+            repeat: false,
+        },
+    );
+    assert_eq!(copy_outcome.clipboard.as_deref(), Some("CUSTOM"));
+    check(&mut client, "log.join('|') === 'copy:true:'");
+
+    // Paste delivers ClipboardEvent with clipboardData and inserts text.
+    send(&mut client, InputEvent::Paste { text: "XYZ".into() });
+    check(&mut client, "i.value === 'aXYZef' && log[1] === 'paste:true:XYZ'");
+
+    // Canceling Ctrl+V keydown suppresses the subsequent Paste event.
+    client.evaluate("window.blockPasteKey = true;".into()).unwrap();
+    send(
+        &mut client,
+        InputEvent::KeyDown {
+            key: "v".into(),
+            code: "KeyV".into(),
+            text: None,
+            modifiers: ctrl,
+            repeat: false,
+        },
+    );
+    send(&mut client, InputEvent::Paste { text: "BLOCKED".into() });
+    check(&mut client, "i.value === 'aXYZef' && log.length === 2");
+    client.close().unwrap();
+}
+
+#[test]
+fn contenteditable_supports_typing_enter_backspace_and_paste() {
+    let mut client = open_page(
+        r#"<!doctype html><style>body { margin: 0 } #ed { position: absolute; left: 10px; top: 10px; width: 200px; height: 80px }</style>
+        <div id=ed contenteditable="true">Hi</div><script>
+          window.log = [];
+          ed.addEventListener('beforeinput', e => log.push('bi:' + e.inputType));
+          ed.addEventListener('input', e => log.push('in:' + e.inputType));
+        </script>"#,
+    );
+    click(&mut client, 180., 20.);
+    key(&mut client, "!", Some("!"), NONE);
+    key(&mut client, "Enter", None, NONE);
+    send(&mut client, InputEvent::Paste { text: "ok".into() });
+    key(&mut client, "Backspace", None, NONE);
+    check(
+        &mut client,
+        "ed.textContent === 'Hi!\\no' && log.includes('bi:insertText') && log.includes('in:insertText') && log.includes('in:insertFromPaste') && log.includes('in:deleteContentBackward')",
+    );
+
+    // Right-clicking contenteditable reports editable = true.
+    for down in [true, false] {
+        send(
+            &mut client,
+            if down {
+                InputEvent::PointerDown { x: 20., y: 20., button: 2, clicks: 1, modifiers: NONE }
+            } else {
+                InputEvent::PointerUp { x: 20., y: 20., button: 2, clicks: 1, modifiers: NONE }
+            },
+        );
+    }
+    let menu = client.take_context_menu().expect("context menu on contenteditable");
+    assert!(menu.editable);
+    client.close().unwrap();
+}
