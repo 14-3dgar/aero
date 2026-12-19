@@ -223,8 +223,10 @@
     const original = Object.getOwnPropertyDescriptor(Document.prototype, 'createElement').value;
     Object.defineProperty(Document.prototype, 'createElement', {value: function createElement(name, options = undefined) {
       documentThis(this);
+      name = String(name);
+      validName(name);
       if (definitions.size !== 0 && this === document) {
-        const custom = createCustomElement(this, String(name).toLowerCase());
+        const custom = createCustomElement(this, name.toLowerCase());
         if (custom !== null) return custom;
       }
       return Reflect.apply(original, this, [name]);

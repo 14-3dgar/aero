@@ -59,6 +59,31 @@ impl Agent {
         Ok(())
     }
 
+    /// Fast zero-clone read of a single inline CSS property (`el.style.prop`).
+    pub(in crate::script) fn css_get_str(
+        document: &mut Document,
+        node: NodeId,
+        name: &str,
+    ) -> anyhow::Result<String> {
+        let NodeKind::Element(element) = &document.node(node).kind else {
+            anyhow::bail!("not an element");
+        };
+        if let Some(block) = element.inline_style.as_deref() {
+            return Ok(block.value(name).to_owned());
+        }
+        let Some(raw) = element.attr("style") else {
+            return Ok(String::new());
+        };
+        let block = DeclarationBlock::parse(raw)?;
+        let value = block.value(name).to_owned();
+        if let NodeKind::Element(element) =
+            &mut document.get_mut(node).expect("owned element").kind
+        {
+            element.inline_style = Some(Box::new(block));
+        }
+        Ok(value)
+    }
+
     pub(in crate::script) fn css(
         &mut self,
         document: &mut Document,
@@ -68,33 +93,67 @@ impl Agent {
         let NodeKind::Element(element) = &document.node(node).kind else {
             anyhow::bail!("not an element");
         };
-        // Reads cache the parsed attribute (first access only, and only when
-        // there is one): later reads leave the node, and the document version
-        // that keys layout observations, untouched.
-        let cache = element.inline_style.is_none() && element.attr("style").is_some();
-        let block = element.inline_style.as_deref().cloned().map_or_else(
+        // Fast zero-clone read path for Get / Priority / Names / Text(None).
+        if matches!(
+            op,
+            CssOp::Get(_) | CssOp::Priority(_) | CssOp::Names | CssOp::Text(None)
+        ) {
+            if let Some(block) = element.inline_style.as_deref() {
+                return Ok(match op {
+                    CssOp::Get(name) => json!(block.value(name)),
+                    CssOp::Priority(name) => json!(block.priority(name)),
+                    CssOp::Names => json!(block.names),
+                    CssOp::Text(None) => json!(block.serialize()),
+                    _ => unreachable!(),
+                });
+            }
+            let raw = element.attr("style");
+            let cache = raw.is_some();
+            let block = match raw {
+                Some(raw) => DeclarationBlock::parse(raw)?,
+                None => DeclarationBlock::default(),
+            };
+            let result = match op {
+                CssOp::Get(name) => json!(block.value(name)),
+                CssOp::Priority(name) => json!(block.priority(name)),
+                CssOp::Names => json!(block.names),
+                CssOp::Text(None) => json!(block.serialize()),
+                _ => unreachable!(),
+            };
+            if cache {
+                let NodeKind::Element(element) =
+                    &mut document.get_mut(node).expect("owned element").kind
+                else {
+                    unreachable!();
+                };
+                element.inline_style = Some(Box::new(block));
+            }
+            return Ok(result);
+        }
+        // Mutation path (Set / Remove / Text(Some)): avoid double-cloning by
+        // taking ownership of the cached block when present.
+        let mut next = element.inline_style.as_deref().cloned().map_or_else(
             || DeclarationBlock::parse(element.attr("style").unwrap_or("")),
             Ok,
         )?;
-        let mut next = block.clone();
-        let mut force_update = false;
-        let result = match op {
-            CssOp::Get(name) => json!(block.value(name)),
-            CssOp::Priority(name) => json!(block.priority(name)),
-            CssOp::Names => json!(block.names),
-            CssOp::Remove(name) => json!(next.remove(name)),
-            CssOp::Set(name, value, priority) => {
-                next.set(name, value, priority)?;
-                Json::Null
+        let (changed, result) = match op {
+            CssOp::Remove(name) => {
+                let before = next.clone();
+                let removed = next.remove(name);
+                (next != before, json!(removed))
             }
-            CssOp::Text(None) => json!(block.serialize()),
+            CssOp::Set(name, value, priority) => {
+                let before = next.clone();
+                next.set(name, value, priority)?;
+                (next != before, Json::Null)
+            }
             CssOp::Text(Some(text)) => {
                 next = DeclarationBlock::parse(text)?;
-                force_update = true;
-                Json::Null
+                (true, Json::Null)
             }
+            _ => unreachable!(),
         };
-        if force_update || next != block {
+        if changed {
             let css = next.serialize();
             // Pending shorthand values can be retained in the native
             // block while disappearing from attribute serialization.
@@ -109,15 +168,6 @@ impl Agent {
                 unreachable!();
             };
             element.inline_style = Some(Box::new(next));
-        } else if cache {
-            // Cache parser output on first access. It must remain native
-            // after attribute serialization loses pending substitutions.
-            let NodeKind::Element(element) =
-                &mut document.get_mut(node).expect("owned element").kind
-            else {
-                unreachable!();
-            };
-            element.inline_style = Some(Box::new(block));
         }
         Ok(result)
     }
@@ -191,8 +241,7 @@ native!(remove_attribute, true, |ctx| {
 native!(css_get, false, |ctx| {
     let node = ctx.node(0)?;
     let name = ctx.string(1)?;
-    let value = ctx.agent.css(ctx.document, node, CssOp::Get(&name))?;
-    Ok(value.as_str().unwrap_or_default().to_owned())
+    Agent::css_get_str(ctx.document, node, &name)
 });
 native!(css_set, true, |ctx| {
     let node = ctx.node(0)?;

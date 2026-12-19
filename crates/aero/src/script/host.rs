@@ -544,16 +544,22 @@ pub(super) fn paint() -> anyhow::Result<(
         };
         let (offsets, mut missing) = agent.observe(0, |document, snapshot| {
             let offsets = &document.scroll_offsets;
-            let has_scroll_containers = list
-                .items
-                .iter()
-                .any(|item| matches!(item, crate::render::DisplayItem::PushScroll { .. }));
-            if has_scroll_containers {
-                let mut owned = list.paint_copy();
-                owned.add_scrollbars(|node| {
+            let mut thumb_map: aero_style::FxHashMap<NodeId, Vec<crate::render::Rect>> =
+                aero_style::FxHashMap::default();
+            for item in &list.items {
+                if let crate::render::DisplayItem::PushScroll { node, .. } = *item
+                    && !thumb_map.contains_key(&node)
+                {
                     let offset = offsets.get(&node).copied().unwrap_or_default();
-                    snapshot.scrollbar_thumbs(document, node, viewport, offset)
-                });
+                    let rects = snapshot.scrollbar_thumbs(document, node, viewport, offset);
+                    if !rects.is_empty() {
+                        thumb_map.insert(node, rects);
+                    }
+                }
+            }
+            if !thumb_map.is_empty() {
+                let mut owned = list.paint_copy();
+                owned.add_scrollbars(|node| thumb_map.get(&node).cloned().unwrap_or_default());
                 list = std::sync::Arc::new(owned);
             }
             (offsets.clone(), snapshot.missing().to_vec())

@@ -604,7 +604,7 @@ fn scale_frame(
     let viewport = super::ScriptViewport {
         width: (viewport.width as f32 * scale).round() as u32,
         height: (viewport.height as f32 * scale).round() as u32,
-        scroll_y: viewport.scroll_y * scale,
+        scroll_y: (viewport.scroll_y * scale).round(),
     };
     (std::sync::Arc::new(list.scaled(scale)), offsets, viewport)
 }
@@ -734,7 +734,7 @@ impl Rasterizer {
                 ) => {
                     full.frame_id = frame_id;
                     full.revision = revision;
-                    full.viewport.scroll_y = scroll_y * full.scale;
+                    full.viewport.scroll_y = scroll_y;
                 }
                 // Keep a pending Scroll when a picture update arrives; Scroll applies newer pictures too.
                 (Some(Job::Scroll { frame_id: f, revision: r, .. }), Job::Pictures { frame_id, revision }) => {
@@ -776,7 +776,14 @@ fn raster_job(
 ) -> Result<()> {
     let start = std::time::Instant::now();
     let job = match job {
-        Job::Full(job) => {
+        Job::Full(mut job) => {
+            if job.scale != 1. {
+                let (list, offsets, viewport) =
+                    scale_frame(job.list, job.offsets, job.viewport, job.scale);
+                job.list = list;
+                job.offsets = offsets;
+                job.viewport = viewport;
+            }
             let updated = if let Some((old, image)) = last.as_mut()
                 && old.viewport.width == job.viewport.width
                 && old.viewport.height == job.viewport.height
@@ -868,7 +875,11 @@ fn raster_job(
                 return Ok(());
             };
             let old_scroll = job.viewport.scroll_y;
-            let new_scroll = scroll_y * job.scale;
+            let new_scroll = if job.scale == 1. {
+                scroll_y
+            } else {
+                (scroll_y * job.scale).round()
+            };
             job.frame_id = frame_id;
             job.revision = revision;
             job.layout_us = 0;
@@ -1096,7 +1107,6 @@ fn paint(
             }))
         });
         let scale = fitting_scale(viewport, list.width, scale);
-        let (list, offsets, viewport) = scale_frame(list, offsets, viewport, scale);
         rasterizer.submit(Job::Full(RasterJob {
             frame_id,
             list,

@@ -854,6 +854,20 @@ impl Snapshot {
         const THICKNESS: f32 = 6.;
         const INSET: f32 = 2.;
         const MIN_LENGTH: f32 = 20.;
+        let Some(style) = self.style_lookup().get((node, None)) else {
+            return Vec::new();
+        };
+        let scrolls_y = matches!(
+            style.overflow_y,
+            aero_style::Overflow::Auto | aero_style::Overflow::Scroll
+        );
+        let scrolls_x = matches!(
+            style.overflow_x,
+            aero_style::Overflow::Auto | aero_style::Overflow::Scroll
+        );
+        if !scrolls_y && !scrolls_x {
+            return Vec::new();
+        }
         let Some(first) = self.boxes().first(&(node, None)) else {
             return Vec::new();
         };
@@ -862,12 +876,6 @@ impl Snapshot {
             first.metrics.border_box.x + m.client_left,
             first.metrics.border_box.y + m.client_top,
         );
-        let scrolls = |property| {
-            matches!(
-                self.resolved(node, "", property).as_str(),
-                "auto" | "scroll"
-            )
-        };
         // The thumb's start and length along a track of the client size.
         let thumb = |client: f32, scroll: f32, offset: f32| {
             let track = client - 2. * INSET;
@@ -876,7 +884,7 @@ impl Snapshot {
             (INSET + progress * (track - length), length)
         };
         let mut thumbs = Vec::new();
-        if scrolls("overflow-y")
+        if scrolls_y
             && m.scroll_height > m.client_height + 0.5
             && m.client_height > 2. * MIN_LENGTH
         {
@@ -888,7 +896,7 @@ impl Snapshot {
                 height: length,
             });
         }
-        if scrolls("overflow-x")
+        if scrolls_x
             && m.scroll_width > m.client_width + 0.5
             && m.client_width > 2. * MIN_LENGTH
         {

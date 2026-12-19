@@ -316,12 +316,15 @@ fn is_tracked(element: &Element) -> bool {
 
 impl Document {
     pub fn create_html_element(&mut self, tag: &str) -> Result<NodeId, &'static str> {
-        if tag.is_empty()
-            || !tag
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
-            || !tag.starts_with(|c: char| c.is_ascii_alphabetic())
-        {
+        let mut chars = tag.chars();
+        let Some(first) = chars.next() else {
+            return Err("invalid element name");
+        };
+        let valid_start = first.is_ascii_alphabetic() || matches!(first, '_' | ':') || !first.is_ascii();
+        let valid_rest = chars.all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.') || !c.is_ascii()
+        });
+        if !valid_start || !valid_rest {
             return Err("invalid element name");
         }
         let name = QualName::new(None, html5ever::ns!(html), tag.to_ascii_lowercase().into());
