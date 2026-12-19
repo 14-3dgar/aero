@@ -281,6 +281,7 @@ impl AgentGuard {
             POISONED.with(|poisoned| poisoned.set(false));
             super::bindings::reset_canvas_images();
             super::bindings::reset_media();
+            super::webgl::reset();
             *agent = Some(Agent::new(document, view, allow_async, limits));
             Ok(Self)
         })
@@ -288,8 +289,9 @@ impl AgentGuard {
 }
 impl Drop for AgentGuard {
     fn drop(&mut self) {
-        // The document's media stops playing with it.
+        // The document's media and WebGL contexts stop with it.
         super::bindings::reset_media();
+        super::webgl::reset();
         AGENT.with(|slot| {
             let taken = slot.try_borrow_mut().ok().and_then(|mut slot| slot.take());
             if let Some(agent) = taken {

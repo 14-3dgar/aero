@@ -78,6 +78,11 @@ fn with<R>(id: usize, f: impl FnOnce(&Fns, u32) -> R) -> anyhow::Result<R> {
     gl::with_context(id, f).ok_or_else(|| anyhow::anyhow!("the WebGL context is lost"))
 }
 
+/// Runs `f` with mutable access to context `id`, failing for a lost context.
+fn with_mut<R>(id: usize, f: impl FnOnce(&Fns, &mut gl::Context) -> R) -> anyhow::Result<R> {
+    gl::with_context_mut(id, f).ok_or_else(|| anyhow::anyhow!("the WebGL context is lost"))
+}
+
 // `webglOps()`: the names of the numeric calls, by op number.
 webgl_native!(webgl_ops, |cx, args| {
     let names: Vec<JSVal> = gl::OPS
@@ -183,7 +188,7 @@ webgl_native!(webgl_gen, |cx, args| {
 // `webglDelete(id, kind, name)` (kinds as for `webglGen`).
 webgl_native!(webgl_delete, |cx, args| {
     let (kind, name) = (uint(args, 1), uint(args, 2));
-    with(context(args)?, |fns, _| {
+    with_mut(context(args)?, |fns, ctx| {
         let delete = match kind {
             0 => fns.DeleteBuffers,
             1 => fns.DeleteTextures,
@@ -196,6 +201,11 @@ webgl_native!(webgl_delete, |cx, args| {
         };
         // SAFETY: the context is current; one name is read.
         unsafe { delete(1, &name) };
+        match kind {
+            0 => ctx.on_delete_buffer(name),
+            4 => ctx.on_delete_vertex_array(name),
+            _ => {}
+        }
     })?;
     Ok(UndefinedValue())
 });
@@ -226,7 +236,7 @@ webgl_native!(webgl_info_log, |cx, args| {
             } else {
                 (fns.GetShaderiv)(name, 0x8B84, &mut length);
             }
-            let mut log = vec![0u8; length.max(1) as usize];
+            let mut log = vec![0u8; length.clamp(1, 1_048_576) as usize];
             let mut written = 0i32;
             if program {
                 (fns.GetProgramInfoLog)(name, log.len() as i32, &mut written, log.as_mut_ptr());
@@ -315,53 +325,374 @@ webgl_native!(webgl_active_info, |cx, args| {
     }
 });
 
+/// Maximum active uniform indices returned for one uniform block.
+const MAX_UNIFORM_BLOCK_INDICES: usize = 65_536;
+/// Maximum byte span of a single pixel transfer (256 MiB).
+const MAX_TRANSFER_BYTES: usize = 256 * 1024 * 1024;
+
+/// Allowlisted WebGL `glGetIntegerv` pnames (all write <= 4 ints).
+fn allowed_get_integer(pname: u32) -> bool {
+    matches!(
+        pname,
+        0x0BA2 // VIEWPORT (4)
+            | 0x0B45 // CULL_FACE_MODE
+            | 0x0B46 // FRONT_FACE
+            | 0x0B74 // DEPTH_FUNC
+            | 0x0B91 // STENCIL_CLEAR_VALUE
+            | 0x0B92 // STENCIL_FUNC
+            | 0x0B93 // STENCIL_VALUE_MASK
+            | 0x0B94 // STENCIL_FAIL
+            | 0x0B95 // STENCIL_PASS_DEPTH_FAIL
+            | 0x0B96 // STENCIL_PASS_DEPTH_PASS
+            | 0x0B97 // STENCIL_REF
+            | 0x0B98 // STENCIL_WRITEMASK
+            | 0x0C02 // READ_BUFFER
+            | 0x0C10 // SCISSOR_BOX (4)
+            | 0x0CF2 // UNPACK_ROW_LENGTH
+            | 0x0CF3 // UNPACK_SKIP_ROWS
+            | 0x0CF4 // UNPACK_SKIP_PIXELS
+            | 0x0CF5 // UNPACK_ALIGNMENT
+            | 0x0D02 // PACK_ROW_LENGTH
+            | 0x0D03 // PACK_SKIP_ROWS
+            | 0x0D04 // PACK_SKIP_PIXELS
+            | 0x0D05 // PACK_ALIGNMENT
+            | 0x0D33 // MAX_TEXTURE_SIZE
+            | 0x0D3A // MAX_VIEWPORT_DIMS (2)
+            | 0x0D50 // SUBPIXEL_BITS
+            | 0x0D52 // RED_BITS
+            | 0x0D53 // GREEN_BITS
+            | 0x0D54 // BLUE_BITS
+            | 0x0D55 // ALPHA_BITS
+            | 0x0D56 // DEPTH_BITS
+            | 0x0D57 // STENCIL_BITS
+            | 0x8009 // BLEND_EQUATION_RGB
+            | 0x8069 // TEXTURE_BINDING_2D
+            | 0x806A // TEXTURE_BINDING_3D
+            | 0x806D // UNPACK_SKIP_IMAGES
+            | 0x806E // UNPACK_IMAGE_HEIGHT
+            | 0x8073 // MAX_3D_TEXTURE_SIZE
+            | 0x80A8 // SAMPLE_BUFFERS
+            | 0x80A9 // SAMPLES
+            | 0x80C8 // BLEND_DST_RGB
+            | 0x80C9 // BLEND_SRC_RGB
+            | 0x80CA // BLEND_DST_ALPHA
+            | 0x80CB // BLEND_SRC_ALPHA
+            | 0x80E8 // MAX_ELEMENTS_VERTICES
+            | 0x80E9 // MAX_ELEMENTS_INDICES
+            | 0x8192 // GENERATE_MIPMAP_HINT
+            | 0x84E0 // ACTIVE_TEXTURE
+            | 0x84E8 // MAX_RENDERBUFFER_SIZE
+            | 0x8514 // TEXTURE_BINDING_CUBE_MAP
+            | 0x851C // MAX_CUBE_MAP_TEXTURE_SIZE
+            | 0x85B5 // VERTEX_ARRAY_BINDING
+            | 0x8800 // STENCIL_BACK_FUNC
+            | 0x8801 // STENCIL_BACK_FAIL
+            | 0x8802 // STENCIL_BACK_PASS_DEPTH_FAIL
+            | 0x8803 // STENCIL_BACK_PASS_DEPTH_PASS
+            | 0x8824 // MAX_DRAW_BUFFERS
+            | 0x8825..=0x8834 // DRAW_BUFFER0..=DRAW_BUFFER15
+            | 0x883D // BLEND_EQUATION_ALPHA
+            | 0x8869 // MAX_VERTEX_ATTRIBS
+            | 0x8872 // MAX_TEXTURE_IMAGE_UNITS
+            | 0x8894 // ARRAY_BUFFER_BINDING
+            | 0x8895 // ELEMENT_ARRAY_BUFFER_BINDING
+            | 0x88ED // PIXEL_PACK_BUFFER_BINDING
+            | 0x88EF // PIXEL_UNPACK_BUFFER_BINDING
+            | 0x88FF // MAX_ARRAY_TEXTURE_LAYERS
+            | 0x8904 // MIN_PROGRAM_TEXEL_OFFSET
+            | 0x8905 // MAX_PROGRAM_TEXEL_OFFSET
+            | 0x8919 // SAMPLER_BINDING
+            | 0x8A28 // UNIFORM_BUFFER_BINDING
+            | 0x8A2B // MAX_VERTEX_UNIFORM_BLOCKS
+            | 0x8A2D // MAX_FRAGMENT_UNIFORM_BLOCKS
+            | 0x8A2E // MAX_COMBINED_UNIFORM_BLOCKS
+            | 0x8A2F // MAX_UNIFORM_BUFFER_BINDINGS
+            | 0x8A30 // MAX_UNIFORM_BLOCK_SIZE
+            | 0x8A31 // MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS
+            | 0x8A33 // MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS
+            | 0x8A34 // UNIFORM_BUFFER_OFFSET_ALIGNMENT
+            | 0x8B49 // MAX_FRAGMENT_UNIFORM_COMPONENTS
+            | 0x8B4A // MAX_VERTEX_UNIFORM_COMPONENTS
+            | 0x8B4B // MAX_VARYING_COMPONENTS
+            | 0x8B4C // MAX_VERTEX_TEXTURE_IMAGE_UNITS
+            | 0x8B4D // MAX_COMBINED_TEXTURE_IMAGE_UNITS
+            | 0x8B8B // FRAGMENT_SHADER_DERIVATIVE_HINT
+            | 0x8B8D // CURRENT_PROGRAM
+            | 0x8B9A // IMPLEMENTATION_COLOR_READ_TYPE
+            | 0x8B9B // IMPLEMENTATION_COLOR_READ_FORMAT
+            | 0x8C1D // TEXTURE_BINDING_2D_ARRAY
+            | 0x8C80 // MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS
+            | 0x8C8A // MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS
+            | 0x8C8B // MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS
+            | 0x8C8F // TRANSFORM_FEEDBACK_BUFFER_BINDING
+            | 0x8CA3 // STENCIL_BACK_REF
+            | 0x8CA4 // STENCIL_BACK_VALUE_MASK
+            | 0x8CA5 // STENCIL_BACK_WRITEMASK
+            | 0x8CA6 // FRAMEBUFFER_BINDING / DRAW_FRAMEBUFFER_BINDING
+            | 0x8CA7 // RENDERBUFFER_BINDING
+            | 0x8CAA // READ_FRAMEBUFFER_BINDING
+            | 0x8CDF // MAX_COLOR_ATTACHMENTS
+            | 0x8D57 // MAX_SAMPLES
+            | 0x8D6B // MAX_ELEMENT_INDEX
+            | 0x8DFB // MAX_VERTEX_UNIFORM_VECTORS
+            | 0x8DFC // MAX_VARYING_VECTORS
+            | 0x8DFD // MAX_FRAGMENT_UNIFORM_VECTORS
+            | 0x8E25 // TRANSFORM_FEEDBACK_BINDING
+            | 0x8F36 // COPY_READ_BUFFER_BINDING
+            | 0x8F37 // COPY_WRITE_BUFFER_BINDING
+            | 0x9111 // MAX_SERVER_WAIT_TIMEOUT
+            | 0x9122 // MAX_VERTEX_OUTPUT_COMPONENTS
+            | 0x9125 // MAX_FRAGMENT_INPUT_COMPONENTS
+    )
+}
+
+/// Allowlisted WebGL `glGetFloatv` pnames (all write <= 4 floats).
+fn allowed_get_float(pname: u32) -> bool {
+    matches!(
+        pname,
+        0x0B21 // LINE_WIDTH
+            | 0x0B70 // DEPTH_RANGE (2)
+            | 0x0B73 // DEPTH_CLEAR_VALUE
+            | 0x0C22 // COLOR_CLEAR_VALUE (4)
+            | 0x2A00 // POLYGON_OFFSET_UNITS
+            | 0x8005 // BLEND_COLOR (4)
+            | 0x8038 // POLYGON_OFFSET_FACTOR
+            | 0x80AA // SAMPLE_COVERAGE_VALUE
+            | 0x846D // ALIASED_POINT_SIZE_RANGE (2)
+            | 0x846E // ALIASED_LINE_WIDTH_RANGE (2)
+            | 0x84FD // MAX_TEXTURE_LOD_BIAS
+            | 0x84FF // MAX_TEXTURE_MAX_ANISOTROPY_EXT
+    )
+}
+
+/// Allowlisted WebGL `glGetBooleanv` pnames (all write <= 4 booleans).
+fn allowed_get_boolean(pname: u32) -> bool {
+    matches!(
+        pname,
+        0x0B44 // CULL_FACE
+            | 0x0B71 // DEPTH_TEST
+            | 0x0B72 // DEPTH_WRITEMASK
+            | 0x0B90 // STENCIL_TEST
+            | 0x0BD0 // DITHER
+            | 0x0BE2 // BLEND
+            | 0x0C11 // SCISSOR_TEST
+            | 0x0C23 // COLOR_WRITEMASK (4)
+            | 0x8037 // POLYGON_OFFSET_FILL
+            | 0x809E // SAMPLE_ALPHA_TO_COVERAGE
+            | 0x80A0 // SAMPLE_COVERAGE
+            | 0x80AB // SAMPLE_COVERAGE_INVERT
+            | 0x8C89 // RASTERIZER_DISCARD
+            | 0x8DFA // SHADER_COMPILER
+            | 0x8E23 // TRANSFORM_FEEDBACK_PAUSED
+            | 0x8E24 // TRANSFORM_FEEDBACK_ACTIVE
+    )
+}
+
 // `webglGet(id, what, a, b, c, count)`: `count` values of a GLES query
-// (see below), a number when `count` is 1 and an array otherwise.
+// (see below), a number when `count` is 1 and an array otherwise (except
+// `UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES`, which always returns an array or
+// null).
 webgl_native!(webgl_get, |cx, args| {
     let what = uint(args, 1);
     let (a, b, c) = (uint(args, 2), uint(args, 3), uint(args, 4));
     let count = (uint(args, 5) as usize).clamp(1, 64);
-    // Lists of implementation-dependent length are not WebGL parameters.
-    const LISTS: [u32; 3] = [0x86A3, 0x87FF, 0x8DF8];
-    if what <= 2 && LISTS.contains(&a) {
-        return Ok(DoubleValue(0.));
+
+    // Variable-length query: query UNIFORM_BLOCK_ACTIVE_UNIFORMS first and
+    // allocate an appropriately sized buffer before calling GLES.
+    if what == 13 && c == 0x8A43 {
+        let indices = with_mut(context(args)?, |fns, ctx| {
+            let mut active = -1i32;
+            // SAFETY: the context is current; 0x8A42 writes one integer.
+            unsafe { (fns.GetActiveUniformBlockiv)(a, b, 0x8A42, &mut active) };
+            if active < 0 {
+                return None;
+            }
+            let active = active as usize;
+            if active > MAX_UNIFORM_BLOCK_INDICES {
+                ctx.record_error(gl::GL_INVALID_OPERATION);
+                return None;
+            }
+            if active == 0 {
+                return Some(Vec::new());
+            }
+            let mut out = vec![0i32; active];
+            // SAFETY: `out` has room for all `active` uniform indices.
+            unsafe { (fns.GetActiveUniformBlockiv)(a, b, 0x8A43, out.as_mut_ptr()) };
+            Some(out.into_iter().map(|v| v as u32 as f32).collect::<Vec<f32>>())
+        })?;
+        return match indices {
+            Some(values) => unsafe { number_array(cx, &values) },
+            None => Ok(NullValue()),
+        };
     }
-    let values = with(context(args)?, |fns, _| {
-        // Room for the largest single result (a mat4 uniform), whatever
-        // `count` the caller asked for.
+
+    let values = with_mut(context(args)?, |fns, ctx| {
+        // Room for the largest single fixed-size result (a mat4 uniform),
+        // whatever `count` the caller asked for.
         let room = count.max(16);
         let mut ints = vec![0i32; room];
         let mut floats = vec![0f32; room];
         let mut flags = vec![0u8; room];
-        // SAFETY: no query writes more than `room` values.
+        // SAFETY: every branch allowlists pnames whose output fits in `room`.
         unsafe {
             match what {
-                0 => (fns.GetIntegerv)(a, ints.as_mut_ptr()),
-                1 => (fns.GetFloatv)(a, floats.as_mut_ptr()),
-                2 => (fns.GetBooleanv)(a, flags.as_mut_ptr()),
-                3 => (fns.GetShaderiv)(a, b, ints.as_mut_ptr()),
-                4 => (fns.GetProgramiv)(a, b, ints.as_mut_ptr()),
-                5 => (fns.GetBufferParameteriv)(a, b, ints.as_mut_ptr()),
-                6 => (fns.GetRenderbufferParameteriv)(a, b, ints.as_mut_ptr()),
-                7 => (fns.GetTexParameteriv)(a, b, ints.as_mut_ptr()),
-                8 => (fns.GetTexParameterfv)(a, b, floats.as_mut_ptr()),
-                9 => (fns.GetFramebufferAttachmentParameteriv)(a, b, c, ints.as_mut_ptr()),
-                10 => (fns.GetVertexAttribiv)(a, b, ints.as_mut_ptr()),
-                11 => (fns.GetVertexAttribfv)(a, b, floats.as_mut_ptr()),
-                12 => (fns.GetIntegeri_v)(a, b, ints.as_mut_ptr()),
-                13 => (fns.GetActiveUniformBlockiv)(a, b, c, ints.as_mut_ptr()),
-                14 => (fns.GetQueryObjectuiv)(a, b, ints.as_mut_ptr().cast()),
-                15 => (fns.GetSamplerParameteriv)(a, b, ints.as_mut_ptr()),
-                16 => (fns.GetInternalformativ)(a, b, c, count as i32, ints.as_mut_ptr()),
+                0 => {
+                    if allowed_get_integer(a) {
+                        (fns.GetIntegerv)(a, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                1 => {
+                    if allowed_get_float(a) {
+                        (fns.GetFloatv)(a, floats.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                2 => {
+                    if allowed_get_boolean(a) {
+                        (fns.GetBooleanv)(a, flags.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                3 => {
+                    if matches!(b, 0x8B4F | 0x8B80 | 0x8B81 | 0x8B84 | 0x8B88) {
+                        (fns.GetShaderiv)(a, b, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                4 => {
+                    if matches!(
+                        b,
+                        0x8A35
+                            | 0x8A36
+                            | 0x8B80
+                            | 0x8B82..=0x8B87
+                            | 0x8B89
+                            | 0x8B8A
+                            | 0x8C76
+                            | 0x8C7F
+                            | 0x8C83
+                    ) {
+                        (fns.GetProgramiv)(a, b, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                5 => {
+                    if matches!(b, 0x8764 | 0x8765) {
+                        (fns.GetBufferParameteriv)(a, b, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                6 => {
+                    if matches!(b, 0x8D42..=0x8D44 | 0x8D50..=0x8D55 | 0x8CAB) {
+                        (fns.GetRenderbufferParameteriv)(a, b, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                7 => {
+                    if matches!(
+                        b,
+                        0x2800..=0x2803
+                            | 0x8072
+                            | 0x813C
+                            | 0x813D
+                            | 0x82DF
+                            | 0x884C
+                            | 0x884D
+                            | 0x912F
+                    ) {
+                        (fns.GetTexParameteriv)(a, b, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                8 => {
+                    if matches!(b, 0x813A | 0x813B | 0x84FE) {
+                        (fns.GetTexParameterfv)(a, b, floats.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                9 => {
+                    if matches!(c, 0x8210..=0x8217 | 0x8CD0..=0x8CD4) {
+                        (fns.GetFramebufferAttachmentParameteriv)(a, b, c, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                10 => {
+                    if matches!(b, 0x8622..=0x8625 | 0x886A | 0x889F | 0x88FD | 0x88FE) {
+                        (fns.GetVertexAttribiv)(a, b, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                11 => {
+                    if b == 0x8626 {
+                        (fns.GetVertexAttribfv)(a, b, floats.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                12 => {
+                    if matches!(a, 0x8A28..=0x8A2A | 0x8C84 | 0x8C85 | 0x8C8F) {
+                        (fns.GetIntegeri_v)(a, b, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                13 => {
+                    if matches!(c, 0x8A3F | 0x8A40 | 0x8A41 | 0x8A42 | 0x8A44 | 0x8A46) {
+                        (fns.GetActiveUniformBlockiv)(a, b, c, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                14 => {
+                    if matches!(b, 0x8866 | 0x8867) {
+                        (fns.GetQueryObjectuiv)(a, b, ints.as_mut_ptr().cast());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                15 => {
+                    if matches!(
+                        b,
+                        0x2800..=0x2803 | 0x8072 | 0x813A | 0x813B | 0x884C | 0x884D
+                    ) {
+                        (fns.GetSamplerParameteriv)(a, b, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
+                16 => {
+                    if matches!(c, 0x80A9 | 0x9380) {
+                        (fns.GetInternalformativ)(a, b, c, count as i32, ints.as_mut_ptr());
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
+                }
                 17 => {
-                    let mut range = [0i32; 2];
-                    let mut precision = 0;
-                    (fns.GetShaderPrecisionFormat)(a, b, range.as_mut_ptr(), &mut precision);
-                    ints[..3.min(count)]
-                        .copy_from_slice(&[range[0], range[1], precision][..3.min(count)]);
+                    if matches!(a, 0x8B30 | 0x8B31) && matches!(b, 0x8DF0..=0x8DF5) {
+                        let mut range = [0i32; 2];
+                        let mut precision = 0;
+                        (fns.GetShaderPrecisionFormat)(a, b, range.as_mut_ptr(), &mut precision);
+                        ints[..3.min(count)]
+                            .copy_from_slice(&[range[0], range[1], precision][..3.min(count)]);
+                    } else {
+                        ctx.record_error(gl::GL_INVALID_ENUM);
+                    }
                 }
                 18 => (fns.GetUniformfv)(a, b as i32, floats.as_mut_ptr()),
-                _ => (fns.GetUniformiv)(a, b as i32, ints.as_mut_ptr()),
+                19 => (fns.GetUniformiv)(a, b as i32, ints.as_mut_ptr()),
+                _ => ctx.record_error(gl::GL_INVALID_ENUM),
             }
         }
         match what {
@@ -410,26 +741,78 @@ webgl_native!(webgl_string, |cx, args| {
 webgl_native!(webgl_buffer_data, |cx, args| {
     let (target, usage) = (uint(args, 1), uint(args, 3));
     let data = unsafe { bytes(args, 2) };
-    let size = args.num(2);
-    with(context(args)?, |fns, _| unsafe {
-        match data {
-            Some(data) => {
-                (fns.BufferData)(target, data.len() as isize, data.as_ptr().cast(), usage)
-            }
-            None => (fns.BufferData)(target, size.max(0.) as isize, std::ptr::null(), usage),
+    let size_arg = args.num(2);
+    with_mut(context(args)?, |fns, ctx| unsafe {
+        let Some(buf_id) = ctx.bound_buffer(target) else {
+            ctx.record_error(gl::GL_INVALID_ENUM);
+            return;
+        };
+        if !gl::Context::is_valid_buffer_usage(usage) {
+            ctx.record_error(gl::GL_INVALID_ENUM);
+            return;
         }
+        if buf_id == 0 {
+            ctx.record_error(gl::GL_INVALID_OPERATION);
+            return;
+        }
+        let (len, ptr) = match data {
+            Some(data) => {
+                if data.len() > gl::MAX_BUFFER_SIZE {
+                    ctx.record_error(gl::GL_OUT_OF_MEMORY);
+                    return;
+                }
+                (data.len(), data.as_ptr().cast())
+            }
+            None => {
+                let Some(len) = gl::non_negative_offset(size_arg) else {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                };
+                if len > gl::MAX_BUFFER_SIZE {
+                    ctx.record_error(gl::GL_OUT_OF_MEMORY);
+                    return;
+                }
+                (len, std::ptr::null())
+            }
+        };
+        (fns.BufferData)(target, len as isize, ptr, usage);
+        let mut actual = 0i32;
+        (fns.GetBufferParameteriv)(target, 0x8764, &mut actual); // GL_BUFFER_SIZE
+        ctx.set_buffer_size(buf_id, actual.max(0) as usize);
     })?;
     Ok(UndefinedValue())
 });
 
 // `webglBufferSubData(id, target, offset, data)`.
 webgl_native!(webgl_buffer_sub_data, |cx, args| {
-    let (target, offset) = (uint(args, 1), args.num(2) as isize);
+    let target = uint(args, 1);
+    let offset_arg = args.num(2);
     let Some(data) = (unsafe { bytes(args, 3) }) else {
         anyhow::bail!("bufferSubData: expected buffer data");
     };
-    with(context(args)?, |fns, _| unsafe {
-        (fns.BufferSubData)(target, offset, data.len() as isize, data.as_ptr().cast())
+    with_mut(context(args)?, |fns, ctx| unsafe {
+        let Some(buf_id) = ctx.bound_buffer(target) else {
+            ctx.record_error(gl::GL_INVALID_ENUM);
+            return;
+        };
+        let Some(offset) = gl::non_negative_offset(offset_arg) else {
+            ctx.record_error(gl::GL_INVALID_VALUE);
+            return;
+        };
+        if buf_id == 0 {
+            ctx.record_error(gl::GL_INVALID_OPERATION);
+            return;
+        }
+        let buf_size = ctx.buffer_size(buf_id);
+        let Some(end) = offset.checked_add(data.len()) else {
+            ctx.record_error(gl::GL_INVALID_VALUE);
+            return;
+        };
+        if end > buf_size {
+            ctx.record_error(gl::GL_INVALID_VALUE);
+            return;
+        }
+        (fns.BufferSubData)(target, offset as isize, data.len() as isize, data.as_ptr().cast());
     })?;
     Ok(UndefinedValue())
 });
@@ -458,9 +841,16 @@ fn sized_format(internal: i32, format: u32, kind: u32) -> (i32, u32) {
     (internal as i32, kind)
 }
 
-/// Bytes per pixel of `format` and `kind` in client memory (16, the
-/// largest, for combinations GLES does not have).
-fn pixel_bytes(format: u32, kind: u32) -> usize {
+/// Bytes per pixel of `format` and `kind` in client memory, or `None` when
+/// either enum is not a valid WebGL pixel transfer format/type.
+fn pixel_bytes(format: u32, kind: u32) -> Option<usize> {
+    let components: usize = match format {
+        0x1908 | 0x8D99 | 0x8C42 => 4, // RGBA, RGBA_INTEGER, SRGB_ALPHA
+        0x1907 | 0x8D98 | 0x8C40 => 3, // RGB, RGB_INTEGER, SRGB
+        0x190A | 0x8227 | 0x8228 | 0x84F9 => 2, // LUMINANCE_ALPHA, RG, RG_INTEGER, DEPTH_STENCIL
+        0x1902 | 0x1903 | 0x1906 | 0x1909 | 0x8D94 => 1, // DEPTH_COMPONENT, RED, ALPHA, LUMINANCE, RED_INTEGER
+        _ => return None,
+    };
     let packed = match kind {
         0x8363 | 0x8033 | 0x8034 => Some(2), // UNSIGNED_SHORT_5_6_5, _4_4_4_4, _5_5_5_1
         0x8368 | 0x8C3B | 0x8C3E | 0x84FA => Some(4), // _2_10_10_10_REV, 10F_11F_11F_REV, 5_9_9_9_REV, UNSIGNED_INT_24_8
@@ -468,26 +858,21 @@ fn pixel_bytes(format: u32, kind: u32) -> usize {
         _ => None,
     };
     if let Some(bytes) = packed {
-        return bytes;
+        return Some(bytes);
     }
-    let size = match kind {
+    let size: usize = match kind {
         0x1400 | 0x1401 => 1,                   // BYTE, UNSIGNED_BYTE
         0x1402 | 0x1403 | 0x140B | 0x8D61 => 2, // SHORT, UNSIGNED_SHORT, HALF_FLOAT(_OES)
         0x1404..=0x1406 => 4,                   // INT, UNSIGNED_INT, FLOAT
-        _ => return 16,
+        _ => return None,
     };
-    let components = match format {
-        0x1908 | 0x8D99 | 0x8C42 => 4, // RGBA, RGBA_INTEGER, SRGB_ALPHA
-        0x1907 | 0x8D98 | 0x8C40 => 3, // RGB, RGB_INTEGER, SRGB
-        0x190A | 0x8227 | 0x8228 | 0x84F9 => 2, // LUMINANCE_ALPHA, RG, RG_INTEGER, DEPTH_STENCIL
-        _ => 1,
-    };
-    size * components
+    size.checked_mul(components)
 }
 
-/// An upper bound of the client memory bytes a pixel transfer of `width` x
-/// `height` x `depth` pixels touches, given the pixel store state of the
-/// current context (the unpack state when `unpack`, else the pack state).
+/// Required client memory bytes for a pixel transfer of `width` x `height` x
+/// `depth` pixels given the pixel store state of the current context (unpack
+/// when `unpack`, else pack). Returns `Err(gl_error)` on negative dimensions,
+/// invalid enums, arithmetic overflow, or absurd transfer sizes.
 ///
 /// # Safety
 /// The context must be current.
@@ -497,12 +882,16 @@ unsafe fn transfer_size(
     [width, height, depth]: [i32; 3],
     format: u32,
     kind: u32,
-) -> usize {
-    let get = |pname: u32| {
+) -> Result<usize, u32> {
+    if width < 0 || height < 0 || depth < 0 {
+        return Err(gl::GL_INVALID_VALUE);
+    }
+    let bytes = pixel_bytes(format, kind).ok_or(gl::GL_INVALID_ENUM)?;
+    let get = |pname: u32| -> i32 {
         let mut value = 0;
         // SAFETY: the caller made the context current.
         unsafe { (fns.GetIntegerv)(pname, &mut value) };
-        value.max(0) as usize
+        value
     };
     let (alignment, row_length, skip_rows, skip_pixels) = if unpack {
         (get(0x0CF5), get(0x0CF2), get(0x0CF3), get(0x0CF4))
@@ -514,33 +903,66 @@ unsafe fn transfer_size(
     } else {
         (0, 0)
     };
-    let [width, height, depth] = [width, height, depth].map(|n| n.max(0) as usize);
-    let bytes = pixel_bytes(format, kind);
+    if !matches!(alignment, 1 | 2 | 4 | 8)
+        || row_length < 0
+        || skip_rows < 0
+        || skip_pixels < 0
+        || image_height < 0
+        || skip_images < 0
+    {
+        return Err(gl::GL_INVALID_VALUE);
+    }
+    if width == 0 || height == 0 || depth == 0 {
+        return Ok(0);
+    }
+    let (width, height, depth) = (width as usize, height as usize, depth as usize);
+    let (alignment, row_length, skip_rows, skip_pixels, image_height, skip_images) = (
+        alignment as usize,
+        row_length as usize,
+        skip_rows as usize,
+        skip_pixels as usize,
+        image_height as usize,
+        skip_images as usize,
+    );
     let row_pixels = if row_length > 0 { row_length } else { width };
-    let alignment = alignment.max(1);
-    let row = (row_pixels * bytes).div_ceil(alignment) * alignment;
-    let rows = if image_height > 0 {
+    let unpadded_row = width.checked_mul(bytes).ok_or(gl::GL_INVALID_OPERATION)?;
+    let stride_base = row_pixels
+        .checked_mul(bytes)
+        .ok_or(gl::GL_INVALID_OPERATION)?;
+    let rem = stride_base % alignment;
+    let row_stride = if rem == 0 {
+        stride_base
+    } else {
+        stride_base
+            .checked_add(alignment - rem)
+            .ok_or(gl::GL_INVALID_OPERATION)?
+    };
+    let rows_per_image = if image_height > 0 {
         image_height
     } else {
         height
     };
-    (skip_images + depth)
-        .saturating_mul(rows)
-        .saturating_add(skip_rows)
-        .saturating_mul(row)
-        .saturating_add(skip_pixels * bytes)
-        .saturating_add(row)
-}
-
-/// The buffer bound to `binding` (PIXEL_PACK_BUFFER_BINDING and the like).
-///
-/// # Safety
-/// The context must be current.
-unsafe fn bound_buffer(fns: &gl::Fns, binding: u32) -> i32 {
-    let mut name = 0;
-    // SAFETY: the caller made the context current.
-    unsafe { (fns.GetIntegerv)(binding, &mut name) };
-    name
+    let image_stride = rows_per_image
+        .checked_mul(row_stride)
+        .ok_or(gl::GL_INVALID_OPERATION)?;
+    if row_stride > MAX_TRANSFER_BYTES || image_stride > MAX_TRANSFER_BYTES {
+        return Err(gl::GL_INVALID_OPERATION);
+    }
+    let skip_bytes = skip_images
+        .checked_mul(image_stride)
+        .and_then(|n| n.checked_add(skip_rows.checked_mul(row_stride)?))
+        .and_then(|n| n.checked_add(skip_pixels.checked_mul(bytes)?))
+        .ok_or(gl::GL_INVALID_OPERATION)?;
+    let span = (depth - 1)
+        .checked_mul(image_stride)
+        .and_then(|n| n.checked_add((height - 1).checked_mul(row_stride)?))
+        .and_then(|n| n.checked_add(unpadded_row))
+        .ok_or(gl::GL_INVALID_OPERATION)?;
+    let total = skip_bytes.checked_add(span).ok_or(gl::GL_INVALID_OPERATION)?;
+    if total > MAX_TRANSFER_BYTES {
+        return Err(gl::GL_INVALID_OPERATION);
+    }
+    Ok(total)
 }
 
 // `webglTexImage(id, fn, data, ...args)`: fn 0 texImage2D(target, level,
@@ -555,36 +977,111 @@ webgl_native!(webgl_tex_image, |cx, args| {
     let function = uint(args, 1);
     let data = unsafe { bytes(args, 2) };
     let offset = data.is_none() && args.value(2).is_number();
-    let size = data.as_ref().map_or(0, |data| data.len() as i32);
+    let offset_arg = args.num(2);
     let i = |n: u32| int(args, n + 3);
     let u = |n: u32| uint(args, n + 3);
     // The extent and client format of the uncompressed calls.
     let extent = match function {
-        0 | 1 => Some(([i(3), i(4), 1], u(6), u(7))),
+        0 => Some(([i(3), i(4), 1], u(6), u(7))),
+        1 => Some(([i(4), i(5), 1], u(6), u(7))),
         2 => Some(([i(3), i(4), i(5)], u(7), u(8))),
         3 => Some(([i(5), i(6), i(7)], u(8), u(9))),
         _ => None,
     };
-    with(context(args)?, |fns, _| unsafe {
+    with_mut(context(args)?, |fns, ctx| unsafe {
+        let unpack_buf = ctx.bound_buffer(gl::GL_PIXEL_UNPACK_BUFFER).unwrap_or(0);
         // Client memory goes to GLES only with no unpack buffer bound, an
-        // offset only with one (WebGL's INVALID_OPERATION cases do nothing).
-        if (bound_buffer(fns, 0x88EF) != 0) != offset && (offset || data.is_some()) {
+        // offset only with one.
+        if (unpack_buf != 0) != offset && (offset || data.is_some()) {
+            ctx.record_error(gl::GL_INVALID_OPERATION);
             return;
         }
-        // Data shorter than the transfer reads is padded with zeros.
-        let padded;
+        let mut size = 0i32;
         let pointer: *const c_void = match (&data, extent) {
-            (Some(data), Some((extent, format, kind)))
-                if data.len() < transfer_size(fns, true, extent, format, kind) =>
-            {
-                let mut copy = data.to_vec();
-                copy.resize(transfer_size(fns, true, extent, format, kind), 0);
-                padded = copy;
-                padded.as_ptr().cast()
+            (Some(data), Some((dims, format, kind))) => {
+                let need = match transfer_size(fns, true, dims, format, kind) {
+                    Ok(n) => n,
+                    Err(code) => {
+                        ctx.record_error(code);
+                        return;
+                    }
+                };
+                if data.len() < need {
+                    ctx.record_error(gl::GL_INVALID_OPERATION);
+                    return;
+                }
+                data.as_ptr().cast()
             }
-            (Some(data), _) => data.as_ptr().cast(),
-            (None, _) if offset => args.num(2) as usize as *const c_void,
-            (None, _) => std::ptr::null(),
+            (None, Some((dims, format, kind))) if offset => {
+                let Some(off) = gl::non_negative_offset(offset_arg) else {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                };
+                let need = match transfer_size(fns, true, dims, format, kind) {
+                    Ok(n) => n,
+                    Err(code) => {
+                        ctx.record_error(code);
+                        return;
+                    }
+                };
+                let buf_size = ctx.buffer_size(unpack_buf);
+                if off.checked_add(need).is_none_or(|end| end > buf_size) {
+                    ctx.record_error(gl::GL_INVALID_OPERATION);
+                    return;
+                }
+                off as *const c_void
+            }
+            (None, Some(([w, h, d], format, kind))) => {
+                if w < 0 || h < 0 || d < 0 {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                }
+                let Some(bytes) = pixel_bytes(format, kind) else {
+                    ctx.record_error(gl::GL_INVALID_ENUM);
+                    return;
+                };
+                let total = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(d as usize))
+                    .and_then(|n| n.checked_mul(bytes));
+                if total.is_none_or(|n| n > MAX_TRANSFER_BYTES) {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                }
+                std::ptr::null()
+            }
+            (Some(data), None) => {
+                let (w, h) = if function == 4 {
+                    (i(3), i(4))
+                } else {
+                    (i(4), i(5))
+                };
+                if w < 0 || h < 0 {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                }
+                let Ok(len) = i32::try_from(data.len()) else {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                };
+                size = len;
+                data.as_ptr().cast()
+            }
+            (None, None) if offset => {
+                let Some(off) = gl::non_negative_offset(offset_arg) else {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                };
+                if off > ctx.buffer_size(unpack_buf) {
+                    ctx.record_error(gl::GL_INVALID_OPERATION);
+                    return;
+                }
+                off as *const c_void
+            }
+            (None, None) => {
+                ctx.record_error(gl::GL_INVALID_VALUE);
+                return;
+            }
         };
         match function {
             0 => {
@@ -713,11 +1210,22 @@ webgl_native!(webgl_tex_image_source, |cx, args| {
     let pixels = convert(rgba, format);
     let id = context(args)?;
     with(id, |fns, _| unsafe {
-        let mut alignment = 0;
-        let mut unpack = 0;
+        let (mut alignment, mut unpack) = (0, 0);
+        let (mut row_length, mut skip_rows, mut skip_pixels) = (0, 0, 0);
+        let (mut image_height, mut skip_images) = (0, 0);
         (fns.GetIntegerv)(0x0CF5, &mut alignment); // UNPACK_ALIGNMENT
         (fns.GetIntegerv)(0x88EF, &mut unpack); // PIXEL_UNPACK_BUFFER_BINDING
+        (fns.GetIntegerv)(0x0CF2, &mut row_length); // UNPACK_ROW_LENGTH
+        (fns.GetIntegerv)(0x0CF3, &mut skip_rows); // UNPACK_SKIP_ROWS
+        (fns.GetIntegerv)(0x0CF4, &mut skip_pixels); // UNPACK_SKIP_PIXELS
+        (fns.GetIntegerv)(0x806E, &mut image_height); // UNPACK_IMAGE_HEIGHT
+        (fns.GetIntegerv)(0x806D, &mut skip_images); // UNPACK_SKIP_IMAGES
         (fns.PixelStorei)(0x0CF5, 1);
+        (fns.PixelStorei)(0x0CF2, 0);
+        (fns.PixelStorei)(0x0CF3, 0);
+        (fns.PixelStorei)(0x0CF4, 0);
+        (fns.PixelStorei)(0x806E, 0);
+        (fns.PixelStorei)(0x806D, 0);
         (fns.BindBuffer)(0x88EC, 0);
         let pointer = pixels.as_ptr().cast();
         if sub {
@@ -747,6 +1255,11 @@ webgl_native!(webgl_tex_image_source, |cx, args| {
             );
         }
         (fns.PixelStorei)(0x0CF5, alignment);
+        (fns.PixelStorei)(0x0CF2, row_length);
+        (fns.PixelStorei)(0x0CF3, skip_rows);
+        (fns.PixelStorei)(0x0CF4, skip_pixels);
+        (fns.PixelStorei)(0x806E, image_height);
+        (fns.PixelStorei)(0x806D, skip_images);
         (fns.BindBuffer)(0x88EC, unpack as u32);
     })?;
     unsafe { number_array(cx, &[width as f32, height as f32]) }
@@ -809,22 +1322,44 @@ webgl_native!(webgl_read_pixels, |cx, args| {
     let [x, y, w, h] = [1, 2, 3, 4].map(|i| int(args, i));
     let (format, kind) = (uint(args, 5), uint(args, 6));
     let data = unsafe { bytes(args, 7) };
-    with(context(args)?, |fns, _| unsafe {
-        let packing = bound_buffer(fns, 0x88ED) != 0;
+    let is_number = args.value(7).is_number();
+    let offset_arg = args.num(7);
+    with_mut(context(args)?, |fns, ctx| unsafe {
+        let pack_buf = ctx.bound_buffer(gl::GL_PIXEL_PACK_BUFFER).unwrap_or(0);
+        let packing = pack_buf != 0;
+        let need = match transfer_size(fns, false, [w, h, 1], format, kind) {
+            Ok(n) => n,
+            Err(code) => {
+                ctx.record_error(code);
+                return;
+            }
+        };
         match data {
-            // Read into memory sized for the pack state, then copy what fits.
             Some(data) if !packing => {
-                let mut pixels = vec![0u8; transfer_size(fns, false, [w, h, 1], format, kind)];
-                (fns.ReadPixels)(x, y, w, h, format, kind, pixels.as_mut_ptr().cast());
-                let length = data.len().min(pixels.len());
-                data[..length].copy_from_slice(&pixels[..length]);
+                if data.len() < need {
+                    ctx.record_error(gl::GL_INVALID_OPERATION);
+                    return;
+                }
+                if w == 0 || h == 0 {
+                    return;
+                }
+                (fns.ReadPixels)(x, y, w, h, format, kind, data.as_mut_ptr().cast());
             }
-            None if packing => {
-                let offset = args.num(7) as usize as *mut c_void;
-                (fns.ReadPixels)(x, y, w, h, format, kind, offset);
+            None if packing && is_number => {
+                let Some(off) = gl::non_negative_offset(offset_arg) else {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                };
+                let buf_size = ctx.buffer_size(pack_buf);
+                if off.checked_add(need).is_none_or(|end| end > buf_size) {
+                    ctx.record_error(gl::GL_INVALID_OPERATION);
+                    return;
+                }
+                (fns.ReadPixels)(x, y, w, h, format, kind, off as *mut c_void);
             }
-            // WebGL's INVALID_OPERATION cases do nothing.
-            _ => {}
+            _ => {
+                ctx.record_error(gl::GL_INVALID_OPERATION);
+            }
         }
     })?;
     Ok(UndefinedValue())
@@ -870,7 +1405,25 @@ webgl_native!(webgl_clear_buffer, |cx, args| {
 // `webglPixelStore(id, pname, value)`.
 webgl_native!(webgl_pixel_store, |cx, args| {
     let (pname, value) = (uint(args, 1), int(args, 2));
-    with(context(args)?, |fns, _| unsafe {
+    with_mut(context(args)?, |fns, ctx| unsafe {
+        match pname {
+            0x0CF5 | 0x0D05 => {
+                if !matches!(value, 1 | 2 | 4 | 8) {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                }
+            }
+            0x0CF2 | 0x0CF3 | 0x0CF4 | 0x806D | 0x806E | 0x0D02 | 0x0D03 | 0x0D04 => {
+                if value < 0 {
+                    ctx.record_error(gl::GL_INVALID_VALUE);
+                    return;
+                }
+            }
+            _ => {
+                ctx.record_error(gl::GL_INVALID_ENUM);
+                return;
+            }
+        }
         (fns.PixelStorei)(pname, value)
     })?;
     Ok(UndefinedValue())

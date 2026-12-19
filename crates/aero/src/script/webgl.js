@@ -130,8 +130,9 @@
       };
       // 'pixels' (width x height rows, padded to 'alignment') bottom row first.
       const flipRows = (pixels, width, height, format, type, alignment) => {
+        if (width <= 0 || height < 2 || alignment <= 0) return pixels;
         const row = Math.ceil(width * pixelBytes(format, type) / alignment) * alignment;
-        if (height < 2 || pixels.length < row * height) return pixels;
+        if (!Number.isFinite(row) || row <= 0 || pixels.length < row * height) return pixels;
         const out = new Uint8Array(pixels.length);
         for (let y = 0; y < height; y++) out.set(pixels.subarray(y * row, (y + 1) * row), (height - 1 - y) * row);
         return out;
@@ -241,7 +242,7 @@
         get drawingBufferColorSpace() { S(this); return 'srgb'; },
         set drawingBufferColorSpace(value) { S(this); },
         getContextAttributes() { return Object.assign({}, S(this).attributes); },
-        isContextLost() { S(this); return false; },
+        isContextLost() { return N.webglSize(S(this).id)[0] === 0; },
         getSupportedExtensions() {
           const st = S(this);
           return Object.keys(EXTENSIONS).filter(name => EXTENSIONS[name][0] & st.version);
@@ -307,7 +308,7 @@
         blendFuncSeparate(a, b, c, d) { op(S(this), 'BlendFuncSeparate', a, b, c, d); },
         bufferData(target, data, usage, offset = 0, length = 0) {
           const st = S(this);
-          if (typeof data === 'number') return N.webglBufferData(st.id, target, Math.max(0, data), usage);
+          if (typeof data === 'number') return N.webglBufferData(st.id, target, data, usage);
           if (data === null || data === undefined) return fail(st, GL.INVALID_VALUE);
           N.webglBufferData(st.id, target, bytesOf(data, offset, length), usage);
         },
@@ -494,7 +495,9 @@
             case GL.UNPACK_FLIP_Y_WEBGL: st.flipY = !!param; return;
             case GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL: st.premultiply = !!param; return;
             case GL.UNPACK_COLORSPACE_CONVERSION_WEBGL: st.colorspace = param >>> 0; return;
-            case GL.UNPACK_ALIGNMENT: st.unpackAlignment = param | 0; break;
+            case GL.UNPACK_ALIGNMENT:
+              if (param === 1 || param === 2 || param === 4 || param === 8) st.unpackAlignment = param | 0;
+              break;
           }
           N.webglPixelStore(st.id, pname, param);
         },
@@ -701,6 +704,7 @@
           if (!p) return null;
           pname >>>= 0;
           const value = N.webglGet(st.id, 13, p, index, pname, 1);
+          if (pname === GL.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) return value === null ? null : new Uint32Array(value);
           return pname === GL.UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER || pname === GL.UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER ? !!value : value;
         },
         getActiveUniformBlockName(program, index) { S(this); return null; },

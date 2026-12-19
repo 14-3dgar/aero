@@ -52,6 +52,7 @@ fn canvas_2d_context_and_layout() {
     canvas_paints_its_bitmap(&engine);
     review_fixes(&engine);
     second_review_fixes(&engine);
+    webgl_safety_and_limits(&engine);
 }
 
 fn context_identity(engine: &ScriptEngine) {
@@ -546,4 +547,187 @@ fn second_review_fixes(engine: &ScriptEngine) {
          ctx.font = '12px Helvetica, Arial';
          check(ctx.font === '12px Helvetica, Arial', 'Helvetica: ' + ctx.font);",
     );
+}
+
+fn webgl_safety_and_limits(engine: &ScriptEngine) {
+    let status = run(
+        engine,
+        "<canvas id=c width=4 height=4></canvas>",
+        "const canvas = document.getElementById('c');
+         const gl = canvas.getContext('webgl2');
+         if (!gl) {
+           log.push('no-webgl');
+         } else {
+           const drain = () => { while (gl.getError() !== gl.NO_ERROR) {} };
+           drain();
+
+           // 1. Unbound ARRAY_BUFFER must be rejected without calling GLES with a raw offset.
+           gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0x41414140);
+           check(gl.getError() === gl.INVALID_OPERATION, 'unbound vertexAttribPointer');
+           gl.vertexAttribIPointer(0, 4, gl.INT, 0, 0x41414140);
+           check(gl.getError() === gl.INVALID_OPERATION, 'unbound vertexAttribIPointer');
+
+           // 2. Unbound ELEMENT_ARRAY_BUFFER must be rejected on all indexed draw calls.
+           gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0x41414140);
+           check(gl.getError() === gl.INVALID_OPERATION, 'unbound drawElements');
+           gl.drawElementsInstanced(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0x41414140, 1);
+           check(gl.getError() === gl.INVALID_OPERATION, 'unbound drawElementsInstanced');
+           gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0x41414140);
+           check(gl.getError() === gl.INVALID_OPERATION, 'unbound drawRangeElements');
+
+           // Negative counts/offsets/strides rejected.
+           const vbo = gl.createBuffer();
+           gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+           gl.bufferData(gl.ARRAY_BUFFER, -16, gl.STATIC_DRAW);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative bufferData size');
+           const verts = new Float32Array([-1, -1, 3, -1, -1, 3]);
+           gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+           check(gl.getError() === gl.NO_ERROR, 'valid bufferData');
+
+           gl.vertexAttribPointer(0, 2, gl.FLOAT, false, -4, 0);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative stride');
+           gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 256, 0);
+           check(gl.getError() === gl.INVALID_VALUE, 'oversized stride');
+           gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, -4);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative attrib offset');
+
+           // bufferSubData & copyBufferSubData bounds.
+           gl.bufferSubData(gl.ARRAY_BUFFER, -4, new Uint8Array(4));
+           check(gl.getError() === gl.INVALID_VALUE, 'negative bufferSubData offset');
+           gl.bufferSubData(gl.ARRAY_BUFFER, 24, new Uint8Array(4));
+           check(gl.getError() === gl.INVALID_VALUE, 'oob bufferSubData');
+           const copyDst = gl.createBuffer();
+           gl.bindBuffer(gl.COPY_WRITE_BUFFER, copyDst);
+           gl.bufferData(gl.COPY_WRITE_BUFFER, 16, gl.STATIC_DRAW);
+           gl.copyBufferSubData(gl.ARRAY_BUFFER, gl.COPY_WRITE_BUFFER, -4, 0, 4);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative copyBufferSubData');
+           gl.copyBufferSubData(gl.ARRAY_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 20);
+           check(gl.getError() === gl.INVALID_VALUE, 'oob copyBufferSubData');
+           gl.copyBufferSubData(gl.ARRAY_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 8);
+           check(gl.getError() === gl.NO_ERROR, 'valid copyBufferSubData');
+
+           // Indexed and array draw bounds checks.
+           const ebo = gl.createBuffer();
+           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
+           gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0, 1, 2]), gl.STATIC_DRAW);
+           gl.enableVertexAttribArray(0);
+           gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+           check(gl.getError() === gl.NO_ERROR, 'valid attrib setup');
+
+           gl.drawElements(gl.TRIANGLES, -1, gl.UNSIGNED_SHORT, 0);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative drawElements count');
+           gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, -2);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative drawElements offset');
+           gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+           check(gl.getError() === gl.INVALID_OPERATION, 'oob drawElements count');
+           gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 4);
+           check(gl.getError() === gl.INVALID_OPERATION, 'oob drawElements offset');
+           gl.drawArrays(gl.TRIANGLES, 0, 4);
+           check(gl.getError() === gl.INVALID_OPERATION, 'oob drawArrays count');
+           gl.drawArrays(gl.TRIANGLES, -1, 3);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative drawArrays first');
+
+           // 3. Uniform block with > 16 active uniforms (previously overflowed 16-int buffer).
+           const vs = gl.createShader(gl.VERTEX_SHADER);
+           gl.shaderSource(vs, `#version 300 es
+             in vec2 pos;
+             void main() { gl_Position = vec4(pos, 0.0, 1.0); }
+           `);
+           gl.compileShader(vs);
+           check(gl.getShaderParameter(vs, gl.COMPILE_STATUS), 'vs compile');
+           const fields = Array.from({length: 20}, (_, i) => 'vec4 u' + i + ';').join(' ');
+           const sum = Array.from({length: 20}, (_, i) => 'u' + i).join(' + ');
+           const fs = gl.createShader(gl.FRAGMENT_SHADER);
+           gl.shaderSource(fs, `#version 300 es
+             precision mediump float;
+             layout(std140) uniform BigBlock { ${fields} };
+             out vec4 color;
+             void main() { color = vec4(0.0, 1.0, 0.0, 1.0) + (${sum}); }
+           `);
+           gl.compileShader(fs);
+           check(gl.getShaderParameter(fs, gl.COMPILE_STATUS), 'fs compile: ' + gl.getShaderInfoLog(fs));
+           const prog = gl.createProgram();
+           gl.attachShader(prog, vs);
+           gl.attachShader(prog, fs);
+           gl.bindAttribLocation(prog, 0, 'pos');
+           gl.linkProgram(prog);
+           check(gl.getProgramParameter(prog, gl.LINK_STATUS), 'program link');
+           const blockIdx = gl.getUniformBlockIndex(prog, 'BigBlock');
+           check(blockIdx !== gl.INVALID_INDEX, 'block index');
+           const ubo = gl.createBuffer();
+           gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
+           gl.bufferData(gl.UNIFORM_BUFFER, 20 * 16, gl.STATIC_DRAW);
+           gl.uniformBlockBinding(prog, blockIdx, 0);
+           const activeCount = gl.getActiveUniformBlockParameter(prog, blockIdx, gl.UNIFORM_BLOCK_ACTIVE_UNIFORMS);
+           check(activeCount === 20, 'active uniforms count: ' + activeCount);
+           const indices = gl.getActiveUniformBlockParameter(prog, blockIdx, gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES);
+           check(indices instanceof Uint32Array && indices.length === 20, 'uniform block indices: ' + (indices && indices.length));
+           check(gl.getError() === gl.NO_ERROR, 'uniform block query clean');
+
+           // Unknown pnames rejected by allowlist.
+           gl.getParameter(0x9999);
+           check(gl.getError() === gl.INVALID_ENUM, 'invalid getParameter pname');
+           gl.getActiveUniformBlockParameter(prog, blockIdx, 0x9999);
+           check(gl.getError() === gl.INVALID_ENUM, 'invalid uniform block pname');
+
+           // Valid drawElements renders green pixels and exact-size readPixels succeeds.
+           gl.useProgram(prog);
+           gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
+           check(gl.getError() === gl.NO_ERROR, 'valid drawElements');
+           const pxBuf = new Uint8Array(4);
+           gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxBuf);
+           check(gl.getError() === gl.NO_ERROR, 'valid readPixels');
+           check(pxBuf[0] === 0 && pxBuf[1] === 255 && pxBuf[2] === 0 && pxBuf[3] === 255, 'rendered pixel: ' + Array.from(pxBuf).join());
+
+           // 4. Huge pixelStorei / undersized buffers rejected without OOM.
+           const tex = gl.createTexture();
+           gl.bindTexture(gl.TEXTURE_2D, tex);
+           gl.pixelStorei(gl.UNPACK_SKIP_ROWS, -5);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative pixelStorei');
+           gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 100000000);
+           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+           check(gl.getError() === gl.INVALID_OPERATION, 'huge UNPACK_SKIP_ROWS texImage2D');
+           gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(8));
+           check(gl.getError() === gl.INVALID_OPERATION, 'undersized texImage2D');
+           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, -1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+           check(gl.getError() === gl.INVALID_VALUE, 'negative texImage2D dims');
+           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+           check(gl.getError() === gl.NO_ERROR, 'exact texImage2D');
+           gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 100000000);
+           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+           check(gl.getError() === gl.INVALID_OPERATION, 'huge UNPACK_ROW_LENGTH texSubImage2D');
+           gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+           check(gl.getError() === gl.INVALID_OPERATION, 'undersized texSubImage2D');
+           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+           check(gl.getError() === gl.NO_ERROR, 'exact texSubImage2D');
+
+           gl.pixelStorei(gl.PACK_SKIP_ROWS, 100000000);
+           gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+           check(gl.getError() === gl.INVALID_OPERATION, 'huge PACK_SKIP_ROWS readPixels');
+           gl.pixelStorei(gl.PACK_SKIP_ROWS, 0);
+           gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+           check(gl.getError() === gl.INVALID_OPERATION, 'undersized readPixels');
+           gl.readPixels(0, 0, -1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+           check(gl.getError() === gl.INVALID_VALUE, 'negative readPixels dims');
+
+           // 5. Concurrent context cap evicts oldest contexts cleanly.
+           const extra = [];
+           for (let i = 0; i < 18; i++) {
+             const el = document.createElement('canvas');
+             el.width = 4; el.height = 4;
+             const c = el.getContext('webgl2');
+             check(c !== null, 'create context ' + i);
+             extra.push(c);
+           }
+           check(gl.isContextLost() && gl.drawingBufferWidth === 0, 'original context evicted');
+           check(extra[0].isContextLost() && extra[1].isContextLost(), 'oldest extra contexts evicted');
+           for (let i = 2; i < extra.length; i++) {
+             check(!extra[i].isContextLost() && extra[i].drawingBufferWidth === 4, 'recent context alive ' + i);
+           }
+           log.push('ok');
+         }",
+    );
+    assert!(status == "ok" || status == "no-webgl", "unexpected status: {status}");
 }
