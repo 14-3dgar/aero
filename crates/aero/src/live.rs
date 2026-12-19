@@ -19,7 +19,6 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::JoinHandle,
@@ -257,9 +256,10 @@ enum Command {
         epoch: u64,
         event: InputEvent,
     },
+    /// Resource completion or preload arrived: wake driver immediately.
+    Wake,
 }
 
-#[derive(Default)]
 struct Shared {
     frame: Option<LiveFrame>,
     events: Vec<LiveEvent>,
@@ -279,6 +279,32 @@ struct Shared {
     /// Since when the driver has been in a renderer call, and how to end that
     /// renderer.
     busy: Option<(Instant, RendererKiller)>,
+    /// Current renderer killer (even when idle) so tab drop terminates it promptly.
+    killer: Option<RendererKiller>,
+    /// Minimum frame_id accepted for the current navigation epoch (paired
+    /// atomically under the Shared lock with `frame_epoch` so stale frames
+    /// from an earlier document can never be stamped with a newer epoch).
+    accept_from: u64,
+    frame_epoch: u64,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            events: Vec::new(),
+            cursor: String::new(),
+            title: String::new(),
+            link: String::new(),
+            found: (0, 0),
+            url: String::new(),
+            loading: false,
+            busy: None,
+            killer: None,
+            accept_from: u64::MAX,
+            frame_epoch: 0,
+        }
+    }
 }
 
 /// Options for the renderer process of a live page.
@@ -307,6 +333,7 @@ impl LivePage {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let (commands, receiver) = mpsc::channel();
+        let driver_wake = commands.clone();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let driver = Driver {
             executable,
@@ -316,6 +343,9 @@ impl LivePage {
                 shared: Arc::clone(&shared),
                 wake,
             },
+            driver_wake: Arc::new(move || {
+                let _ = driver_wake.send(Command::Wake);
+            }),
             client: None,
             client_documents: 0,
             session: None,
@@ -325,8 +355,6 @@ impl LivePage {
             probe: std::env::var("AERO_LIVE_PROBE")
                 .ok()
                 .map(|expression| (expression, Instant::now())),
-            accept_from: Arc::new(AtomicU64::new(u64::MAX)),
-            frame_epoch: Arc::new(AtomicU64::new(0)),
         };
         let thread = std::thread::Builder::new()
             .name("aero-live-page".into())
@@ -398,54 +426,65 @@ impl LivePage {
     }
     /// The newest frame painted since the last call.
     pub fn take_frame(&self) -> Option<LiveFrame> {
-        self.shared.lock().ok()?.frame.take()
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frame
+            .take()
     }
     /// The CSS cursor keyword for the element under the pointer.
     pub fn cursor(&self) -> String {
         self.shared
             .lock()
-            .map(|shared| shared.cursor.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .cursor
+            .clone()
     }
     /// The `href` of the link under the pointer, as written (empty: none).
     pub fn link(&self) -> String {
         self.shared
             .lock()
-            .map(|shared| shared.link.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .link
+            .clone()
     }
     /// The last search's (match count, active match).
     pub fn found(&self) -> (u32, u32) {
         self.shared
             .lock()
-            .map(|shared| shared.found)
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .found
     }
     /// The open document's title.
     pub fn title(&self) -> String {
         self.shared
             .lock()
-            .map(|shared| shared.title.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .title
+            .clone()
     }
     /// The open document's current URL (empty until its first paint).
     pub fn url(&self) -> String {
         self.shared
             .lock()
-            .map(|shared| shared.url.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .url
+            .clone()
     }
     /// Whether the open document is still loading its scripts, stylesheets
     /// or images.
     pub fn is_loading(&self) -> bool {
-        self.shared.lock().is_ok_and(|shared| shared.loading)
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .loading
     }
     /// How long the page has kept the driver in one renderer call (a script
     /// in a long loop), when it is in one.
     pub fn busy_for(&self) -> Option<Duration> {
         self.shared
             .lock()
-            .ok()?
+            .unwrap_or_else(|e| e.into_inner())
             .busy
             .as_ref()
             .map(|(since, _)| since.elapsed())
@@ -457,10 +496,13 @@ impl LivePage {
         self.end_busy_renderer(Duration::ZERO);
     }
     pub fn take_events(&self) -> Vec<LiveEvent> {
-        self.shared
-            .lock()
-            .map(|mut shared| std::mem::take(&mut shared.events))
-            .unwrap_or_default()
+        std::mem::take(
+            &mut self
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .events,
+        )
     }
     fn send(&self, command: Command) {
         if let Some(commands) = &self.commands {
@@ -471,8 +513,8 @@ impl LivePage {
     /// `after`: its document is being left, and a script stuck in a loop would
     /// otherwise hold the driver until its budget runs out.
     fn end_busy_renderer(&self, after: Duration) {
-        if let Ok(shared) = self.shared.lock()
-            && let Some((since, killer)) = &shared.busy
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((since, killer)) = &shared.busy
             && since.elapsed() >= after
         {
             killer.kill();
@@ -482,10 +524,18 @@ impl LivePage {
 
 impl Drop for LivePage {
     fn drop(&mut self) {
-        // Disconnecting the channel ends the driver, which closes its renderer.
-        // Do not sleep on the UI thread waiting for the driver thread to exit:
-        // detaching avoids up to 1s stalls when closing tabs.
-        self.end_busy_renderer(Duration::ZERO);
+        // Terminate any active renderer immediately and disconnect the command
+        // channel so the driver thread exits promptly without blocking on IPC.
+        let killer = {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, busy_killer)) = shared.busy.take() {
+                busy_killer.kill();
+            }
+            shared.killer.take()
+        };
+        if let Some(killer) = killer {
+            killer.kill();
+        }
         self.commands.take();
         if let Some(thread) = self.thread.take()
             && thread.is_finished()
@@ -527,19 +577,18 @@ struct Outbox {
 }
 impl Outbox {
     fn publish(&self, f: impl FnOnce(&mut Shared)) {
-        if let Ok(mut shared) = self.shared.lock() {
-            f(&mut shared);
-        }
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut shared);
+        drop(shared);
         (self.wake)();
     }
     /// Publishes a changed value (and wakes the window) only when it differs.
     fn update(&self, value: &str, field: fn(&mut Shared) -> &mut String) {
-        let changed = self
-            .shared
-            .lock()
-            .is_ok_and(|mut shared| field(&mut shared) != value);
-        if changed {
-            self.publish(|shared| value.clone_into(field(shared)));
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if field(&mut shared) != value {
+            value.clone_into(field(&mut shared));
+            drop(shared);
+            (self.wake)();
         }
     }
     /// Takes the page's scroll offset for the next turns and forwards a
@@ -581,6 +630,8 @@ struct Driver {
     options: LiveOptions,
     resource_pool: ThreadedResourcePool,
     outbox: Outbox,
+    /// Wakes `Driver::run` when a background subresource completes.
+    driver_wake: Arc<dyn Fn() + Send + Sync>,
     client: Option<ScriptClient>,
     /// Documents the current renderer has opened.
     client_documents: u32,
@@ -589,10 +640,6 @@ struct Driver {
     next_frame: u64,
     /// Device pixels per CSS pixel of painted frames.
     scale: f32,
-    /// Frames with lower ids belong to an earlier document.
-    accept_from: Arc<AtomicU64>,
-    /// The epoch of the document whose frames are accepted.
-    frame_epoch: Arc<AtomicU64>,
     stats: Stats,
     /// `AERO_LIVE_PROBE`: an expression logged to the console twice a second.
     probe: Option<(String, Instant)>,
@@ -639,8 +686,6 @@ impl Driver {
     fn frame_sink(&self) -> Box<dyn FnMut(crate::script::client::PaintedFrame) + Send> {
         let shared = Arc::clone(&self.outbox.shared);
         let wake = Arc::clone(&self.outbox.wake);
-        let accept_from = Arc::clone(&self.accept_from);
-        let frame_epoch = Arc::clone(&self.frame_epoch);
         let bgra = self.options.bgra;
         Box::new(move |mut frame| {
             if trace() {
@@ -649,8 +694,11 @@ impl Driver {
                     frame.frame_id, frame.raster_us, frame.display_items
                 );
             }
-            if frame.frame_id < accept_from.load(Ordering::Acquire) {
-                return;
+            {
+                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if frame.frame_id < guard.accept_from {
+                    return;
+                }
             }
             dump_frame(frame.width, frame.height, &frame.pixels);
             if bgra {
@@ -662,20 +710,29 @@ impl Driver {
                     pixel[3] = a;
                 }
             }
-            if let Ok(mut shared) = shared.lock() {
-                shared.frame = Some(LiveFrame {
-                    epoch: frame_epoch.load(Ordering::Acquire),
-                    width: frame.width,
-                    height: frame.height,
-                    scroll_y: frame.scroll_y,
-                    content_height: frame.content_height,
-                    display_items: frame.display_items,
-                    pixels: frame.pixels,
-                    layout_us: frame.layout_us,
-                    raster_us: frame.raster_us,
-                });
+            let published = {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if frame.frame_id < guard.accept_from {
+                    false
+                } else {
+                    let epoch = guard.frame_epoch;
+                    guard.frame = Some(LiveFrame {
+                        epoch,
+                        width: frame.width,
+                        height: frame.height,
+                        scroll_y: frame.scroll_y,
+                        content_height: frame.content_height,
+                        display_items: frame.display_items,
+                        pixels: frame.pixels,
+                        layout_us: frame.layout_us,
+                        raster_us: frame.raster_us,
+                    });
+                    true
+                }
+            };
+            if published {
+                wake();
             }
-            wake();
         })
     }
 
@@ -711,12 +768,34 @@ impl Driver {
                     // coalesce consecutive pointer moves (keep newest) and
                     // consecutive wheel events with the same epoch/modifiers
                     // (sum deltas, keep newest pointer position).
-                    let mut queued = std::iter::once(command)
+                    let mut queued: Vec<Command> = std::iter::once(command)
                         .chain(commands.try_iter())
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .peekable();
+                        .collect();
+                    // If a newer navigation Open is already queued, drop superseded
+                    // Opens and obsolete inputs/wakes that preceded it (keep Resize/Scale).
+                    if let Some(last_open) = queued
+                        .iter()
+                        .rposition(|cmd| matches!(cmd, Command::Open { .. }))
+                    {
+                        let mut filtered = Vec::with_capacity(queued.len());
+                        for (i, cmd) in queued.into_iter().enumerate() {
+                            if i < last_open
+                                && matches!(
+                                    cmd,
+                                    Command::Open { .. } | Command::Input { .. } | Command::Wake
+                                )
+                            {
+                                continue;
+                            }
+                            filtered.push(cmd);
+                        }
+                        queued = filtered;
+                    }
+                    let mut queued = queued.into_iter().peekable();
                     while let Some(mut command) = queued.next() {
+                        if matches!(command, Command::Wake) {
+                            continue;
+                        }
                         if (is_pointer_move(&command)
                             && queued.peek().is_some_and(is_pointer_move))
                             || (is_scroll_to(&command)
@@ -776,11 +855,14 @@ impl Driver {
 
     /// Closes the open document when the window goes away.
     fn close(&mut self) {
-        if let Some(mut client) = self.client.take()
-            && self.session.is_some()
-        {
-            let _ = client.close();
+        if let Some(mut client) = self.client.take() {
+            let _ = client.terminate();
         }
+        self.outbox
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .killer = None;
     }
 
     /// Publishes that the driver is (or is no longer) in renderer calls.
@@ -792,9 +874,11 @@ impl Driver {
                     .map(|client| (Instant::now(), client.killer()))
             })
             .flatten();
-        if let Ok(mut shared) = self.outbox.shared.lock() {
-            shared.busy = busy;
-        }
+        self.outbox
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .busy = busy;
     }
 
     fn handle(&mut self, command: Command) {
@@ -819,6 +903,7 @@ impl Driver {
                 }
                 Ok(())
             }
+            Command::Wake => Ok(()),
         };
         if let Err(error) = result {
             self.fail(error);
@@ -860,10 +945,14 @@ impl Driver {
             epoch,
             url: None,
             viewport,
-            resources: RenderResources::new(self.resource_pool.render_loader({
-                let fetch = Arc::clone(&fetch);
-                move |url| fetch(url)
-            })),
+            resources: RenderResources::new(
+                self.resource_pool
+                    .render_loader({
+                        let fetch = Arc::clone(&fetch);
+                        move |url| fetch(url)
+                    })
+                    .with_wake(Arc::clone(&self.driver_wake)),
+            ),
             painted: None,
             last_paint: None,
             inputs_changed: false,
@@ -929,11 +1018,11 @@ impl Driver {
                     preloads.start_with_precompile(classified, Some(tx.clone()));
                     STREAM_SCANNER.with(|slot| *slot.borrow_mut() = Some((epoch, s)));
                 }
+                precompile_tx = Some(tx);
             } else {
                 let classified = crate::preload::scan_classified(&html, url);
-                preloads.start_with_precompile(classified, Some(tx.clone()));
+                preloads.start_with_precompile(classified, Some(tx));
             }
-            precompile_tx = Some(tx);
             precompile_rx = Some(rx);
         }
         let client = match self.client.take() {
@@ -944,12 +1033,17 @@ impl Driver {
             }
         };
         self.client_documents += 1;
-        // Frames of the previous document still in flight are dropped.
-        self.frame_epoch.store(epoch, Ordering::Release);
-        self.accept_from.store(self.next_frame, Ordering::Release);
         let client = self.client.insert(client);
-        let busy = (Instant::now(), client.killer());
-        if let Ok(mut shared) = self.outbox.shared.lock() {
+        let killer = client.killer();
+        let busy = (Instant::now(), killer.clone());
+        // Update accept_from and frame_epoch atomically under Shared so in-flight
+        // frames from an earlier document can never be stamped with this epoch.
+        {
+            let mut shared = self.outbox.shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.accept_from = self.next_frame;
+            shared.frame_epoch = epoch;
+            shared.frame = None;
+            shared.killer = Some(killer);
             shared.busy = Some(busy);
         }
         let is_streaming = html_stream.is_some();
@@ -970,7 +1064,10 @@ impl Driver {
             shared.url.clear();
         });
         let state = document_state(url.as_deref(), &fetch);
-        let loader = self.resource_pool.loader(move |url| fetch(url));
+        let loader = self
+            .resource_pool
+            .loader(move |url| fetch(url))
+            .with_wake(Arc::clone(&self.driver_wake));
         let budget = if self.options.benchmark {
             BENCHMARK_BUDGET_MS
         } else {
@@ -1235,16 +1332,18 @@ impl Driver {
         };
         let loading =
             client.is_loading() || session.resources.is_loading() || session.html_stream.is_some();
-        if loading {
+        // Subresource completions wake `Driver::run` directly via `Command::Wake`.
+        // Only poll at `LOADING_POLL` while streaming HTML chunks or awaiting
+        // background script precompilation; otherwise sleep until the next
+        // completion/timer wakeup (bounded by LIVENESS_POLL).
+        if session.html_stream.is_some() || session.precompile_rx.is_some() {
             wait = Some(wait.map_or(LOADING_POLL, |wait| wait.min(LOADING_POLL)));
         }
-        let changed = self
-            .outbox
-            .shared
-            .lock()
-            .is_ok_and(|shared| shared.loading != loading);
-        if changed {
-            self.outbox.publish(|shared| shared.loading = loading);
+        let mut shared = self.outbox.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.loading != loading {
+            shared.loading = loading;
+            drop(shared);
+            (self.outbox.wake)();
         }
         Ok(wait)
     }
@@ -1252,6 +1351,7 @@ impl Driver {
     fn fail(&mut self, error: anyhow::Error) {
         let epoch = self.session.as_ref().map_or(0, |session| session.epoch);
         eprintln!("page session failed: {error:#}");
+        STREAM_SCANNER.with(|slot| *slot.borrow_mut() = None);
         self.set_busy(false);
         let error = describe_failure(&error);
         // The renderer may be in any state after a failure: start a new one
@@ -1260,8 +1360,11 @@ impl Driver {
             let _ = client.terminate();
         }
         self.session = None;
-        self.outbox
-            .publish(|shared| shared.events.push(LiveEvent::Failed { epoch, error }));
+        self.outbox.publish(|shared| {
+            shared.killer = None;
+            shared.loading = false;
+            shared.events.push(LiveEvent::Failed { epoch, error });
+        });
     }
 }
 

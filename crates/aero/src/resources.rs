@@ -93,6 +93,7 @@ struct Job {
     url: String,
     fetch: Arc<Fetch>,
     completed: mpsc::SyncSender<Completed>,
+    on_complete: Option<Arc<dyn Fn() + Send + Sync>>,
     request: Arc<PendingRequest>,
     byte_limit: usize,
 }
@@ -114,7 +115,11 @@ impl Drop for PoolInner {
     fn drop(&mut self) {
         {
             // Change the predicate under the wait mutex; no worker can miss it.
-            let mut state = self.queue.state.lock().expect("resource queue poisoned");
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             state.stopped = true;
             state.jobs.clear();
             self.queue.wake.notify_all();
@@ -157,9 +162,15 @@ impl ThreadedResourcePool {
             workers.push(thread::spawn(move || {
                 loop {
                     let job = {
-                        let mut state = queue.state.lock().expect("resource queue poisoned");
+                        let mut state = queue
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         while state.jobs.is_empty() && !state.stopped {
-                            state = queue.wake.wait(state).expect("resource queue poisoned");
+                            state = queue
+                                .wake
+                                .wait(state)
+                                .unwrap_or_else(|e| e.into_inner());
                         }
                         if state.stopped {
                             break;
@@ -198,8 +209,11 @@ impl ThreadedResourcePool {
                     };
                     // A closed document must not terminate a reusable worker. Drop
                     // disconnects its result receiver, also unblocking a full send.
-                    if !job.request.cancelled.load(Ordering::Acquire) {
-                        let _ = job.completed.send((job.id, reply));
+                    if !job.request.cancelled.load(Ordering::Acquire)
+                        && job.completed.send((job.id, reply)).is_ok()
+                        && let Some(wake) = &job.on_complete
+                    {
+                        wake();
                     }
                 }
             }));
@@ -234,6 +248,7 @@ impl ThreadedResourcePool {
             fetch: Arc::new(fetch),
             completed,
             completions: Some(completions),
+            on_complete: None,
             pending: HashMap::new(),
             byte_limit,
         }
@@ -248,12 +263,19 @@ pub struct ThreadedResources {
     fetch: Arc<Fetch>,
     completed: mpsc::SyncSender<Completed>,
     completions: Option<mpsc::Receiver<Completed>>,
+    on_complete: Option<Arc<dyn Fn() + Send + Sync>>,
     pending: HashMap<u64, Arc<PendingRequest>>,
     byte_limit: usize,
 }
 impl ThreadedResources {
     pub fn new(fetch: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static) -> Self {
         ThreadedResourcePool::new().loader(fetch)
+    }
+    /// Registers a wakeup callback invoked whenever a non-cancelled resource
+    /// completion is pushed to this loader's queue.
+    pub fn with_wake(mut self, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_complete = Some(wake);
+        self
     }
     fn accepted(&mut self, completion: Completed) -> Result<Option<ResourceCompletion>> {
         let (id, completion) = completion;
@@ -284,13 +306,18 @@ impl ThreadedResources {
             cancelled: AtomicBool::new(false),
             count: Arc::clone(&inner.count),
         });
-        let mut state = inner.queue.state.lock().expect("resource queue poisoned");
+        let mut state = inner
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.pending.insert(id, Arc::clone(&request));
         state.jobs.push_back(Job {
             id,
             url: url.into(),
             fetch: Arc::clone(&self.fetch),
             completed: self.completed.clone(),
+            on_complete: self.on_complete.clone(),
             request,
             byte_limit,
         });

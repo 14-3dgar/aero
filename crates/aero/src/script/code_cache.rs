@@ -54,8 +54,40 @@ impl Drop for SendStencil {
 
 #[derive(Default)]
 struct SharedState {
-    ready: HashMap<Key, (SendStencil, usize)>,
+    ready: HashMap<Key, (SendStencil, usize, u64)>,
+    ready_bytes: usize,
+    ready_clock: u64,
     in_flight: HashSet<Key>,
+}
+
+impl SharedState {
+    fn insert_ready(&mut self, key: Key, stencil: SendStencil, bytes: usize) {
+        self.ready_clock = self.ready_clock.wrapping_add(1);
+        let clock = self.ready_clock;
+        self.ready_bytes = self.ready_bytes.saturating_add(bytes);
+        if let Some((_, old_bytes, _)) = self.ready.insert(key, (stencil, bytes, clock)) {
+            self.ready_bytes = self.ready_bytes.saturating_sub(old_bytes);
+        }
+        while self.ready_bytes > MAX_SOURCE_BYTES || self.ready.len() > 256 {
+            let Some(oldest) = self
+                .ready
+                .iter()
+                .min_by_key(|(_, (_, _, seq))| *seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, old_bytes, _)) = self.ready.remove(&oldest) {
+                self.ready_bytes = self.ready_bytes.saturating_sub(old_bytes);
+            }
+        }
+    }
+
+    fn take_ready(&mut self, key: &Key) -> Option<(SendStencil, usize)> {
+        let (stencil, bytes, _) = self.ready.remove(key)?;
+        self.ready_bytes = self.ready_bytes.saturating_sub(bytes);
+        Some((stencil, bytes))
+    }
 }
 
 struct SharedStencils {
@@ -134,7 +166,7 @@ impl BackgroundPool {
                         if let Ok(mut state) = shared.mu.lock() {
                             state.in_flight.remove(&job.key);
                             if let Some(stencil) = compiled {
-                                state.ready.insert(job.key, (stencil, job.code.len()));
+                                state.insert_ready(job.key, stencil, job.code.len());
                             }
                             shared.cv.notify_all();
                         }
@@ -209,6 +241,18 @@ thread_local! {
     static POOL: RefCell<Option<BackgroundPool>> = const { RefCell::new(None) };
 }
 
+/// Discards unconsumed background-precompiled stencils between documents so
+/// speculative scripts from a closed navigation do not accumulate in memory.
+pub(super) fn clear_pending() {
+    POOL.with(|pool| {
+        if let Some(pool) = pool.borrow().as_ref()
+            && let Ok(mut state) = pool.shared.mu.lock()
+        {
+            state.ready.clear();
+            state.ready_bytes = 0;
+        }
+    });
+}
 /// Starts the per-thread off-thread stencil compiler workers.
 pub(super) fn init_background(handle: JSEngineHandle) {
     POOL.with(|pool| {
@@ -222,7 +266,7 @@ pub(super) fn init_background(handle: JSEngineHandle) {
 /// Enqueues a large classic script for off-thread compilation into a stencil.
 /// Returns immediately without blocking the main thread.
 pub(super) fn precompile_async(url: String, code: String) {
-    if code.len() < 32 * 1024 {
+    if code.len() < 32 * 1024 || code.len() > MAX_SOURCE_BYTES / 2 {
         return;
     }
     let key = Key {
@@ -314,7 +358,7 @@ pub(super) fn compile_digested(
             while state.in_flight.contains(&key) {
                 state = pool.shared.cv.wait(state).ok()?;
             }
-            state.ready.remove(&key)
+            state.take_ready(&key)
         });
         let (send_stencil, bytes) = taken?;
         let ptr = send_stencil.0;

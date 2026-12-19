@@ -330,6 +330,8 @@ impl EventLoop {
     /// Schedules a timer with the HTML nesting clamp. `delay` is in ms; NaN
     /// and negative delays are 0.
     pub(super) fn set_timer(&mut self, delay: f64, repeat: bool) -> anyhow::Result<u32> {
+        const MAX_TIMERS: usize = 65_536;
+        anyhow::ensure!(self.timers.len() < MAX_TIMERS, "too many active timers");
         let id = self.id()?;
         let delay = if delay.is_finite() { delay.max(0.) } else { 0. };
         let nesting = self.nesting;
@@ -361,8 +363,20 @@ impl EventLoop {
     }
     pub(super) fn clear_timer(&mut self, id: u32) {
         self.timers.remove(&id);
+        if self.heap.len() > self.timers.len().saturating_mul(2).saturating_add(1024) {
+            self.heap.retain(|entry| {
+                self.timers
+                    .get(&entry.id)
+                    .is_some_and(|timer| timer.seq == entry.seq)
+            });
+        }
     }
     pub(super) fn request_frame(&mut self) -> anyhow::Result<u32> {
+        const MAX_FRAMES: usize = 4096;
+        anyhow::ensure!(
+            self.frames.len() < MAX_FRAMES,
+            "too many pending animation frames"
+        );
         let id = self.id()?;
         self.frames.push(id);
         if self.frame_due.is_none() {
@@ -410,6 +424,11 @@ impl EventLoop {
         }
     }
     pub(super) fn request_idle(&mut self, timeout: Option<f64>) -> anyhow::Result<u32> {
+        const MAX_IDLE: usize = 4096;
+        anyhow::ensure!(
+            self.idle.len() < MAX_IDLE,
+            "too many pending idle callbacks"
+        );
         let id = self.id()?;
         let timeout = timeout
             .filter(|timeout| timeout.is_finite() && *timeout > 0.)
@@ -421,6 +440,9 @@ impl EventLoop {
         self.idle.retain(|request| request.id != id);
     }
     pub(super) fn post(&mut self, source: TaskSource) -> anyhow::Result<u32> {
+        const MAX_POSTED: usize = 65_536;
+        let total: usize = self.posted.iter().map(VecDeque::len).sum();
+        anyhow::ensure!(total < MAX_POSTED, "too many queued tasks");
         let id = self.id()?;
         let seq = self.sequence();
         self.posted[source as usize].push_back((seq, id));

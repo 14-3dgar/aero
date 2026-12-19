@@ -289,9 +289,10 @@ impl AgentGuard {
 }
 impl Drop for AgentGuard {
     fn drop(&mut self) {
-        // The document's media and WebGL contexts stop with it.
+        // The document's media, WebGL contexts, and unconsumed precompiled stencils stop with it.
         super::bindings::reset_media();
         super::webgl::reset();
+        super::code_cache::clear_pending();
         AGENT.with(|slot| {
             let taken = slot.try_borrow_mut().ok().and_then(|mut slot| slot.take());
             if let Some(agent) = taken {
@@ -2539,6 +2540,7 @@ impl Agent {
         let mut document = shared
             .try_borrow_mut()
             .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
+        anyhow::ensure!(document.get(node).is_some(), "stale node handle");
         anyhow::ensure!(
             document.len() <= limits.max_nodes,
             "DOM node budget exceeded"
@@ -2585,7 +2587,11 @@ impl Agent {
             }
             "styleDisabled" => {
                 let associated = document.is_connected(node);
-                let NodeKind::Element(element) = &mut document.get_mut(node).unwrap().kind else {
+                let NodeKind::Element(element) = &mut document
+                    .get_mut(node)
+                    .ok_or_else(|| anyhow::anyhow!("stale node handle"))?
+                    .kind
+                else {
                     anyhow::bail!("not an HTML style element");
                 };
                 anyhow::ensure!(
@@ -2642,7 +2648,11 @@ impl Agent {
                 let value = request.args[0]
                     .as_bool()
                     .ok_or_else(|| anyhow::anyhow!("expected boolean async flag"))?;
-                let NodeKind::Element(element) = &mut document.get_mut(node).unwrap().kind else {
+                let NodeKind::Element(element) = &mut document
+                    .get_mut(node)
+                    .ok_or_else(|| anyhow::anyhow!("stale node handle"))?
+                    .kind
+                else {
                     unreachable!()
                 };
                 element.script.force_async = false;

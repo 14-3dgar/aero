@@ -375,60 +375,134 @@ impl Preloads {
         if items.is_empty() {
             return;
         }
-        let mut queue = VecDeque::new();
-        if let Ok(mut slots) = self.slots.lock() {
+        let mut jobs = Vec::new();
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             for (is_script, url) in items {
                 if slots.contains_key(&url) {
                     continue;
                 }
                 let slot = Arc::new(Slot::default());
                 slots.insert(url.clone(), Arc::clone(&slot));
-                queue.push_back((is_script, url, slot));
+                jobs.push(PreloadJob {
+                    is_script,
+                    url,
+                    slot,
+                    inner: Arc::clone(&self.inner),
+                    precompile_tx: precompile_tx.clone(),
+                });
             }
         }
-        if queue.is_empty() {
+        if jobs.is_empty() {
             return;
         }
-        let workers = queue.len().min(WORKERS);
-        let queue = Arc::new(Mutex::new(queue));
-        for _ in 0..workers {
+        preload_pool().enqueue(jobs);
+    }
+}
+
+struct PreloadJob {
+    is_script: bool,
+    url: String,
+    slot: Arc<Slot>,
+    inner: PageFetch,
+    precompile_tx: Option<std::sync::mpsc::Sender<(String, String)>>,
+}
+
+struct PreloadPool {
+    queue: Arc<(Mutex<VecDeque<PreloadJob>>, Condvar)>,
+}
+
+impl PreloadPool {
+    fn new() -> Self {
+        let queue = Arc::new((Mutex::new(VecDeque::<PreloadJob>::new()), Condvar::new()));
+        for _ in 0..WORKERS {
             let queue = Arc::clone(&queue);
-            let inner = Arc::clone(&self.inner);
-            let precompile_tx = precompile_tx.clone();
-            let spawned = std::thread::Builder::new()
+            let _ = std::thread::Builder::new()
                 .name("aero-preload".into())
-                .spawn(move || {
-                    while let Some((is_script, url, slot)) =
-                        queue.lock().ok().and_then(|mut q| q.pop_front())
-                    {
-                        let Ok(mut state) = slot.state.lock() else {
-                            continue;
-                        };
-                        if !matches!(*state, State::Queued) {
-                            continue;
+                .spawn(move || loop {
+                    let job = {
+                        let (lock, cv) = &*queue;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
-                        *state = State::Running;
-                        drop(state);
-                        let bytes = inner(&url);
-                        if is_script
-                            && let Some(tx) = &precompile_tx
-                            && let Some(raw) = &bytes
-                            && raw.len() >= 32 * 1024
-                            && let Ok(source) = String::from_utf8(raw.clone())
-                        {
-                            let _ = tx.send((url.clone(), source));
-                        }
-                        if let Ok(mut state) = slot.state.lock() {
-                            *state = State::Done(bytes);
-                        }
-                        slot.ready.notify_all();
-                    }
+                        q.pop_front().expect("nonempty preload queue")
+                    };
+                    run_preload_job(job);
                 });
-            if spawned.is_err() {
-                break;
+        }
+        Self { queue }
+    }
+
+    fn enqueue(&self, jobs: Vec<PreloadJob>) {
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        const MAX_PRELOAD_QUEUE: usize = 512;
+        for job in jobs {
+            if q.len() >= MAX_PRELOAD_QUEUE {
+                // Mark dropped slot Done(None) so callers never wait forever.
+                let mut state = job.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                *state = State::Done(None);
+                drop(state);
+                job.slot.ready.notify_all();
+                continue;
+            }
+            q.push_back(job);
+        }
+        cv.notify_all();
+    }
+}
+
+fn preload_pool() -> &'static PreloadPool {
+    static POOL: std::sync::OnceLock<PreloadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(PreloadPool::new)
+}
+
+fn run_preload_job(job: PreloadJob) {
+    {
+        let mut state = job.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*state, State::Queued) {
+            return;
+        }
+        *state = State::Running;
+    }
+    // Guard guarantees `State::Running` always transitions to `State::Done`
+    // and wakes waiters even if `inner(&url)` panics.
+    struct FinishGuard<'a> {
+        slot: &'a Slot,
+        finished: bool,
+    }
+    impl Drop for FinishGuard<'_> {
+        fn drop(&mut self) {
+            if !self.finished {
+                let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                *state = State::Done(None);
+                drop(state);
+                self.slot.ready.notify_all();
             }
         }
     }
+    let mut guard = FinishGuard {
+        slot: &job.slot,
+        finished: false,
+    };
+    let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.inner)(&job.url)))
+        .ok()
+        .flatten();
+    if job.is_script
+        && let Some(tx) = &job.precompile_tx
+        && let Some(raw) = &bytes
+        && raw.len() >= 32 * 1024
+        && let Ok(source) = String::from_utf8(raw.clone())
+    {
+        let _ = tx.send((job.url.clone(), source));
+    }
+    {
+        let mut state = job.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state = State::Done(bytes);
+    }
+    guard.finished = true;
+    job.slot.ready.notify_all();
 }
 
 #[cfg(test)]
@@ -494,5 +568,22 @@ mod tests {
                 "https://a.test/3"
             ]
         );
+    }
+
+    #[test]
+    fn panicking_preload_worker_wakes_waiter_without_deadlock() {
+        let preloads = Preloads::new(Arc::new(|url: &str| {
+            if url.ends_with("/boom") {
+                panic!("simulated fetch panic");
+            }
+            Some(b"ok".to_vec())
+        }));
+        let fetch = preloads.fetch();
+        preloads.start(vec!["https://a.test/boom".into()]);
+        // Give the pool a moment to pick up the job; whether it runs before
+        // or during `get()`, `fetch()` must not deadlock.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(fetch("https://a.test/boom").is_none());
+        assert_eq!(fetch("https://a.test/ok").unwrap(), b"ok");
     }
 }

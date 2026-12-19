@@ -263,7 +263,7 @@ impl LoadedDocument {
                             }
                         }
                     })
-                    .ok();
+                    .map_err(|e| anyhow::anyhow!("spawning HTML stream reader: {e}"))?;
                 let document = Self {
                     html: Vec::new(),
                     url: response.url,
@@ -485,7 +485,7 @@ impl DocumentLoad {
                 .state
                 .delivery
                 .lock()
-                .expect("document result poisoned"),
+                .unwrap_or_else(|e| e.into_inner()),
         )
     }
     pub fn wait(&self) -> Result<Arc<LoadedDocument>> {
@@ -493,13 +493,13 @@ impl DocumentLoad {
             .state
             .delivery
             .lock()
-            .expect("document result poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         while matches!(*delivery, Delivery::Pending) {
             delivery = self
                 .state
                 .wake
                 .wait(delivery)
-                .expect("document result poisoned");
+                .unwrap_or_else(|e| e.into_inner());
         }
         Ok(Self::result(&delivery)?.expect("terminal document result"))
     }
@@ -516,7 +516,7 @@ impl DocumentLoad {
             .state
             .delivery
             .lock()
-            .expect("document result poisoned") = Delivery::Cancelled;
+            .unwrap_or_else(|e| e.into_inner()) = Delivery::Cancelled;
         self.state.wake.notify_all();
     }
     fn publish(&self, result: Result<LoadedDocument>) {
@@ -524,7 +524,7 @@ impl DocumentLoad {
             .state
             .delivery
             .lock()
-            .expect("document result poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         if matches!(*delivery, Delivery::Pending) {
             *delivery = Delivery::Ready(
                 result
@@ -556,7 +556,11 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         {
-            let mut state = self.queue.state.lock().expect("document queue poisoned");
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             state.stopped = true;
             if let Some(load) = state.current.take() {
                 load.cancel();
@@ -622,9 +626,15 @@ impl NavigationLoader {
             workers.push(thread::spawn(move || {
                 loop {
                     let job = {
-                        let mut state = queue.state.lock().expect("document queue poisoned");
+                        let mut state = queue
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         while state.queued.is_none() && !state.stopped {
-                            state = queue.wake.wait(state).expect("document queue poisoned");
+                            state = queue
+                                .wake
+                                .wait(state)
+                                .unwrap_or_else(|e| e.into_inner());
                         }
                         if state.stopped {
                             break;
@@ -659,7 +669,12 @@ impl NavigationLoader {
                 "document URL must be HTTP(S)"
             );
         }
-        let mut state = self.0.queue.state.lock().expect("document queue poisoned");
+        let mut state = self
+            .0
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         ensure!(epoch > state.epoch, "stale navigation epoch");
         if let Some(old) = state.current.take() {
             old.cancel();
@@ -689,7 +704,7 @@ impl NavigationLoader {
             .queue
             .state
             .lock()
-            .expect("document queue poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .epoch
             == epoch
     }
