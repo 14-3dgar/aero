@@ -256,6 +256,9 @@ enum Command {
         epoch: u64,
         event: InputEvent,
     },
+    /// Updates whether the tab is visible (suppresses painting and throttles
+    /// background timers/rAF when hidden).
+    SetVisible(bool),
     /// Resource completion or preload arrived: wake driver immediately.
     Wake,
 }
@@ -286,6 +289,8 @@ struct Shared {
     /// from an earlier document can never be stamped with a newer epoch).
     accept_from: u64,
     frame_epoch: u64,
+    /// Whether this tab is currently shown (hidden tabs drop frames & do not wake UI).
+    visible: bool,
 }
 
 impl Default for Shared {
@@ -303,6 +308,7 @@ impl Default for Shared {
             killer: None,
             accept_from: u64::MAX,
             frame_epoch: 0,
+            visible: true,
         }
     }
 }
@@ -351,6 +357,7 @@ impl LivePage {
             session: None,
             next_frame: 1,
             scale: 1.,
+            visible: true,
             stats: Stats::default(),
             probe: std::env::var("AERO_LIVE_PROBE")
                 .ok()
@@ -418,6 +425,11 @@ impl LivePage {
 
     pub fn resize(&self, width: u32, height: u32) {
         self.send(Command::Resize(width, height));
+    }
+    /// Sets whether this page's tab is currently visible in the browser window.
+    /// Hidden pages skip painting, suspend animation frames, and throttle timers.
+    pub fn set_visible(&self, visible: bool) {
+        self.send(Command::SetVisible(visible));
     }
     /// User input for navigation `epoch`'s document (dropped for others).
     /// Pointer moves queued behind a newer one are skipped.
@@ -640,6 +652,8 @@ struct Driver {
     next_frame: u64,
     /// Device pixels per CSS pixel of painted frames.
     scale: f32,
+    /// Whether this tab is currently shown (hidden tabs skip paints and throttle).
+    visible: bool,
     stats: Stats,
     /// `AERO_LIVE_PROBE`: an expression logged to the console twice a second.
     probe: Option<(String, Instant)>,
@@ -696,7 +710,7 @@ impl Driver {
             }
             {
                 let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                if frame.frame_id < guard.accept_from {
+                if !guard.visible || frame.frame_id < guard.accept_from {
                     return;
                 }
             }
@@ -712,7 +726,7 @@ impl Driver {
             }
             let published = {
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                if frame.frame_id < guard.accept_from {
+                if !guard.visible || frame.frame_id < guard.accept_from {
                     false
                 } else {
                     let epoch = guard.frame_epoch;
@@ -903,6 +917,29 @@ impl Driver {
                 }
                 Ok(())
             }
+            Command::SetVisible(visible) => {
+                if self.visible != visible {
+                    self.visible = visible;
+                    {
+                        let mut shared =
+                            self.outbox.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        shared.visible = visible;
+                        if !visible {
+                            shared.frame = None;
+                        }
+                    }
+                    if let Some(client) = &mut self.client {
+                        let _ = client.set_visible(visible);
+                    }
+                    if visible
+                        && let Some(session) = &mut self.session
+                    {
+                        session.inputs_changed = true;
+                        session.last_paint = None;
+                    }
+                }
+                Ok(())
+            }
             Command::Wake => Ok(()),
         };
         if let Err(error) = result {
@@ -1086,6 +1123,9 @@ impl Driver {
             client.open_progressive_with_state(html, budget, view, state, Box::new(loader))?
         };
         report(&errors, "page script");
+        if !self.visible {
+            let _ = client.set_visible(false);
+        }
         let session = self.session.as_mut().expect("just opened");
         self.outbox.follow_page(session, client);
         Ok(())
@@ -1290,7 +1330,7 @@ impl Driver {
                 w.min(Duration::from_millis(500))
             }));
         }
-        if session.painted != Some(key) || session.inputs_changed {
+        if self.visible && (session.painted != Some(key) || session.inputs_changed) {
             let since = session.last_paint.map_or(FRAME_INTERVAL, |t| t.elapsed());
             if since >= FRAME_INTERVAL {
                 session.last_paint = Some(Instant::now());

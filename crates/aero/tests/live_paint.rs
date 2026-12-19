@@ -318,3 +318,69 @@ requestAnimationFrame(tick);
     );
     drop(page);
 }
+
+#[test]
+fn hidden_tabs_throttle_raf_and_update_visibility_state() {
+    let html = br#"<!doctype html><title>start</title><script>
+let frames = 0;
+let changes = [];
+document.addEventListener('visibilitychange', () => {
+  changes.push(document.visibilityState + ':' + document.hidden);
+  document.title = changes.join(',') + '|f=' + frames;
+});
+function tick() {
+  frames++;
+  document.title = changes.join(',') + '|f=' + frames;
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>"#
+        .to_vec();
+    let page = LivePage::spawn(
+        env!("CARGO_BIN_EXE_aero").into(),
+        LiveOptions::default(),
+        ThreadedResourcePool::new(),
+        Arc::new(|| {}),
+    );
+    page.open(
+        5,
+        Box::new(move || Ok((html, Some("file:///fixture/visibility.html".into())))),
+        Arc::new(|_| None),
+        (200, 120),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && page.take_frame().is_none() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Hide the tab: frames must stop arriving while hidden and visibilityState becomes hidden.
+    page.set_visible(false);
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = page.take_frame(); // drain any pre-hide in-flight frame
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        page.take_frame().is_none(),
+        "hidden tab must not emit painted frames"
+    );
+    // Show the tab again: visibilitychange fires visible and rAF + painting resume.
+    page.set_visible(true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_visible = false;
+    let mut saw_frame = false;
+    while Instant::now() < deadline && !(saw_visible && saw_frame) {
+        if page.take_frame().is_some() {
+            saw_frame = true;
+        }
+        let title = page.title();
+        if title.starts_with("hidden:true,visible:false|f=") {
+            saw_visible = true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_frame, "resumed visible tab paints a frame");
+    assert!(
+        saw_visible,
+        "visibilitychange fired hidden->visible (title={:?})",
+        page.title()
+    );
+    drop(page);
+}

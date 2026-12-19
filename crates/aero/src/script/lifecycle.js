@@ -150,5 +150,11 @@
     // The initial about:blank document of a browsing context is complete at
     // once, with no events of its own.
     blank() { readyState = 'complete'; },
+    visibility(hidden) {
+      hidden = Boolean(hidden);
+      if (Boolean(realm.hidden) === hidden) return;
+      realm.hidden = hidden;
+      fire(document, 'visibilitychange', false);
+    },
   };
   Object.defineProperty(globalThis, Symbol.for('aero.lifecycle'), {value: lifecycle});

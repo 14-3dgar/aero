@@ -501,8 +501,8 @@
       return focused ?? wrap(N.body(handle) ?? N.documentElement(handle));
     }},
     hasFocus: {value: function hasFocus() { documentThis(this); return this === document; }, writable: true},
-    visibilityState: {get() { documentThis(this); return 'visible'; }},
-    hidden: {get() { documentThis(this); return false; }},
+    visibilityState: {get() { documentThis(this); return realm.hidden ? 'hidden' : 'visible'; }},
+    hidden: {get() { documentThis(this); return Boolean(realm.hidden); }},
     referrer: {get() { documentThis(this); return ''; }},
     // The host of the document's origin ('' without a browsing context or
     // for an opaque origin). Setting it (to relax the same-origin policy

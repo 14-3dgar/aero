@@ -749,6 +749,10 @@ impl ScriptClient {
         let _ = self.send(Command::Precompile { url, source })?;
         Ok(())
     }
+    pub fn set_visible(&mut self, visible: bool) -> Result<()> {
+        let _ = self.send(Command::SetVisible { visible })?;
+        Ok(())
+    }
     pub fn close(&mut self) -> Result<()> {
         match self.send(Command::Close)? {
             Reply::Closed => {

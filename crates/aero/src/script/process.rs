@@ -104,6 +104,9 @@ pub enum Command {
         url: String,
         source: String,
     },
+    /// Updates whether the tab is visible; hidden tabs throttle timers/rAF,
+    /// suspend video frame polling, and fire `visibilitychange`.
+    SetVisible { visible: bool },
     Close,
 }
 
@@ -625,10 +628,20 @@ enum Job {
     },
 }
 
-#[derive(Default)]
 struct RasterSlot {
     job: Option<Job>,
+    visible: bool,
     closed: bool,
+}
+
+impl Default for RasterSlot {
+    fn default() -> Self {
+        Self {
+            job: None,
+            visible: true,
+            closed: false,
+        }
+    }
 }
 
 /// The renderer's raster thread: it rasterizes the newest submitted paint
@@ -663,10 +676,10 @@ impl Rasterizer {
                             if slot.closed {
                                 return;
                             }
-                            // While video plays, new pictures reach the window
-                            // without waiting for the page's thread (which may
-                            // be busy running script for a long time).
-                            if let Some((job, _)) = &last
+                            // While video plays on a visible tab, new pictures reach
+                            // the window without waiting for the page's thread.
+                            if slot.visible
+                                && let Some((job, _)) = &last
                                 && crate::media::active()
                             {
                                 let Ok((next, timeout)) = ready.wait_timeout(slot, PICTURE_POLL)
@@ -731,6 +744,15 @@ impl Rasterizer {
                 (slot_job, job) => *slot_job = Some(job),
             }
             ready.notify_one();
+        }
+    }
+    fn set_visible(&self, visible: bool) {
+        let (lock, ready) = &*self.slot;
+        if let Ok(mut slot) = lock.lock() {
+            slot.visible = visible;
+            if visible {
+                ready.notify_one();
+            }
         }
     }
 }
@@ -1246,6 +1268,13 @@ fn serve_with(
                     respond(output, request.request_id, Ok(Reply::Closed))?;
                     continue;
                 }
+                Command::SetVisible { visible } => {
+                    if let Some(rasterizer) = rasterizer {
+                        rasterizer.set_visible(visible);
+                    }
+                    respond(output, request.request_id, Ok(Reply::Closed))?;
+                    continue;
+                }
                 _ => {
                     respond(
                         output,
@@ -1386,6 +1415,20 @@ fn serve_with(
                     Command::Precompile { url, source } => {
                         engine.precompile(&url, &source);
                         respond(output, id, Ok(Reply::Closed))?;
+                    }
+                    Command::SetVisible { visible } => {
+                        if let Some(rasterizer) = rasterizer {
+                            rasterizer.set_visible(visible);
+                        }
+                        super::event_loop::set_hidden(!visible);
+                        pending.set(Some(id));
+                        return Ok(Some(super::SessionAction::EvaluateIn(vec![(
+                            0,
+                            format!(
+                                "globalThis[Symbol.for('aero.lifecycle')]?.visibility({})",
+                                !visible
+                            ),
+                        )])));
                     }
                     Command::FeedHtml { chunk, eof } => {
                         pending.set(Some(id));

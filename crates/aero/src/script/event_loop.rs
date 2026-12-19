@@ -285,7 +285,13 @@ pub(super) struct EventLoop {
     /// Consecutive frames run without an idle period (anti-starvation for
     /// `requestIdleCallback` under a busy 60 Hz `requestAnimationFrame` loop).
     frame_streak: u32,
+    /// Background tab throttling: suspends animation frames and clamps timers
+    /// to at most 1 Hz while hidden.
+    hidden: bool,
+    last_bg_timer: Option<f64>,
 }
+
+const BACKGROUND_TIMER_MIN_MS: f64 = 1000.;
 
 impl EventLoop {
     pub(super) fn new(mode: ClockMode) -> Self {
@@ -312,6 +318,22 @@ impl EventLoop {
             nesting: 0,
             streak: 0,
             frame_streak: 0,
+            hidden: false,
+            last_bg_timer: None,
+        }
+    }
+
+    pub(super) fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if !hidden {
+            self.last_bg_timer = None;
+            if !self.frames.is_empty() || self.render_wanted() {
+                let now = self.clock.now();
+                self.frame_due = Some(((now + 1e-9) / FRAME_MS).ceil() * FRAME_MS);
+            }
         }
     }
     pub(super) fn now(&self) -> f64 {
@@ -402,8 +424,11 @@ impl EventLoop {
         !self.renders.is_empty() && (self.render_forced || self.render_seen != Some(self.revision))
     }
     /// The due time of the next frame: one with animation frame callbacks,
-    /// or one only for the rendering steps.
+    /// or one only for the rendering steps. Suspended while hidden.
     fn pending_frame(&mut self) -> Option<f64> {
+        if self.hidden {
+            return None;
+        }
         if !self.frames.is_empty() {
             return self.frame_due;
         }
@@ -449,10 +474,19 @@ impl EventLoop {
         Ok(id)
     }
     /// The earliest live timer as (due, id), dropping stale heap entries.
+    /// When the tab is hidden, clamps consecutive timer wakeups to >= 1000 ms.
     fn peek_timer(&mut self) -> Option<(f64, u32)> {
         while let Some(top) = self.heap.peek() {
             match self.timers.get(&top.id) {
-                Some(timer) if timer.seq == top.seq => return Some((top.due, top.id)),
+                Some(timer) if timer.seq == top.seq => {
+                    let due = if self.hidden {
+                        self.last_bg_timer
+                            .map_or(top.due, |last| top.due.max(last + BACKGROUND_TIMER_MIN_MS))
+                    } else {
+                        top.due
+                    };
+                    return Some((due, top.id));
+                }
                 _ => {
                     self.heap.pop();
                 }
@@ -552,6 +586,9 @@ impl EventLoop {
                 }
                 Timed::Timer(id) => {
                     self.heap.pop();
+                    if self.hidden {
+                        self.last_bg_timer = Some(self.clock.now());
+                    }
                     // An interval stays registered without a heap entry until
                     // `repeat_timer` reschedules it after its callback ran.
                     let timer = &self.timers[&id];
@@ -721,6 +758,9 @@ pub(super) fn note_scroll() {
             event_loop.render_forced = true;
         }
     });
+}
+pub(super) fn set_hidden(hidden: bool) {
+    with_loop(|event_loop| event_loop.set_hidden(hidden));
 }
 pub(super) fn next(horizon: f64) -> Option<Task> {
     refresh_revision();

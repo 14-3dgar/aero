@@ -240,6 +240,7 @@ impl TabFactory {
                     opened: None,
                     size: None,
                     scale: 1.,
+                    visible: true,
                 });
             }
         }
@@ -410,6 +411,8 @@ struct LiveShell {
     size: Option<(u32, u32)>,
     /// The raster scale sent to the driver.
     scale: f32,
+    /// Whether this tab was last told it is visible.
+    visible: bool,
 }
 #[cfg(not(feature = "script"))]
 enum LiveShell {}
@@ -842,6 +845,10 @@ impl Tab {
         let Page::Live(live) = &mut self.page else {
             return requests;
         };
+        if live.visible != present {
+            live.visible = present;
+            live.page.set_visible(present);
+        }
         if live.opened != Some(self.epoch) {
             if self.failed_epoch == Some(self.epoch) {
                 return requests;
