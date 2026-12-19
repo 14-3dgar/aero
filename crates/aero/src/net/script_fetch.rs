@@ -169,144 +169,193 @@ impl Fetcher {
         page: Option<&str>,
     ) -> Result<FetchedResponse> {
         let options = request.script.clone().unwrap_or_default();
-        let target = url::Url::parse(&request.url)?;
+        let mut current_url = url::Url::parse(&request.url)?;
         let page = options
             .document
             .as_deref()
             .or(page)
             .and_then(|page| url::Url::parse(page).ok());
         let origin = page.as_ref().map(|page| page.origin());
-        let same_origin = origin
-            .as_ref()
-            .is_none_or(|origin| *origin == target.origin());
         let serialized = origin
             .as_ref()
             .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization());
-        if !same_origin && options.mode == "same-origin" {
-            bail!("same-origin request to another origin");
-        }
-        let method = request.method.to_ascii_uppercase();
-        let headers: Vec<(String, String)> = request
+        let mut method = request.method.to_ascii_uppercase();
+        let mut headers: Vec<(String, String)> = request
             .headers
             .iter()
             .filter(|(name, _)| !forbidden_header(name))
             .cloned()
             .collect();
+        let mut body = request.body.clone();
         let no_cors = options.mode == "no-cors";
         if no_cors && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
             bail!("no-cors requests are GET, HEAD or POST");
         }
-        let credentials = match options.credentials.as_str() {
-            "include" => CookiePolicy::Always,
-            "omit" => CookiePolicy::Never,
-            _ => origin
-                .clone()
-                .map_or(CookiePolicy::Always, CookiePolicy::SameOriginAs),
-        };
         let include = options.credentials == "include";
-        // A preflight for what a simple cross-origin request cannot carry.
-        if !same_origin && !no_cors {
-            let unsafe_headers: Vec<String> = headers
-                .iter()
-                .filter(|(name, value)| !safelisted_request_header(name, value))
-                .map(|(name, _)| name.to_ascii_lowercase())
-                .collect();
-            if !matches!(method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty() {
-                let mut preflight =
-                    vec![("Access-Control-Request-Method".to_owned(), method.clone())];
-                if !unsafe_headers.is_empty() {
-                    preflight.push((
-                        "Access-Control-Request-Headers".to_owned(),
-                        unsafe_headers.join(","),
-                    ));
+        let mut tainted = false;
+
+        for hop in 0..=super::MAX_REDIRECTS {
+            if !matches!(current_url.scheme(), "http" | "https") {
+                bail!("unsupported scheme {}", current_url.scheme());
+            }
+            let same_origin = origin
+                .as_ref()
+                .is_none_or(|origin| *origin == current_url.origin());
+            if !same_origin && options.mode == "same-origin" {
+                bail!("same-origin request to another origin");
+            }
+            let cross = tainted || !same_origin;
+            let cors_origin = if tainted { "null" } else { serialized.as_str() };
+            let credentials = match options.credentials.as_str() {
+                "include" => CookiePolicy::Always,
+                "omit" => CookiePolicy::Never,
+                _ => {
+                    if tainted {
+                        CookiePolicy::Never
+                    } else {
+                        origin
+                            .clone()
+                            .map_or(CookiePolicy::Always, CookiePolicy::SameOriginAs)
+                    }
                 }
-                let answer = self.execute(Outgoing {
-                    method: ureq::http::Method::OPTIONS,
-                    url: &request.url,
-                    accept: "*/*",
-                    headers: preflight,
-                    body: Vec::new(),
-                    referrer: page.as_ref().map(url::Url::as_str),
-                    origin: Some(serialized.clone()),
-                    cookies: CookiePolicy::Never,
-                    follow_redirects: false,
-                    streaming: false,
-                })?;
-                if !(200..300).contains(&answer.status)
-                    || !cors_allows(&answer, &serialized, include)
-                {
-                    bail!("preflight refused ({})", answer.status);
-                }
-                let methods = tokens(&answer, "access-control-allow-methods");
-                let wildcard = !include && methods.iter().any(|m| m == "*");
-                if !matches!(method.as_str(), "GET" | "HEAD" | "POST")
-                    && !wildcard
-                    && !methods.iter().any(|m| m.eq_ignore_ascii_case(&method))
-                {
-                    bail!("preflight does not allow {method}");
-                }
-                let allowed = tokens(&answer, "access-control-allow-headers");
-                let any = !include && allowed.iter().any(|h| h == "*");
-                if let Some(missing) = unsafe_headers
+            };
+
+            // A preflight for what a simple cross-origin request cannot carry.
+            if cross && !no_cors {
+                let unsafe_headers: Vec<String> = headers
                     .iter()
-                    .find(|name| !any && !allowed.contains(name))
+                    .filter(|(name, value)| !safelisted_request_header(name, value))
+                    .map(|(name, _)| name.to_ascii_lowercase())
+                    .collect();
+                if !matches!(method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty()
                 {
-                    bail!("preflight does not allow header {missing}");
+                    let mut preflight =
+                        vec![("Access-Control-Request-Method".to_owned(), method.clone())];
+                    if !unsafe_headers.is_empty() {
+                        preflight.push((
+                            "Access-Control-Request-Headers".to_owned(),
+                            unsafe_headers.join(","),
+                        ));
+                    }
+                    let answer = self.execute(Outgoing {
+                        method: ureq::http::Method::OPTIONS,
+                        url: current_url.as_str(),
+                        accept: "*/*",
+                        headers: preflight,
+                        body: Vec::new(),
+                        referrer: page.as_ref().map(url::Url::as_str),
+                        origin: Some(cors_origin.to_owned()),
+                        cookies: CookiePolicy::Never,
+                        follow_redirects: false,
+                        streaming: false,
+                    })?;
+                    if !(200..300).contains(&answer.status)
+                        || !cors_allows(&answer, cors_origin, include)
+                    {
+                        bail!("preflight refused ({})", answer.status);
+                    }
+                    let methods = tokens(&answer, "access-control-allow-methods");
+                    let wildcard = !include && methods.iter().any(|m| m == "*");
+                    if !matches!(method.as_str(), "GET" | "HEAD" | "POST")
+                        && !wildcard
+                        && !methods.iter().any(|m| m.eq_ignore_ascii_case(&method))
+                    {
+                        bail!("preflight does not allow {method}");
+                    }
+                    let allowed = tokens(&answer, "access-control-allow-headers");
+                    let any = !include && allowed.iter().any(|h| h == "*");
+                    if let Some(missing) = unsafe_headers
+                        .iter()
+                        .find(|name| !any && !allowed.contains(name))
+                    {
+                        bail!("preflight does not allow header {missing}");
+                    }
                 }
             }
-        }
-        let response = self.execute(Outgoing {
-            method: ureq::http::Method::from_bytes(method.as_bytes())?,
-            url: &request.url,
-            accept: "*/*",
-            headers,
-            body: request.body.clone(),
-            referrer: page.as_ref().map(url::Url::as_str),
-            origin: (!same_origin || !matches!(method.as_str(), "GET" | "HEAD"))
-                .then_some(serialized.clone()),
-            cookies: credentials,
-            follow_redirects: options.redirect == "follow",
-            streaming: false,
-        })?;
-        if (300..400).contains(&response.status) && header(&response, "location").is_some() {
-            if options.redirect == "error" {
-                bail!("redirect with redirect mode error");
+
+            let response = self.execute(Outgoing {
+                method: ureq::http::Method::from_bytes(method.as_bytes())?,
+                url: current_url.as_str(),
+                accept: "*/*",
+                headers: headers.clone(),
+                body: body.clone(),
+                referrer: page.as_ref().map(url::Url::as_str),
+                origin: (cross || !matches!(method.as_str(), "GET" | "HEAD"))
+                    .then(|| cors_origin.to_owned()),
+                cookies: credentials,
+                follow_redirects: false,
+                streaming: false,
+            })?;
+
+            if let Some(location) = header(&response, "location")
+                && (300..400).contains(&response.status)
+            {
+                if options.redirect == "error" {
+                    bail!("redirect with redirect mode error");
+                }
+                if options.redirect != "follow" {
+                    return Ok(FetchedResponse::opaque("opaqueredirect"));
+                }
+                if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                    // Check CORS on every cross-origin redirect hop before following.
+                    if cross && !no_cors && !cors_allows(&response, cors_origin, include) {
+                        bail!("CORS check failed on redirect for {}", response.url);
+                    }
+                    if hop == super::MAX_REDIRECTS {
+                        bail!("too many redirects fetching {}", request.url);
+                    }
+                    let next_url = current_url.join(location)?;
+                    // Fetch §4.4 HTTP-redirect fetch, step 12.
+                    if (response.status == 303 && method != "HEAD")
+                        || (matches!(response.status, 301 | 302) && method == "POST")
+                    {
+                        method = "GET".into();
+                        body.clear();
+                        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+                    }
+                    // Fetch §4.4: strip Authorization on cross-origin redirect and taint
+                    // the origin when redirecting across origins from a cross-origin hop.
+                    if current_url.origin() != next_url.origin() {
+                        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                        if !same_origin {
+                            tainted = true;
+                        }
+                    }
+                    current_url = next_url;
+                    continue;
+                }
             }
-            return Ok(FetchedResponse::opaque("opaqueredirect"));
+
+            if cross && no_cors {
+                return Ok(FetchedResponse::opaque("opaque"));
+            }
+            if cross && !cors_allows(&response, cors_origin, include) {
+                bail!("CORS check failed for {}", response.url);
+            }
+            let exposed = tokens(&response, "access-control-expose-headers");
+            let expose_all = !include && exposed.iter().any(|h| h == "*");
+            let response_headers = response
+                .headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                .filter(|(name, _)| name != "set-cookie" && name != "set-cookie2")
+                .filter(|(name, _)| {
+                    !cross
+                        || expose_all
+                        || SAFELISTED_RESPONSE.contains(&name.as_str())
+                        || exposed.contains(name)
+                })
+                .collect();
+            return Ok(FetchedResponse {
+                kind: if cross { "cors" } else { "basic" }.into(),
+                url: response.url,
+                redirected: hop > 0,
+                status: response.status,
+                status_text: response.status_text,
+                headers: response_headers,
+                body: response.body,
+            });
         }
-        // Tainted when the final response comes from another origin.
-        let final_url = url::Url::parse(&response.url)?;
-        let cross = origin
-            .as_ref()
-            .is_some_and(|origin| *origin != final_url.origin());
-        if cross && no_cors {
-            return Ok(FetchedResponse::opaque("opaque"));
-        }
-        if cross && !cors_allows(&response, &serialized, include) {
-            bail!("CORS check failed for {}", response.url);
-        }
-        let exposed = tokens(&response, "access-control-expose-headers");
-        let expose_all = !include && exposed.iter().any(|h| h == "*");
-        let headers = response
-            .headers
-            .iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-            .filter(|(name, _)| name != "set-cookie" && name != "set-cookie2")
-            .filter(|(name, _)| {
-                !cross
-                    || expose_all
-                    || SAFELISTED_RESPONSE.contains(&name.as_str())
-                    || exposed.contains(name)
-            })
-            .collect();
-        Ok(FetchedResponse {
-            kind: if cross { "cors" } else { "basic" }.into(),
-            url: response.url,
-            redirected: response.redirected,
-            status: response.status,
-            status_text: response.status_text,
-            headers,
-            body: response.body,
-        })
+        unreachable!("the last hop returns or fails")
     }
 }

@@ -13,19 +13,32 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Minimum freshness lifetime for persisting an entry to the disk cache.
 const MIN_DISK_LIFETIME: Duration = Duration::from_secs(60);
 
-/// Largest response body kept.
-const MAX_ENTRY_BYTES: usize = 8 << 20;
-/// Bound on all kept bodies.
+/// Largest response body kept (16 MiB, enough for large JS bundles).
+const MAX_ENTRY_BYTES: usize = 16 << 20;
+/// Bound on all kept bodies in RAM.
 const MAX_TOTAL_BYTES: usize = 96 << 20;
 const MAX_ENTRIES: usize = 4096;
+/// Bound on all persisted entries on disk (256 MiB).
+const MAX_DISK_BYTES: u64 = 256 << 20;
+/// Maximum pending writes queued for the background disk cache writer.
+const DISK_WRITE_QUEUE_CAPACITY: usize = 64;
 /// Longest heuristic freshness lifetime.
 const MAX_HEURISTIC: Duration = Duration::from_secs(24 * 60 * 60);
+/// Upper bound on parsed `Age` and `max-age` values (10 years).
+const MAX_FRESHNESS_SECS: u64 = 315_360_000;
+
+/// Process-wide sequence number for collision-free atomic temp filenames.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A stored response.
 #[derive(Clone)]
@@ -34,7 +47,7 @@ pub(super) struct Stored {
     pub headers: Vec<(String, String)>,
     pub mime_type: Option<String>,
     pub charset: Option<String>,
-    pub body: std::sync::Arc<Vec<u8>>,
+    pub body: Arc<Vec<u8>>,
 }
 
 struct Entry {
@@ -53,7 +66,9 @@ struct Entry {
 
 impl Entry {
     fn fresh(&self, now: Instant) -> bool {
-        self.initial_age + now.saturating_duration_since(self.received) < self.lifetime
+        self.initial_age
+            .saturating_add(now.saturating_duration_since(self.received))
+            < self.lifetime
     }
 }
 
@@ -74,10 +89,54 @@ struct State {
     clock: u64,
 }
 
+impl State {
+    fn insert_and_evict(&mut self, key: String, entry: Entry) {
+        self.bytes += entry.stored.body.len();
+        if let Some(old) = self.entries.insert(key, entry) {
+            self.bytes -= old.stored.body.len();
+        }
+        self.evict_lru();
+    }
+
+    fn evict_lru(&mut self) {
+        while self.bytes > MAX_TOTAL_BYTES || self.entries.len() > MAX_ENTRIES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.bytes -= entry.stored.body.len();
+            }
+        }
+    }
+}
+
+struct DiskWrite {
+    url_key: String,
+    meta: DiskMeta,
+    body: Arc<Vec<u8>>,
+}
+
 #[derive(Default)]
 pub(super) struct HttpCache {
     state: Mutex<State>,
     dir: Option<PathBuf>,
+    disk_writer: Option<mpsc::SyncSender<DiskWrite>>,
+    writer_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for HttpCache {
+    fn drop(&mut self) {
+        // Closing the sender signals the writer thread to drain queued writes and exit.
+        self.disk_writer.take();
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -111,38 +170,115 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
+    Ok(())
 }
 
-fn save_to_disk(dir: &Path, url_key: &str, entry: &Entry) {
+fn write_disk_entry(dir: &Path, write: &DiskWrite) -> u64 {
     if std::fs::create_dir_all(dir).is_err() {
-        return;
+        return 0;
     }
-    let stem = disk_stem(dir, url_key);
+    let stem = disk_stem(dir, &write.url_key);
     let body_path = stem.with_extension("body");
     let meta_path = stem.with_extension("json");
-    let meta = DiskMeta {
-        url: url_key.to_owned(),
-        status_text: entry.stored.status_text.clone(),
-        headers: entry.stored.headers.clone(),
-        mime_type: entry.stored.mime_type.clone(),
-        charset: entry.stored.charset.clone(),
-        vary: entry.vary.clone(),
-        etag: entry.etag.clone(),
-        last_modified: entry.last_modified.clone(),
-        stored_unix_secs: now_unix_secs(),
-        initial_age_secs: entry.initial_age.as_secs(),
-        lifetime_secs: entry.lifetime.as_secs(),
+    let Ok(meta_bytes) = serde_json::to_vec(&write.meta) else {
+        return 0;
     };
-    let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
-        return;
+    if write_atomic(&body_path, &write.body).is_err() {
+        return 0;
+    }
+    if write_atomic(&meta_path, &meta_bytes).is_err() {
+        let _ = std::fs::remove_file(&body_path);
+        return 0;
+    }
+    (write.body.len() + meta_bytes.len()) as u64
+}
+
+/// Scans `dir` and removes the oldest cache entries (`.body`/`.json` pairs)
+/// until total disk usage is at most `max_bytes`. Returns the remaining bytes.
+fn prune_disk_cache(dir: &Path, max_bytes: u64) -> u64 {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return 0;
     };
-    write_atomic(&body_path, &entry.stored.body);
-    write_atomic(&meta_path, &meta_bytes);
+    struct DiskItem {
+        bytes: u64,
+        mtime: SystemTime,
+        paths: Vec<PathBuf>,
+    }
+    let mut by_stem: HashMap<String, DiskItem> = HashMap::new();
+    let mut total: u64 = 0;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(ext, "body" | "json") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let len = metadata.len();
+        let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
+        let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        total = total.saturating_add(len);
+        by_stem
+            .entry(stem)
+            .and_modify(|item| {
+                item.bytes = item.bytes.saturating_add(len);
+                if mtime > item.mtime {
+                    item.mtime = mtime;
+                }
+                item.paths.push(path.clone());
+            })
+            .or_insert_with(|| DiskItem {
+                bytes: len,
+                mtime,
+                paths: vec![path],
+            });
+    }
+    if total <= max_bytes {
+        return total;
+    }
+    let mut items: Vec<(String, DiskItem)> = by_stem.into_iter().collect();
+    items.sort_by(|(a_stem, a), (b_stem, b)| a.mtime.cmp(&b.mtime).then_with(|| a_stem.cmp(b_stem)));
+    for (_, item) in items {
+        if total <= max_bytes {
+            break;
+        }
+        for path in item.paths {
+            let _ = std::fs::remove_file(path);
+        }
+        total = total.saturating_sub(item.bytes);
+    }
+    total
+}
+
+fn disk_writer_loop(dir: PathBuf, rx: mpsc::Receiver<DiskWrite>, max_disk_bytes: u64) {
+    let mut estimated_bytes = prune_disk_cache(&dir, max_disk_bytes);
+    while let Ok(write) = rx.recv() {
+        let written = write_disk_entry(&dir, &write);
+        estimated_bytes = estimated_bytes.saturating_add(written);
+        if estimated_bytes > max_disk_bytes {
+            estimated_bytes = prune_disk_cache(&dir, max_disk_bytes);
+        }
+    }
 }
 
 fn load_from_disk(dir: &Path, url_key: &str, clock: u64) -> Option<Entry> {
@@ -157,19 +293,24 @@ fn load_from_disk(dir: &Path, url_key: &str, clock: u64) -> Option<Entry> {
         return None;
     }
     let elapsed = now_unix_secs().saturating_sub(meta.stored_unix_secs);
-    let initial_age = Duration::from_secs(meta.initial_age_secs.saturating_add(elapsed));
+    let initial_age = Duration::from_secs(
+        meta.initial_age_secs
+            .min(MAX_FRESHNESS_SECS)
+            .saturating_add(elapsed)
+            .min(MAX_FRESHNESS_SECS),
+    );
     Some(Entry {
         stored: Stored {
             status_text: meta.status_text,
             headers: meta.headers,
             mime_type: meta.mime_type,
             charset: meta.charset,
-            body: std::sync::Arc::new(body),
+            body: Arc::new(body),
         },
         vary: meta.vary,
         received: Instant::now(),
         initial_age,
-        lifetime: Duration::from_secs(meta.lifetime_secs),
+        lifetime: Duration::from_secs(meta.lifetime_secs.min(MAX_FRESHNESS_SECS)),
         etag: meta.etag,
         last_modified: meta.last_modified,
         used: clock,
@@ -226,9 +367,22 @@ pub(super) fn bypasses(request_headers: &[(String, String)]) -> bool {
 
 impl HttpCache {
     pub(super) fn persistent(dir: PathBuf) -> Self {
+        Self::persistent_with_disk_cap(dir, MAX_DISK_BYTES)
+    }
+
+    fn persistent_with_disk_cap(dir: PathBuf, max_disk_bytes: u64) -> Self {
+        let (tx, rx) = mpsc::sync_channel(DISK_WRITE_QUEUE_CAPACITY);
+        let writer_dir = dir.clone();
+        let writer_thread = std::thread::Builder::new()
+            .name("aero-http-cache".into())
+            .spawn(move || disk_writer_loop(writer_dir, rx, max_disk_bytes))
+            .ok();
+        let disk_writer = writer_thread.as_ref().map(|_| tx);
         Self {
             state: Mutex::default(),
             dir: Some(dir),
+            disk_writer,
+            writer_thread,
         }
     }
 
@@ -250,19 +404,21 @@ impl HttpCache {
         let Some(dir) = &self.dir else {
             return Lookup::Miss;
         };
-        let Some(entry) = load_from_disk(dir, &k, clock) else {
+        let Some(mut entry) = load_from_disk(dir, &k, clock) else {
             return Lookup::Miss;
         };
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        state.bytes += entry.stored.body.len();
-        if let Some(old) = state.entries.insert(k.clone(), entry) {
-            state.bytes -= old.stored.body.len();
-        }
-        let entry = state.entries.get_mut(&k).expect("just inserted");
-        Self::check_entry(entry, sent, clock)
+        state.clock += 1;
+        let used = state.clock;
+        entry.used = used;
+        state.insert_and_evict(k.clone(), entry);
+        state
+            .entries
+            .get_mut(&k)
+            .map_or(Lookup::Miss, |entry| Self::check_entry(entry, sent, used))
     }
 
     fn check_entry(entry: &mut Entry, sent: &[(String, String)], clock: u64) -> Lookup {
@@ -344,7 +500,7 @@ impl HttpCache {
         if vary_names.iter().any(|name| name == "*") {
             return;
         }
-        let vary = vary_names
+        let vary: Vec<(String, Option<String>)> = vary_names
             .into_iter()
             .map(|name| {
                 let value = header(sent, &name).map(|value| value.trim().to_owned());
@@ -358,46 +514,70 @@ impl HttpCache {
             // Never fresh and cannot be revalidated: of no use.
             return;
         }
-        let bytes = stored.body.len();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state.clock += 1;
-        let used = state.clock;
         let k = key(url);
-        let persist = self.dir.as_ref().filter(|_| lifetime >= MIN_DISK_LIFETIME);
-        let entry = Entry {
-            stored,
-            vary,
-            received: Instant::now(),
-            initial_age,
-            lifetime,
-            etag,
-            last_modified,
-            used,
-        };
-        if let Some(dir) = persist {
-            save_to_disk(dir, &k, &entry);
-        }
-        state.bytes += bytes;
-        if let Some(old) = state.entries.insert(k, entry) {
-            state.bytes -= old.stored.body.len();
-        }
-        while state.bytes > MAX_TOTAL_BYTES || state.entries.len() > MAX_ENTRIES {
-            let Some(oldest) = state
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
+        let disk_write = self
+            .disk_writer
+            .as_ref()
+            .filter(|_| lifetime >= MIN_DISK_LIFETIME)
+            .map(|writer| {
+                let write = DiskWrite {
+                    url_key: k.clone(),
+                    meta: DiskMeta {
+                        url: k.clone(),
+                        status_text: stored.status_text.clone(),
+                        headers: stored.headers.clone(),
+                        mime_type: stored.mime_type.clone(),
+                        charset: stored.charset.clone(),
+                        vary: vary.clone(),
+                        etag: etag.clone(),
+                        last_modified: last_modified.clone(),
+                        stored_unix_secs: now_unix_secs(),
+                        initial_age_secs: initial_age.as_secs(),
+                        lifetime_secs: lifetime.as_secs(),
+                    },
+                    body: Arc::clone(&stored.body),
+                };
+                (writer, write)
+            });
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.clock += 1;
+            let used = state.clock;
+            let entry = Entry {
+                stored,
+                vary,
+                received: Instant::now(),
+                initial_age,
+                lifetime,
+                etag,
+                last_modified,
+                used,
             };
-            if let Some(entry) = state.entries.remove(&oldest) {
-                state.bytes -= entry.stored.body.len();
-            }
+            state.insert_and_evict(k, entry);
+        }
+        if let Some((writer, write)) = disk_write {
+            // Bounded non-blocking enqueue: drop excess writes when saturated so
+            // disk I/O never stalls fetch workers.
+            let _ = writer.try_send(write);
         }
     }
+}
+
+/// Parses an RFC 9111 delta-seconds value (`Age` or `max-age`), clamping huge
+/// values to [`MAX_FRESHNESS_SECS`] so duration arithmetic never overflows.
+fn parse_delta_seconds(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = value
+        .parse::<u64>()
+        .unwrap_or(MAX_FRESHNESS_SECS)
+        .min(MAX_FRESHNESS_SECS);
+    Some(Duration::from_secs(secs))
 }
 
 /// The freshness lifetime of a response with `headers` received at `now`,
@@ -406,8 +586,8 @@ fn freshness(headers: &[(String, String)], now: SystemTime) -> (Duration, Durati
     let control = directives(header(headers, "cache-control"));
     let date = header(headers, "date").and_then(parse_http_date);
     let age = header(headers, "age")
-        .and_then(|age| age.trim().parse::<u64>().ok())
-        .map_or(Duration::ZERO, Duration::from_secs);
+        .and_then(parse_delta_seconds)
+        .unwrap_or(Duration::ZERO);
     let apparent = date.map_or(Duration::ZERO, |date| {
         now.duration_since(date).unwrap_or_default()
     });
@@ -415,12 +595,12 @@ fn freshness(headers: &[(String, String)], now: SystemTime) -> (Duration, Durati
     if control.iter().any(|(name, _)| name == "no-cache") {
         return (Duration::ZERO, initial_age);
     }
-    if let Some(seconds) = control
+    if let Some(lifetime) = control
         .iter()
         .find(|(name, _)| name == "max-age")
-        .and_then(|(_, argument)| argument.as_deref()?.parse::<u64>().ok())
+        .and_then(|(_, argument)| parse_delta_seconds(argument.as_deref()?))
     {
-        return (Duration::from_secs(seconds), initial_age);
+        return (lifetime, initial_age);
     }
     if let Some(expires) = header(headers, "expires") {
         // An invalid date (often "0") means already expired.
@@ -456,23 +636,46 @@ pub(super) fn parse_http_date(text: &str) -> Option<SystemTime> {
         .split(':')
         .map(|part| part.parse::<u64>().ok());
     let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
-    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    if parts.next()? != "GMT"
+        || !(1..=31).contains(&day)
+        || !(1970..=9999).contains(&year)
+        || hour > 23
+        || minute > 59
+        || second > 60
     {
         return None;
     }
-    // Days from the civil date (Howard Hinnant's algorithm).
+    // Days from the civil date (Howard Hinnant's algorithm), using checked
+    // arithmetic throughout.
     let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
+        (year.checked_sub(1)?, month.checked_add(9)?)
     } else {
-        (year, month - 3)
+        (year, month.checked_sub(3)?)
     };
     let era = y.div_euclid(400);
-    let year_of_era = y - era * 400;
-    let day_of_year = (153 * m + 2) / 5 + day - 1;
-    let day_of_era =
-        year_of_era as u64 * 365 + year_of_era as u64 / 4 - year_of_era as u64 / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era as i64 - 719_468;
-    let seconds = days.checked_mul(86_400)? + (hour * 3600 + minute * 60 + second) as i64;
+    let year_of_era = u64::try_from(y.checked_sub(era.checked_mul(400)?)?).ok()?;
+    let day_of_year = 153u64
+        .checked_mul(m)?
+        .checked_add(2)?
+        .checked_div(5)?
+        .checked_add(day)?
+        .checked_sub(1)?;
+    let day_of_era = year_of_era
+        .checked_mul(365)?
+        .checked_add(year_of_era / 4)?
+        .checked_sub(year_of_era / 100)?
+        .checked_add(day_of_year)?;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(i64::try_from(day_of_era).ok()?)?
+        .checked_sub(719_468)?;
+    let time_of_day = i64::try_from(
+        hour.checked_mul(3600)?
+            .checked_add(minute.checked_mul(60)?)?
+            .checked_add(second)?,
+    )
+    .ok()?;
+    let seconds = days.checked_mul(86_400)?.checked_add(time_of_day)?;
     UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(seconds).ok()?))
 }
 
@@ -557,5 +760,164 @@ mod tests {
             freshness(&h(&[("Date", date), ("Age", "30")]), now).1,
             Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn huge_age_and_extreme_dates_never_panic() {
+        let now = SystemTime::now();
+        let h = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        // Age: u64::MAX must clamp and never panic in Duration::add.
+        let headers = h(&[
+            ("Cache-Control", "public, max-age=18446744073709551615"),
+            ("Age", "18446744073709551615"),
+        ]);
+        let (lifetime, age) = freshness(&headers, now);
+        assert_eq!(lifetime, Duration::from_secs(MAX_FRESHNESS_SECS));
+        assert_eq!(age, Duration::from_secs(MAX_FRESHNESS_SECS));
+
+        // Even an Entry directly constructed with Duration::MAX initial_age must not panic.
+        let extreme_entry = Entry {
+            stored: Stored {
+                status_text: "OK".into(),
+                headers: headers.clone(),
+                mime_type: None,
+                charset: None,
+                body: Arc::new(b"hi".to_vec()),
+            },
+            vary: Vec::new(),
+            received: Instant::now() - Duration::from_secs(5),
+            initial_age: Duration::MAX,
+            lifetime: Duration::from_secs(60),
+            etag: None,
+            last_modified: None,
+            used: 1,
+        };
+        assert!(!extreme_entry.fresh(Instant::now()));
+
+        // Store and lookup through HttpCache with Age: u64::MAX.
+        let cache = HttpCache::default();
+        let url = url::Url::parse("https://example.test/huge-age").unwrap();
+        cache.store(
+            &url,
+            &[],
+            Stored {
+                status_text: "OK".into(),
+                headers,
+                mime_type: None,
+                charset: None,
+                body: Arc::new(b"ok".to_vec()),
+            },
+        );
+        assert!(matches!(cache.lookup(&url, &[]), Lookup::Miss));
+
+        // Extreme / out-of-range Date & Expires years must return None without panicking.
+        for bad in [
+            "Sun, 06 Nov 1969 08:49:37 GMT",
+            "Sun, 06 Nov 10000 08:49:37 GMT",
+            "Sun, 06 Nov -9223372036854775808 08:49:37 GMT",
+            "Sun, 06 Nov 9223372036854775807 08:49:37 GMT",
+            "Sun, 06 Nov -1 08:49:37 GMT",
+            "Sun, 06 Nov 0 08:49:37 GMT",
+            "Sun, 32 Nov 2026 08:49:37 GMT",
+            "Sun, 00 Nov 2026 08:49:37 GMT",
+        ] {
+            assert!(parse_http_date(bad).is_none(), "expected None for {bad}");
+            let _ = freshness(&h(&[("Date", bad), ("Expires", bad)]), now);
+        }
+        assert!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT").is_some());
+        assert!(parse_http_date("Fri, 31 Dec 9999 23:59:59 GMT").is_some());
+    }
+
+    #[test]
+    fn disk_cache_persists_in_background_and_prunes_oldest() {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aero-http-cache-prune-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let make_stored = |size: usize| Stored {
+            status_text: "OK".into(),
+            headers: vec![("Cache-Control".into(), "public, max-age=3600".into())],
+            mime_type: Some("application/javascript".into()),
+            charset: None,
+            body: Arc::new(vec![b'x'; size]),
+        };
+
+        // Disk cap of 3 KiB: storing three 1.5 KiB entries must prune the oldest.
+        {
+            let cache = HttpCache::persistent_with_disk_cap(dir.clone(), 3072);
+            for i in 0..3 {
+                let u = url::Url::parse(&format!("https://example.test/asset-{i}.js")).unwrap();
+                cache.store(&u, &[], make_stored(1400));
+                // Give coarse filesystem mtime a distinct tick between files.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } // Drop joins background writer thread so all writes + prunes complete.
+
+        // Verify total bytes on disk do not exceed the cap.
+        let disk_bytes: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        assert!(disk_bytes <= 3072, "disk_bytes={disk_bytes} exceeded cap");
+
+        // Reopen cache: newest entry must load fresh from disk.
+        let reopened = HttpCache::persistent_with_disk_cap(dir.clone(), 3072);
+        let newest = url::Url::parse("https://example.test/asset-2.js").unwrap();
+        assert!(matches!(reopened.lookup(&newest, &[]), Lookup::Fresh(_)));
+
+        // Lookup from disk must respect MAX_ENTRIES / MAX_TOTAL_BYTES RAM cap.
+        let reloaded = HttpCache::persistent_with_disk_cap(dir.clone(), 3072);
+        let mem_only = Stored {
+            status_text: "OK".into(),
+            headers: vec![("Cache-Control".into(), "public, max-age=30".into())],
+            mime_type: None,
+            charset: None,
+            body: Arc::new(vec![b'm'; 16]),
+        };
+        for i in 0..MAX_ENTRIES {
+            let u = url::Url::parse(&format!("https://example.test/mem-{i}")).unwrap();
+            reloaded.store(&u, &[], mem_only.clone());
+        }
+        assert_eq!(reloaded.state.lock().unwrap().entries.len(), MAX_ENTRIES);
+        assert!(matches!(reloaded.lookup(&newest, &[]), Lookup::Fresh(_)));
+        let state = reloaded.state.lock().unwrap();
+        assert!(state.entries.len() <= MAX_ENTRIES);
+        assert!(state.bytes <= MAX_TOTAL_BYTES);
+        drop(state);
+        drop(reloaded);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_js_bundle_over_8_mib_is_cached() {
+        let cache = HttpCache::default();
+        let url = url::Url::parse("https://example.test/youtube-base.js").unwrap();
+        let size = 9 << 20;
+        cache.store(
+            &url,
+            &[],
+            Stored {
+                status_text: "OK".into(),
+                headers: vec![("Cache-Control".into(), "public, max-age=3600".into())],
+                mime_type: Some("application/javascript".into()),
+                charset: None,
+                body: Arc::new(vec![b'a'; size]),
+            },
+        );
+        match cache.lookup(&url, &[]) {
+            Lookup::Fresh(stored) => assert_eq!(stored.body.len(), size),
+            _ => panic!("expected 9 MiB bundle to be cached"),
+        }
     }
 }

@@ -468,11 +468,13 @@ impl Fetcher {
                 .body(())
                 .with_context(|| format!("building request to {current}"))?;
             if request.streaming {
-                // Bounded by the connect and response-header timeouts only.
+                // Bounded by connect, response-header, and body receive timeouts
+                // so stalled servers cannot leak `aero-body` threads indefinitely.
                 http = self
                     .agent
                     .configure_request(http)
                     .timeout_global(None)
+                    .timeout_recv_body(Some(REQUEST_TIMEOUT))
                     .build();
             }
             let send = |agent: &ureq::Agent, http: ureq::http::Request<()>| {
@@ -529,6 +531,14 @@ impl Fetcher {
                     request
                         .headers
                         .retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+                }
+                if current.origin() != next.origin() {
+                    request
+                        .headers
+                        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                    if request.origin.is_some() {
+                        request.origin = Some("null".to_owned());
+                    }
                 }
                 current = next;
                 continue;
@@ -686,22 +696,37 @@ fn meta_charset(prefix: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     while let Some(start) = rest.find("<meta") {
         let tag = &rest[start..];
         let end = tag.find('>').unwrap_or(tag.len());
-        let tag = &tag[..end];
-        if let Some(i) = tag.find("charset") {
-            let value = tag[i + "charset".len()..]
-                .trim_start()
-                .strip_prefix('=')?
-                .trim_start()
-                .trim_start_matches(['"', '\''])
-                .split(|c: char| c == '"' || c == '\'' || c == ';' || c.is_whitespace() || c == '/')
-                .next()?;
-            if let Some(encoding) = encoding_rs::Encoding::for_label(value.as_bytes()) {
+        let mut attr_rest = &tag[..end];
+        while let Some(i) = attr_rest.find("charset") {
+            let after = &attr_rest[i + "charset".len()..];
+            if let Some(after_eq) = after.trim_start().strip_prefix('=')
+                && let Some(value) = after_eq
+                    .trim_start()
+                    .trim_start_matches(['"', '\''])
+                    .split(|c: char| {
+                        c == '"' || c == '\'' || c == ';' || c.is_whitespace() || c == '/'
+                    })
+                    .next()
+                && let Some(encoding) = encoding_rs::Encoding::for_label(value.as_bytes())
+            {
                 return Some(encoding);
             }
+            attr_rest = after;
         }
         rest = &rest[start + end.max(1)..];
     }
     None
+}
+
+/// Closes and removes all WebSocket connections owned by `page` (e.g. when a
+/// document navigates away or closes).
+pub fn close_sockets_for_page(page: &str) {
+    sockets::close_for_page(page);
+}
+
+/// Reaps any closed, unpolled WebSocket entries past their TTL.
+pub fn cleanup_sockets() {
+    sockets::cleanup();
 }
 
 /// Whether a request failed because its connection closed under it.
@@ -1196,5 +1221,146 @@ mod tests {
                 .contains("access-control-request-headers: x-secret")
         );
         assert!(requests.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn meta_charset_skips_unrelated_charset_occurrences() {
+        let html = b"<meta name=\"charset-info\"><meta charset=\"iso-8859-1\"><p>caf\xe9</p>";
+        assert_eq!(meta_charset(html), Some(encoding_rs::WINDOWS_1252));
+        assert_eq!(
+            String::from_utf8(decode_html(html, None)).unwrap(),
+            "<meta name=\"charset-info\"><meta charset=\"iso-8859-1\"><p>café</p>"
+        );
+
+        let same_tag = b"<meta name=\"charset-info\" charset=\"iso-8859-1\"><p>caf\xe9</p>";
+        assert_eq!(meta_charset(same_tag), Some(encoding_rs::WINDOWS_1252));
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_authorization_and_nulls_origin() {
+        // Two distinct ports on 127.0.0.1 are distinct origins.
+        let (target_base, target_requests) = serve_recording(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(),
+        ]);
+        let (origin_base, origin_requests) = serve_recording(vec![
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_base}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            // Same-origin redirect keeps Authorization.
+            "HTTP/1.1 302 Found\r\nLocation: /same-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsame".into(),
+        ]);
+
+        let fetcher = Fetcher::new();
+        let response = fetcher
+            .send(&HttpRequest {
+                method: "GET".into(),
+                url: format!("{origin_base}/start"),
+                headers: vec![("Authorization".into(), "Bearer top-secret".into())],
+                body: Vec::new(),
+                script: None,
+            })
+            .unwrap();
+        assert_eq!((response.status, response.body.as_slice()), (200, &b"ok"[..]));
+        let first_hop = origin_requests.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            first_hop.contains("authorization: bearer top-secret"),
+            "{first_hop}"
+        );
+        let second_hop = target_requests.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            !second_hop.contains("authorization:") && !second_hop.contains("top-secret"),
+            "cross-origin redirect leaked Authorization: {second_hop}"
+        );
+        assert!(
+            second_hop.contains("origin: null"),
+            "cross-origin redirect must set Origin: null: {second_hop}"
+        );
+
+        // Same-origin redirect preserves Authorization.
+        let same = fetcher
+            .send(&HttpRequest {
+                method: "GET".into(),
+                url: format!("{origin_base}/same-start"),
+                headers: vec![("Authorization".into(), "Bearer same-secret".into())],
+                body: Vec::new(),
+                script: None,
+            })
+            .unwrap();
+        assert_eq!((same.status, same.body.as_slice()), (200, &b"same"[..]));
+        let _ = origin_requests.recv().unwrap();
+        let same_hop = origin_requests.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            same_hop.contains("authorization: bearer same-secret"),
+            "same-origin redirect should keep Authorization: {same_hop}"
+        );
+    }
+
+    #[test]
+    fn script_fetch_checks_cors_on_every_redirect_hop() {
+        let page = "http://page.test/index.html";
+        let (final_base, final_requests) = serve_recording(vec![
+            "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                .into(),
+        ]);
+        let (mid_base, mid_requests) = serve_recording(vec![
+            // Hop 1 lacks Access-Control-Allow-Origin: must fail before contacting final_base.
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {final_base}/allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            // Hop 2 includes Access-Control-Allow-Origin for page.test: allowed to follow,
+            // tainting origin to "null" for final_base.
+            format!(
+                "HTTP/1.1 302 Found\r\nAccess-Control-Allow-Origin: http://page.test\r\nLocation: {final_base}/allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        ]);
+
+        let fetcher = Fetcher::new();
+        // Missing ACAO on redirect hop must fail without hitting final_base.
+        assert!(
+            fetcher
+                .fetch_resource_from(
+                    &page_request(
+                        format!("{mid_base}/blocked"),
+                        "GET",
+                        &[],
+                        "cors",
+                        "same-origin"
+                    ),
+                    Some(page)
+                )
+                .is_none()
+        );
+        let _ = mid_requests.recv().unwrap();
+        assert!(
+            final_requests
+                .recv_timeout(Duration::from_millis(150))
+                .is_err(),
+            "redirect hop without ACAO should not be followed"
+        );
+
+        // Redirect hop with valid ACAO follows to final_base with tainted Origin: null.
+        let ok = fetcher
+            .fetch_resource_from(
+                &page_request(
+                    format!("{mid_base}/ok"),
+                    "GET",
+                    &[],
+                    "cors",
+                    "same-origin",
+                ),
+                Some(page),
+            )
+            .and_then(|bytes| FetchedResponse::decode(&bytes))
+            .unwrap();
+        assert_eq!((ok.kind.as_str(), ok.status, ok.redirected), ("cors", 200, true));
+        assert_eq!(ok.body, b"ok");
+        let _ = mid_requests.recv().unwrap();
+        let final_req = final_requests.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            final_req.contains("origin: null"),
+            "cross-origin redirect chain must send Origin: null: {final_req}"
+        );
     }
 }
