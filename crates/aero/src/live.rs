@@ -964,6 +964,7 @@ impl Driver {
         self.outbox.publish(|shared| {
             shared.cursor.clear();
             shared.link.clear();
+            shared.found = (0, 0);
             shared.loading = true;
             shared.title.clear();
             shared.url.clear();

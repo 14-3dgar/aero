@@ -330,6 +330,14 @@ struct Browser {
     shown_dialog: Option<u64>,
     dialog_edit: address::LineEdit,
     dialog_focus: FocusHandle,
+    /// Checkbox state on the current dialog to suppress further dialogs from this page.
+    dialog_suppress_checked: bool,
+    /// Number of dialogs shown per `(tab_id, epoch)` (offers suppression from the 2nd onward).
+    dialog_counts: std::collections::HashMap<(u64, u64), u32>,
+    /// Pages `(tab_id, epoch)` whose dialogs the user chose to suppress.
+    suppressed_dialogs: std::collections::HashSet<(u64, u64)>,
+    /// Avoids double-calling `drive_tabs` when `woken` just drove before `render()`.
+    just_drove: bool,
     /// The shown select list: (tab id, its `popups` count) when it opened,
     /// the highlighted entry, and its focus.
     shown_popup: Option<(u64, u64)>,
@@ -942,7 +950,10 @@ impl Tab {
             if let Some(buffer) =
                 image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
             {
-                if std::env::var_os("AERO_LIVE_TRACE").is_some_and(|v| v == "1") {
+                static LIVE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *LIVE_TRACE.get_or_init(|| {
+                    std::env::var_os("AERO_LIVE_TRACE").is_some_and(|v| v == "1")
+                }) {
                     static PRESENTED: std::sync::OnceLock<
                         std::sync::Mutex<(std::time::Instant, u32)>,
                     > = std::sync::OnceLock::new();
@@ -1000,6 +1011,9 @@ impl Tab {
 
     /// Asks for a frame of a static page, or drives a live one.
     fn request_frame(&mut self, present: bool, cx: &mut Context<Browser>) -> Vec<TabRequest> {
+        if self.deferred {
+            return Vec::new();
+        }
         if !matches!(self.page, Page::Static(_)) {
             return self.drive_live(present);
         }
@@ -1204,9 +1218,10 @@ impl Tab {
             .or(notice)
             .or_else(|| (!self.status.is_empty()).then(|| self.status.clone()))
             .or_else(|| {
-                std::env::var_os("AERO_SHOW_TIMINGS")
-                    .is_some()
-                    .then(|| self.metrics.clone())
+                static SHOW_TIMINGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                (*SHOW_TIMINGS
+                    .get_or_init(|| std::env::var_os("AERO_SHOW_TIMINGS").is_some()))
+                .then(|| self.metrics.clone())
             })
             .filter(|text| !text.is_empty())?;
         Some(
@@ -1393,6 +1408,10 @@ impl Browser {
             window.remove_window();
             return;
         }
+        let closing_active = index == self.active;
+        if closing_active {
+            self.close_find(window);
+        }
         let mut tab = self.tabs.remove(index);
         if tab.location != Location::Blank {
             self.closed.push((tab.shown_url(), tab.root.clone()));
@@ -1402,9 +1421,16 @@ impl Browser {
         if index < self.active || self.active == self.tabs.len() {
             self.active -= 1;
         }
-        if index == self.active || index == self.active + 1 {
+        if closing_active {
             self.address = None;
-            window.focus(&self.focus);
+            self.suggestions.clear();
+            self.suggestion = None;
+            self.load_deferred();
+            if self.tab().location == Location::Blank {
+                self.edit_address(window);
+            } else {
+                window.focus(&self.focus);
+            }
         }
         cx.notify();
     }
@@ -1425,6 +1451,9 @@ impl Browser {
     /// Drives every tab's page (the shown one presents its frames) and acts
     /// on what they ask.
     fn drive_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.tab().deferred {
+            self.load_deferred();
+        }
         let mut requests = Vec::new();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let present = index == self.active;
@@ -1464,6 +1493,9 @@ impl Browser {
                         self.retired.extend(tab.image.take());
                         if index < self.active || self.active == self.tabs.len() {
                             self.active -= 1;
+                        }
+                        if self.tab().deferred {
+                            self.load_deferred();
                         }
                     }
                     let Some(body) = body else {
@@ -2089,12 +2121,17 @@ impl Browser {
     /// Closes dialog `index` with the user's answer; the page goes on.
     fn answer_dialog(&mut self, index: usize, accepted: bool, window: &mut Window) {
         let pending = self.dialogs.remove(index);
+        if std::mem::take(&mut self.dialog_suppress_checked) {
+            self.suppressed_dialogs
+                .insert((pending.tab, pending.epoch));
+        }
         let value = if accepted && pending.dialog.kind == aero::dialog::Kind::Prompt {
             std::mem::take(&mut self.dialog_edit.text)
         } else {
             String::new()
         };
         let _ = pending.reply.send(aero::dialog::Answer { accepted, value });
+        self.shown_dialog = None;
         window.focus(&self.focus);
     }
 
@@ -2121,7 +2158,7 @@ impl Browser {
     }
 
     /// The shown tab's dialog over its page.
-    fn dialog_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn dialog_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let index = self.active_dialog()?;
         let pending = &self.dialogs[index];
         let dialog = &pending.dialog;
@@ -2129,6 +2166,12 @@ impl Browser {
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
             .unwrap_or_else(|| "This page".into());
+        let show_suppress = self
+            .dialog_counts
+            .get(&(pending.tab, pending.epoch))
+            .copied()
+            .unwrap_or(0)
+            >= 2;
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
@@ -2164,14 +2207,53 @@ impl Browser {
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    .whitespace_nowrap(),
+                    .whitespace_nowrap()
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            window.focus(&this.dialog_focus);
+                            cx.stop_propagation();
+                        }),
+                    ),
                 &self.dialog_edit,
             )
         });
+        let suppress_row = show_suppress.then(|| {
+            let checked = self.dialog_suppress_checked;
+            div()
+                .id("dialog-suppress")
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(rgb(0x4a5563))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .w(px(14.))
+                        .h(px(14.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(rgb(if checked { 0x1d4f91 } else { 0x9aa5b4 }))
+                        .bg(rgb(if checked { 0x1d4f91 } else { 0xffffff }))
+                        .text_color(rgb(0xffffff))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if checked { "✓" } else { "" }),
+                )
+                .child("Prevent this page from creating additional dialogs")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dialog_suppress_checked = !this.dialog_suppress_checked;
+                    window.focus(&this.dialog_focus);
+                    cx.notify();
+                }))
+        });
         let cancel = dialog.kind != aero::dialog::Kind::Alert;
-        let _ = window;
         Some(
             div()
+                .id("dialog-backdrop")
                 .absolute()
                 .inset_0()
                 .bg(gpui::rgba(0x2029_3433))
@@ -2179,6 +2261,13 @@ impl Browser {
                 .justify_center()
                 .items_start()
                 .pt(px(60.))
+                .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                    window.focus(&this.dialog_focus);
+                    cx.stop_propagation();
+                }))
+                .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
                 .child(
                     div()
                         .id("dialog")
@@ -2208,6 +2297,7 @@ impl Browser {
                             ),
                         )
                         .children(field)
+                        .children(suppress_row)
                         .child(
                             div()
                                 .flex()
@@ -2226,7 +2316,7 @@ impl Browser {
     }
 
     /// A new tab's page: the most visited sites.
-    fn new_tab_page(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn new_tab_page(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         if self.tab().location != Location::Blank {
             return None;
         }
@@ -2250,12 +2340,15 @@ impl Browser {
         let site_rows = self.site_rows("top-site", sites, cx);
         Some(
             div()
+                .id("new-tab-page")
                 .absolute()
                 .inset_0()
+                .overflow_y_scroll()
                 .bg(rgb(0xffffff))
                 .flex()
                 .justify_center()
-                .pt(px(60.))
+                .pt(px(48.))
+                .pb(px(48.))
                 .child(
                     div()
                         .w(px(520.))
@@ -2308,7 +2401,28 @@ impl Browser {
                             }),
                     )
                     .child(div().text_xs().text_color(rgb(0x6b7684)).child(host))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener({
+                            let url = url.clone();
+                            move |this, _, _, cx| {
+                                if let Ok((location, root)) = address::parse(&url) {
+                                    this.add_tab(location, root, false);
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        let mods = event.modifiers();
+                        if mods.control || mods.platform {
+                            if let Ok((location, root)) = address::parse(&url) {
+                                this.add_tab(location, root, false);
+                                cx.notify();
+                            }
+                            return;
+                        }
                         this.close_address(window);
                         this.tab_mut().open_address(&url);
                         cx.notify();
@@ -2453,6 +2567,29 @@ impl Browser {
         } = keystroke.modifiers;
         let command = control || platform;
         let count = self.tabs.len();
+        // While a page-modal dialog (alert/confirm/prompt) is active, keep
+        // shortcuts isolated so Ctrl+L/F/etc. cannot steal focus behind it,
+        // while still allowing tab switching/closing and Escape dismissal.
+        if let Some(dialog_index) = self.active_dialog() {
+            match (keystroke.key.as_str(), command, alt, shift) {
+                ("escape", false, false, false) => {
+                    self.answer_dialog(dialog_index, false, window);
+                }
+                ("w", true, false, false) | ("f4", true, false, false) => {
+                    self.close_tab(self.active, window, cx)
+                }
+                ("tab", true, false, false) | ("pagedown", true, false, false) => {
+                    self.select_tab((self.active + 1) % count, window)
+                }
+                ("tab", true, false, true) | ("pageup", true, false, false) => {
+                    self.select_tab((self.active + count - 1) % count, window)
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         match (keystroke.key.as_str(), command, alt, shift) {
             ("l", true, false, false) | ("d", false, true, false) | ("f6", false, false, false) => {
                 self.edit_address(window)
@@ -2504,6 +2641,14 @@ impl Browser {
                     live.page.stop();
                 }
                 tab.hung = false;
+            }
+            // Escape from page focus closes the find bar.
+            ("escape", false, false, false)
+                if self.find.is_some()
+                    && self.address.is_none()
+                    && self.shown_popup.is_none() =>
+            {
+                self.close_find(window);
             }
             _ => return,
         }
@@ -3077,11 +3222,12 @@ fn edit_line(
         "end" => edit.move_to(address::Motion::End, extend),
         "a" if command => edit.select_all(),
         "c" | "x" if command => {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                edit.selected_text().to_owned(),
-            ));
-            if keystroke.key == "x" {
-                edit.insert("");
+            let selected = edit.selected_text();
+            if !selected.is_empty() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.to_owned()));
+                if keystroke.key == "x" {
+                    edit.insert("");
+                }
             }
         }
         "v" if command => {
@@ -3443,26 +3589,46 @@ impl Render for Browser {
                 Page::Live(_) => self.zoom_of(&tab.shown_url()),
             })
             .collect();
+        let mut geometry_changed = false;
         for (tab, zoom) in self.tabs.iter_mut().zip(zooms) {
-            tab.surface = surface;
-            tab.zoom = zoom;
-            tab.screen_scale = screen_scale;
-            tab.viewport = (
+            let new_viewport = (
                 ((surface.0 as f32 / zoom).round() as u32).clamp(64, 4096),
                 ((surface.1 as f32 / zoom).round() as u32).clamp(1, 4096),
             );
+            if tab.surface != surface
+                || tab.zoom != zoom
+                || tab.screen_scale != screen_scale
+                || tab.viewport != new_viewport
+            {
+                geometry_changed = true;
+            }
+            tab.surface = surface;
+            tab.zoom = zoom;
+            tab.screen_scale = screen_scale;
+            tab.viewport = new_viewport;
         }
-        self.drive_tabs(cx);
+        if !std::mem::take(&mut self.just_drove) || geometry_changed {
+            self.drive_tabs(cx);
+        }
         // Dialogs of pages that are gone answer Cancel.
         let tabs = &self.tabs;
         self.dialogs.retain(|dialog| {
             tabs.iter()
                 .any(|tab| tab.id == dialog.tab && tab.epoch == dialog.epoch)
         });
+        self.dialog_counts.retain(|&(tab_id, epoch), _| {
+            tabs.iter()
+                .any(|tab| tab.id == tab_id && tab.epoch == epoch)
+        });
+        self.suppressed_dialogs.retain(|&(tab_id, epoch)| {
+            tabs.iter()
+                .any(|tab| tab.id == tab_id && tab.epoch == epoch)
+        });
         if let Some(index) = self.active_dialog() {
             let pending = &self.dialogs[index];
             if self.shown_dialog != Some(pending.id) {
                 self.shown_dialog = Some(pending.id);
+                self.dialog_suppress_checked = false;
                 self.dialog_edit = address::LineEdit::selected(pending.dialog.default.clone());
                 window.focus(&self.dialog_focus);
             }
@@ -3525,7 +3691,7 @@ impl Render for Browser {
         let strip = self.tab_strip(cx);
         let suggestions = self.suggestion_list(cx);
         let find = self.find_bar(window, cx);
-        let dialog = self.dialog_view(window, cx);
+        let dialog = self.dialog_view(cx);
         let start = self.new_tab_page(cx);
         #[cfg(feature = "script")]
         let popup = self.popup_view(cx).or_else(|| self.context_menu_view(cx));
@@ -3821,6 +3987,7 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                             while woken.recv().await.is_ok() {
                                 let driven = this.update(cx, |this: &mut Browser, cx| {
                                     this.drive_tabs(cx);
+                                    this.just_drove = true;
                                     cx.notify();
                                 });
                                 if driven.is_err() {
@@ -3832,6 +3999,15 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                         cx.spawn(async move |this, cx| {
                             while let Ok(dialog) = dialog_requests.recv().await {
                                 let shown = this.update(cx, |this: &mut Browser, cx| {
+                                    let key = (dialog.tab, dialog.epoch);
+                                    if this.suppressed_dialogs.contains(&key) {
+                                        let _ = dialog.reply.send(aero::dialog::Answer {
+                                            accepted: false,
+                                            value: String::new(),
+                                        });
+                                        return;
+                                    }
+                                    *this.dialog_counts.entry(key).or_insert(0) += 1;
                                     this.next_id += 1;
                                     this.dialogs.push(PendingDialog {
                                         id: this.next_id,
@@ -3889,6 +4065,10 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                             shown_dialog: None,
                             dialog_edit: address::LineEdit::default(),
                             dialog_focus: cx.focus_handle(),
+                            dialog_suppress_checked: false,
+                            dialog_counts: std::collections::HashMap::new(),
+                            suppressed_dialogs: std::collections::HashSet::new(),
+                            just_drove: false,
                             history: history::History::profile(),
                             bookmarks: bookmarks::Bookmarks::profile(),
                             suggestions: Vec::new(),
@@ -3898,14 +4078,12 @@ pub fn open(input: Option<PathBuf>, scripts: bool, benchmark: bool) -> Result<()
                             #[cfg(feature = "script")]
                             smooth_scroll: None,
                         };
-                        // Only the shown tab loads now; the others when shown.
-                        for (index, (location, root)) in start_tabs.into_iter().enumerate() {
-                            if index == start_active {
-                                browser.add_tab(location, Some(root), true);
-                            } else {
-                                browser.add_deferred_tab(location, root);
-                            }
+                        // Preserve restored tab order; only the active tab loads eagerly.
+                        for (location, root) in start_tabs {
+                            browser.add_deferred_tab(location, root);
                         }
+                        browser.active = start_active.min(browser.tabs.len().saturating_sub(1));
+                        browser.load_deferred();
                         browser.saved_session = browser.session();
                         browser
                     });

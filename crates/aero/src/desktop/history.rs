@@ -46,6 +46,51 @@ pub(super) struct History {
     path: Option<PathBuf>,
     entries: HashMap<String, Entry>,
     lines: usize,
+    /// Optional single ordered background writer so disk appends/compactions
+    /// never block the UI thread.
+    writer: Option<std::sync::mpsc::Sender<WriteOp>>,
+}
+
+enum WriteOp {
+    Append(PathBuf, String),
+    Rewrite(PathBuf, String),
+}
+
+fn spawn_history_writer() -> std::sync::mpsc::Sender<WriteOp> {
+    let (tx, rx) = std::sync::mpsc::channel::<WriteOp>();
+    let _ = std::thread::Builder::new()
+        .name("aero-history-io".into())
+        .spawn(move || {
+            while let Ok(op) = rx.recv() {
+                match op {
+                    WriteOp::Append(path, line) => {
+                        if let Some(directory) = path.parent() {
+                            let _ = std::fs::create_dir_all(directory);
+                        }
+                        let appended = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .and_then(|mut file| writeln!(file, "{line}"));
+                        if let Err(error) = appended {
+                            eprintln!("aero: cannot write history {}: {error}", path.display());
+                        }
+                    }
+                    WriteOp::Rewrite(path, text) => {
+                        if let Some(directory) = path.parent() {
+                            let _ = std::fs::create_dir_all(directory);
+                        }
+                        let temporary = path.with_extension("jsonl.tmp");
+                        let written = std::fs::write(&temporary, text)
+                            .and_then(|()| std::fs::rename(&temporary, &path));
+                        if let Err(error) = written {
+                            eprintln!("aero: cannot write history {}: {error}", path.display());
+                        }
+                    }
+                }
+            }
+        });
+    tx
 }
 
 fn now() -> u64 {
@@ -56,8 +101,14 @@ fn now() -> u64 {
 
 impl History {
     /// The profile's history (in memory only without a profile directory).
+    /// Uses a dedicated ordered background writer so UI frames never block on disk I/O.
     pub(super) fn profile() -> Self {
-        Self::load(aero::profile::directory().map(|directory| directory.join("history.jsonl")))
+        let mut history =
+            Self::load(aero::profile::directory().map(|directory| directory.join("history.jsonl")));
+        if history.path.is_some() {
+            history.writer = Some(spawn_history_writer());
+        }
+        history
     }
 
     pub(super) fn load(path: Option<PathBuf>) -> Self {
@@ -65,6 +116,7 @@ impl History {
             path,
             entries: HashMap::new(),
             lines: 0,
+            writer: None,
         };
         let Some(text) = history
             .path
@@ -142,16 +194,20 @@ impl History {
             return;
         }
         if let (Some(path), Some(line)) = (&self.path, line) {
-            if let Some(directory) = path.parent() {
-                let _ = std::fs::create_dir_all(directory);
-            }
-            let appended = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut file| writeln!(file, "{line}"));
-            if let Err(error) = appended {
-                eprintln!("aero: cannot write history {}: {error}", path.display());
+            if let Some(writer) = &self.writer {
+                let _ = writer.send(WriteOp::Append(path.clone(), line));
+            } else {
+                if let Some(directory) = path.parent() {
+                    let _ = std::fs::create_dir_all(directory);
+                }
+                let appended = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut file| writeln!(file, "{line}"));
+                if let Err(error) = appended {
+                    eprintln!("aero: cannot write history {}: {error}", path.display());
+                }
             }
         }
     }
@@ -183,14 +239,18 @@ impl History {
                 text.push('\n');
             }
         }
-        if let Some(directory) = path.parent() {
-            let _ = std::fs::create_dir_all(directory);
-        }
-        let temporary = path.with_extension("jsonl.tmp");
-        let written =
-            std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
-        if let Err(error) = written {
-            eprintln!("aero: cannot write history {}: {error}", path.display());
+        if let Some(writer) = &self.writer {
+            let _ = writer.send(WriteOp::Rewrite(path.clone(), text));
+        } else {
+            if let Some(directory) = path.parent() {
+                let _ = std::fs::create_dir_all(directory);
+            }
+            let temporary = path.with_extension("jsonl.tmp");
+            let written =
+                std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+            if let Err(error) = written {
+                eprintln!("aero: cannot write history {}: {error}", path.display());
+            }
         }
     }
 
