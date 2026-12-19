@@ -317,6 +317,19 @@ impl ObservationCache {
         {
             return Ok(Styles(styles.lookup()).resolved(node, "", "cursor"));
         }
+        // When only pointer/focus interaction state changed and no rule sets
+        // `cursor` under an interaction pseudo-class, reuse the prior snapshot's
+        // cursor in O(1) instead of running a duplicate cascade before `paint()`.
+        if let Some(prev_key) = self.key
+            && prev_key.same_geometry(&key)
+            && let Some(snapshot) = self.snapshot.as_ref()
+            && snapshot
+                .kept
+                .as_ref()
+                .is_some_and(|kept| !kept.has_interaction_cursor_rules())
+        {
+            return Ok(Styles(snapshot.style_lookup()).resolved(node, "", "cursor"));
+        }
         let inputs = &view.inputs;
         let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
         let styled = protocol::prepare_styles(

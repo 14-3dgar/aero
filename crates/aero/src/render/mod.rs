@@ -457,23 +457,29 @@ pub enum FilterOp {
     },
 }
 
+/// Resolves a text-node hit target to its nearest owning element, if any.
+#[inline]
+pub(crate) fn resolve_hit_node(doc: &crate::dom::Document, node: NodeId) -> NodeId {
+    let mut current = node;
+    while let Some(entry) = doc.get(current) {
+        if matches!(entry.kind, crate::dom::NodeKind::Element(_)) {
+            return current;
+        }
+        let Some(parent) = entry.parent else {
+            break;
+        };
+        current = parent;
+    }
+    node
+}
+
 /// Native input targets elements: each hit region of a text fragment names
 /// its element instead, so replacing a button's text does not invalidate
 /// queued input against the same still-connected element.
 pub(crate) fn resolve_hit_regions(doc: &crate::dom::Document, items: &mut [DisplayItem]) {
     for item in items {
         if let DisplayItem::HitRegion { node, .. } = item {
-            let mut current = *node;
-            while let Some(entry) = doc.get(current) {
-                if matches!(entry.kind, crate::dom::NodeKind::Element(_)) {
-                    *node = current;
-                    break;
-                }
-                let Some(parent) = entry.parent else {
-                    break;
-                };
-                current = parent;
-            }
+            *node = resolve_hit_node(doc, *node);
         }
     }
 }
@@ -482,8 +488,7 @@ pub(crate) fn resolve_hit_regions(doc: &crate::dom::Document, items: &mut [Displ
 /// hold kept groups, see `layout_document_memo`), for `doc` as laid out.
 #[cfg(feature = "script")]
 pub(crate) fn flatten_kept_list(doc: &crate::dom::Document, list: &DisplayList) -> DisplayList {
-    let mut items = layout::flatten_kept_items(&list.items);
-    resolve_hit_regions(doc, &mut items);
+    let items = layout::flatten_kept_items_for_paint(doc, &list.items);
     DisplayList {
         items,
         boxes: Vec::new(),

@@ -917,6 +917,7 @@ struct RuleData {
     nth_ancestor_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u8)]>>,
     interaction_ancestor_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u16)]>>,
     interaction_sibling_compounds: std::sync::OnceLock<Arc<[(crate::selector::Selector, u16)]>>,
+    has_interaction_cursor_rules: std::sync::OnceLock<bool>,
 }
 
 /// The rules of the sheets of one shadow tree scope (CSS Scoping 1).
@@ -1214,6 +1215,44 @@ impl Stylist {
     pub fn interaction_sibling_states(&mut self) -> u16 {
         self.rebuild();
         self.rules.interaction_sibling_states
+    }
+
+    /// Whether any active rule sets `cursor` and has a selector testing an
+    /// interaction pseudo-class (`:hover`, `:active`, `:focus`,
+    /// `:focus-visible`, `:focus-within`).
+    pub fn has_interaction_cursor_rules(&self) -> bool {
+        if !self.dirty && self.built_quirks == self.quirks_mode {
+            return *self.rules.has_interaction_cursor_rules.get_or_init(|| {
+                self.rules
+                    .selectors
+                    .iter()
+                    .any(is_interaction_cursor_selector)
+            });
+        }
+        let mut found = false;
+        for (i, (origin, sheet)) in self.sheets.iter().enumerate() {
+            let scope = match origin {
+                Origin::Author => self.scopes.get(i).copied().unwrap_or(DOCUMENT_SCOPE),
+                _ => ANY_SCOPE,
+            };
+            sheet.for_each_rule_in_containers(&self.device, |rule, _| {
+                if found || !rule.declarations.iter().any(|d| d.id == LonghandId::Cursor) {
+                    return;
+                }
+                if rule.selectors.iter().any(|sel| {
+                    pseudo_slot(sel.pseudo_element).is_some()
+                        && !((scope == ANY_SCOPE || scope == DOCUMENT_SCOPE)
+                            && (sel.is_host_only_rule() || sel.slotted.is_some()))
+                        && sel.uses_interaction_state()
+                }) {
+                    found = true;
+                }
+            });
+            if found {
+                break;
+            }
+        }
+        found
     }
 
     fn rebuild(&mut self) {
@@ -2282,6 +2321,10 @@ impl RuleData {
         if let Some(prev) = self.interaction_sibling_compounds.get() {
             let _ = interaction_sibling_compounds.set(prev.clone());
         }
+        let has_interaction_cursor_rules = std::sync::OnceLock::new();
+        if let Some(&prev) = self.has_interaction_cursor_rules.get() {
+            let _ = has_interaction_cursor_rules.set(prev);
+        }
         Self {
             keyframes: self.keyframes.clone(),
             selectors: self.selectors.clone(),
@@ -2297,6 +2340,7 @@ impl RuleData {
             nth_ancestor_compounds,
             interaction_ancestor_compounds,
             interaction_sibling_compounds,
+            has_interaction_cursor_rules,
         }
     }
 
@@ -2511,6 +2555,10 @@ impl RuleData {
             };
             let _ = self.interaction_sibling_compounds.set(next_is);
         }
+        if let Some(prev_cursor) = self.has_interaction_cursor_rules.take() {
+            let next_cursor = prev_cursor || added.iter().any(is_interaction_cursor_selector);
+            let _ = self.has_interaction_cursor_rules.set(next_cursor);
+        }
     }
 
     fn build(
@@ -2553,5 +2601,63 @@ impl RuleData {
         }
         data.next_order = order;
         data
+    }
+}
+
+fn is_interaction_cursor_selector(s: &IndexedSelector) -> bool {
+    s.declarations.iter().any(|d| d.id == LonghandId::Cursor) && s.selector.uses_interaction_state()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_interaction_cursor_rules_detects_interaction_cursor_declarations() {
+        let mut stylist = Stylist::new(Device::default());
+        assert!(!stylist.has_interaction_cursor_rules());
+        stylist.rebuild();
+        assert!(!stylist.has_interaction_cursor_rules());
+
+        // Non-interaction cursor rules and non-cursor interaction rules return false.
+        let benign = Arc::new(Stylesheet::parse(
+            "a { cursor: pointer; } \
+             a:hover { color: red; } \
+             button:disabled { cursor: not-allowed; } \
+             .row:hover .cell { background: #eee; }",
+        ));
+        stylist.add_stylesheet(Origin::Author, benign);
+        assert!(!stylist.has_interaction_cursor_rules());
+        stylist.rebuild();
+        assert!(!stylist.has_interaction_cursor_rules());
+
+        // Appending a sheet with an interaction cursor rule flips to true (both unbuilt and built).
+        let hover_cursor = Arc::new(Stylesheet::parse("a:hover { cursor: pointer; }"));
+        stylist.add_stylesheet(Origin::Author, hover_cursor);
+        assert!(stylist.has_interaction_cursor_rules());
+        stylist.rebuild();
+        assert!(stylist.has_interaction_cursor_rules());
+
+        // Clearing author sheets resets to false.
+        stylist.clear_author_sheets();
+        assert!(!stylist.has_interaction_cursor_rules());
+        stylist.rebuild();
+        assert!(!stylist.has_interaction_cursor_rules());
+
+        // Media-gated interaction cursor rule responds to device changes.
+        let media_cursor = Arc::new(Stylesheet::parse(
+            "@media (min-width: 1000px) { .card:focus-within button { cursor: grab; } }",
+        ));
+        stylist.add_stylesheet(Origin::Author, media_cursor);
+        stylist.rebuild();
+        assert!(!stylist.has_interaction_cursor_rules());
+        let wide = Device {
+            viewport_width: 1200.,
+            ..Device::default()
+        };
+        assert!(stylist.set_device(wide));
+        assert!(stylist.has_interaction_cursor_rules());
+        stylist.rebuild();
+        assert!(stylist.has_interaction_cursor_rules());
     }
 }

@@ -305,6 +305,11 @@ impl KeptLayout {
     pub(crate) fn style_prior(&self) -> Option<&crate::style::StylePrior> {
         self.styles.as_ref()
     }
+    pub(crate) fn has_interaction_cursor_rules(&self) -> bool {
+        self.styles
+            .as_ref()
+            .is_none_or(crate::style::StylePrior::has_interaction_cursor_rules)
+    }
 }
 
 /// `prepare_layout` that, given `keep` (the previous kept layout, if any, and

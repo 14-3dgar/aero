@@ -160,8 +160,15 @@ struct Layout<'a> {
     /// The previous layout of this document, whose formatting-root results are
     /// replayed for subtrees that did not change since (see `LayoutMemo`).
     memo: Option<std::sync::Arc<LayoutMemo>>,
-    /// Where `memo.images` start in `image_list`, once a recalled result needed them.
-    memo_images: std::cell::Cell<Option<usize>>,
+    /// Roots cleanly recalled from `memo` during this layout (for carrying
+    /// forward still-valid descendant entries without cross-section miss storms).
+    recalled_roots: std::cell::RefCell<aero_style::FxHashSet<NodeId>>,
+    /// Per-node bitmask of `memo.recalled_history` frames covering each node.
+    covered_cache: std::cell::RefCell<aero_style::FxHashMap<NodeId, u8>>,
+    /// Connected `<canvas>` elements in `doc`.
+    canvas_nodes: std::sync::Arc<aero_style::FxHashSet<NodeId>>,
+    /// Inclusive flat-tree and DOM ancestors of `canvas_nodes` (O(1) scoped check).
+    canvas_ancestors: std::sync::Arc<aero_style::FxHashSet<NodeId>>,
     /// `subtree_clean` results by node.
     clean: std::cell::RefCell<aero_style::FxHashMap<NodeId, bool>>,
     /// `light_tree_clean` results by shadow host.
@@ -202,14 +209,62 @@ impl MemoStyles {
     }
 }
 
+/// Maximum incremental frames carried in `LayoutMemo::recalled_history` before
+/// compacting base + delta (fits in a `u8` bitmask).
+const MAX_MEMO_HISTORY: usize = 8;
+
+/// Persistent base + delta map of memoized layout entries, carrying forward
+/// descendant entries of recalled subtrees across incremental layouts.
+struct MemoStore<T> {
+    base: std::sync::Arc<aero_style::FxHashMap<MemoKey, std::sync::Arc<T>>>,
+    delta: aero_style::FxHashMap<MemoKey, (u32, std::sync::Arc<T>)>,
+}
+
+impl<T> Default for MemoStore<T> {
+    fn default() -> Self {
+        Self {
+            base: std::sync::Arc::new(aero_style::FxHashMap::default()),
+            delta: aero_style::FxHashMap::default(),
+        }
+    }
+}
+
+impl<T> MemoStore<T> {
+    fn from_base(map: aero_style::FxHashMap<MemoKey, std::sync::Arc<T>>) -> Self {
+        Self {
+            base: std::sync::Arc::new(map),
+            delta: aero_style::FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &MemoKey) -> Option<(u32, &T)> {
+        if let Some((epoch, val)) = self.delta.get(key) {
+            return Some((*epoch, &**val));
+        }
+        self.base.get(key).map(|val| (0, &**val))
+    }
+}
+
 pub(crate) struct LayoutMemo {
     version: u64,
+    generation: u32,
     styles: MemoStyles,
     counters: std::sync::Arc<super::counters::CounterTexts>,
-    blocks: aero_style::FxHashMap<MemoKey, MemoBlock>,
-    flex: aero_style::FxHashMap<MemoKey, MemoFlex>,
+    /// Number of incremental frames since the last compaction (`== recalled_history.len()`).
+    epoch: u32,
+    /// For each incremental frame `k` in `0..epoch`, nodes cleanly recalled on frame `k + 1`.
+    recalled_history: Vec<std::sync::Arc<aero_style::FxHashSet<NodeId>>>,
+    blocks: MemoStore<MemoBlock>,
+    flex: MemoStore<MemoFlex>,
     /// The image list the kept items index.
     images: Vec<std::sync::Arc<super::images::ImageData>>,
+    /// Live image count at the last compaction, used to trigger amortized compaction.
+    last_compacted_images: usize,
+    /// Connected `<canvas>` elements as of `version`/`generation`.
+    canvas_nodes: std::sync::Arc<aero_style::FxHashSet<NodeId>>,
+    /// Inclusive ancestors of `canvas_nodes` for O(1) scoped canvas checks.
+    canvas_ancestors: std::sync::Arc<aero_style::FxHashSet<NodeId>>,
 }
 
 impl LayoutMemo {
@@ -235,6 +290,8 @@ struct MemoKey {
     flex_cb_height: Option<u32>,
 }
 
+type MemoChunk = (i32, u32, u32, std::sync::Arc<[DisplayItem]>);
+
 /// A kept `CachedBlock` (only those without positioned boxes handed outward).
 struct MemoBlock {
     items: std::sync::Arc<[DisplayItem]>,
@@ -245,7 +302,7 @@ struct MemoBlock {
     anchor: u32,
     order_delta: u32,
     anchor_delta: u32,
-    chunks: Vec<(i32, u32, u32, std::sync::Arc<[DisplayItem]>)>,
+    chunks: Vec<MemoChunk>,
 }
 
 /// A kept `FlexItemLayout`.
@@ -257,7 +314,7 @@ struct MemoFlex {
     anchor_delta: u32,
     anchor: u32,
     order: u32,
-    chunks: Vec<(i32, u32, u32, std::sync::Arc<[DisplayItem]>)>,
+    chunks: Vec<MemoChunk>,
 }
 
 thread_local! {
@@ -333,8 +390,43 @@ struct FlexItemLayout {
     chunks: Vec<Chunk>,
 }
 
+/// Deduplicated image table for `DisplayItem::Image`-like items, keyed by
+/// `Arc::as_ptr` so repeated images and incremental layouts do not grow the list.
+#[derive(Default)]
+struct ImageTable {
+    images: Vec<std::sync::Arc<super::images::ImageData>>,
+    by_ptr: aero_style::FxHashMap<usize, usize>,
+}
+
+impl ImageTable {
+    fn from_memo(memo_images: &[std::sync::Arc<super::images::ImageData>]) -> Self {
+        let mut by_ptr = aero_style::FxHashMap::default();
+        by_ptr.reserve(memo_images.len());
+        for (i, img) in memo_images.iter().enumerate() {
+            by_ptr
+                .entry(std::sync::Arc::as_ptr(img) as usize)
+                .or_insert(i);
+        }
+        Self {
+            images: memo_images.to_vec(),
+            by_ptr,
+        }
+    }
+
+    fn push(&mut self, image: std::sync::Arc<super::images::ImageData>) -> usize {
+        let ptr = std::sync::Arc::as_ptr(&image) as usize;
+        if let Some(&idx) = self.by_ptr.get(&ptr) {
+            return idx;
+        }
+        let idx = self.images.len();
+        self.images.push(image);
+        self.by_ptr.insert(ptr, idx);
+        idx
+    }
+}
+
 /// Images referenced by `DisplayItem::Image`-like items, shared with inline formatters.
-type ImageList = std::rc::Rc<std::cell::RefCell<Vec<std::sync::Arc<super::images::ImageData>>>>;
+type ImageList = std::rc::Rc<std::cell::RefCell<ImageTable>>;
 
 /// The display items of a positioned box, painted in its stacking context by (z-index, tree order).
 #[derive(Clone)]
@@ -1773,39 +1865,31 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// Where the previous layout's images start in this layout's image list
-    /// (appended on first use, so kept items keep their indices plus this).
-    fn memo_image_base(&self, memo: &LayoutMemo) -> usize {
-        if let Some(base) = self.memo_images.get() {
-            return base;
-        }
-        let mut list = self.image_list.borrow_mut();
-        let base = list.len();
-        list.extend(memo.images.iter().cloned());
-        self.memo_images.set(Some(base));
-        base
-    }
-
     /// The previous layout's result for `key`, as a cache entry of this layout,
     /// if the box's subtree did not change since.
     fn recall_block(&self, key: &BlockKey<'a>) -> Option<std::rc::Rc<CachedBlock<'a>>> {
         let memo = self.memo.as_ref()?;
-        let entry = memo.blocks.get(&self.block_memo_key(key))?;
+        let mkey = self.block_memo_key(key);
+        let (entry_epoch, entry) = memo.blocks.get(&mkey)?;
+        if !is_entry_valid_at(
+            self.doc,
+            &memo.recalled_history,
+            &mut self.covered_cache.borrow_mut(),
+            mkey.id,
+            entry_epoch,
+        ) {
+            return None;
+        }
         if !self.recallable(key.item) {
             return None;
         }
+        if key.item.pseudo.is_none() {
+            self.recalled_roots.borrow_mut().insert(key.item.id);
+        }
         #[cfg(test)]
         RECALLS.with(|r| r.set(r.get() + 1));
-        let base = self.memo_image_base(memo);
-        let wrap = |items: &std::sync::Arc<[DisplayItem]>| -> std::sync::Arc<[DisplayItem]> {
-            if items.is_empty() {
-                std::sync::Arc::new([])
-            } else {
-                std::sync::Arc::new([image_group(items.clone(), 0., 0., 0, base)])
-            }
-        };
         Some(std::rc::Rc::new(CachedBlock {
-            items: wrap(&entry.items),
+            items: entry.items.clone(),
             out: entry.out,
             x: entry.x,
             y: entry.y,
@@ -1822,7 +1906,11 @@ impl<'a> Layout<'a> {
                         z: *z,
                         order: *order,
                         cb_order: *cb_order,
-                        items: wrap(items).to_vec(),
+                        items: if items.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![group(items.clone(), 0., 0., 0)]
+                        },
                     })
                     .collect(),
             },
@@ -1832,19 +1920,27 @@ impl<'a> Layout<'a> {
     /// As `recall_block`, for the flex item cache.
     fn recall_flex(&mut self, key: FlexItemKey<'a>) -> Option<std::rc::Rc<FlexItemLayout>> {
         let memo = self.memo.clone()?;
-        let entry = memo.flex.get(&self.flex_memo_key(&key))?;
+        let mkey = self.flex_memo_key(&key);
+        let (entry_epoch, entry) = memo.flex.get(&mkey)?;
+        if !is_entry_valid_at(
+            self.doc,
+            &memo.recalled_history,
+            &mut self.covered_cache.borrow_mut(),
+            mkey.id,
+            entry_epoch,
+        ) {
+            return None;
+        }
         if !self.recallable(key.item) {
             return None;
         }
+        if key.item.pseudo.is_none() {
+            self.recalled_roots.borrow_mut().insert(key.item.id);
+        }
         #[cfg(test)]
         RECALLS.with(|r| r.set(r.get() + 1));
-        let base = self.memo_image_base(&memo);
         let layout = std::rc::Rc::new(FlexItemLayout {
-            items: if entry.items.is_empty() {
-                std::sync::Arc::new([])
-            } else {
-                std::sync::Arc::new([image_group(entry.items.clone(), 0., 0., 0, base)])
-            },
+            items: entry.items.clone(),
             height: entry.height,
             baseline: entry.baseline,
             order_delta: entry.order_delta,
@@ -1861,7 +1957,7 @@ impl<'a> Layout<'a> {
                     items: if items.is_empty() {
                         Vec::new()
                     } else {
-                        vec![image_group(items.clone(), 0., 0., 0, base)]
+                        vec![group(items.clone(), 0., 0., 0)]
                     },
                 })
                 .collect(),
@@ -1894,7 +1990,7 @@ impl<'a> Layout<'a> {
         while let Some(root) = self.doc.tree_root(current)
             && let Some(data) = self.doc.shadow_data(root)
         {
-            if !self.light_tree_clean(data.host, memo.version) {
+            if !self.light_tree_clean(data.host, memo) {
                 return false;
             }
             current = data.host;
@@ -1902,20 +1998,33 @@ impl<'a> Layout<'a> {
         self.subtree_clean(b.id, memo)
     }
 
-    /// No node of `host`'s light tree changed since `version`: its shadow
+    /// No node of `host`'s light tree changed since `memo`: its shadow
     /// tree's slot assignments are as they were.
-    fn light_tree_clean(&self, host: NodeId, version: u64) -> bool {
+    fn light_tree_clean(&self, host: NodeId, memo: &LayoutMemo) -> bool {
+        if self.doc.subtree_generation(host) <= memo.generation {
+            return true;
+        }
         if let Some(&clean) = self.light_clean.borrow().get(&host) {
             return clean;
         }
-        let mut clean = true;
-        let mut pending = vec![host];
-        while let Some(id) = pending.pop() {
-            if self.doc.touched(id) > version {
-                clean = false;
-                break;
+        let mut clean = self.doc.touched(host) <= memo.version;
+        if clean {
+            let mut pending: Vec<NodeId> = self
+                .doc
+                .children(host)
+                .filter(|&c| self.doc.subtree_generation(c) > memo.generation)
+                .collect();
+            while let Some(id) = pending.pop() {
+                if self.doc.touched(id) > memo.version {
+                    clean = false;
+                    break;
+                }
+                pending.extend(
+                    self.doc
+                        .children(id)
+                        .filter(|&c| self.doc.subtree_generation(c) > memo.generation),
+                );
             }
-            pending.extend(self.doc.children(id));
         }
         self.light_clean.borrow_mut().insert(host, clean);
         clean
@@ -1935,7 +2044,7 @@ impl<'a> Layout<'a> {
             return false;
         }
         if let Some(root) = self.doc.shadow_root(id)
-            && (self.doc.touched(root) > memo.version || !self.light_tree_clean(id, memo.version))
+            && (self.doc.touched(root) > memo.version || !self.light_tree_clean(id, memo))
         {
             return false;
         }
@@ -1977,10 +2086,11 @@ impl<'a> Layout<'a> {
         // The cascade left the subtree out: no node in it changed and every
         // style object is the prior one, which this memo's layout used (both
         // were kept by the same layout). Counters depend on earlier elements
-        // and canvases change without their node, so those documents walk.
+        // and canvases change without their node, so only subtrees containing
+        // a `<canvas>` (or documents with changed counters) need to walk.
         if self.styled.is_unchanged(self.doc, root)
             && self.counters_unchanged
-            && !self.doc.has_canvas_elements()
+            && !self.canvas_ancestors.contains(&root)
         {
             return true;
         }
@@ -2027,8 +2137,8 @@ impl<'a> Layout<'a> {
     // The cache keys hash a `Document` by address, not through its cells.
     #[allow(clippy::mutable_key_type)]
     fn take_memo(&mut self) -> LayoutMemo {
-        let blocks = std::mem::take(&mut self.block_cache);
-        let flex = std::mem::take(&mut self.flex_item_cache);
+        let blocks_raw = std::mem::take(&mut self.block_cache);
+        let flex_raw = std::mem::take(&mut self.flex_item_cache);
         let styles = if let Some(table) = &self.styled.table {
             MemoStyles::Table(table.clone())
         } else {
@@ -2043,58 +2153,160 @@ impl<'a> Layout<'a> {
             );
             MemoStyles::Map(map)
         };
+        let new_blocks: Vec<(MemoKey, std::sync::Arc<MemoBlock>)> = blocks_raw
+            .into_iter()
+            .filter(|(_, entry)| entry.escaped.deferred.is_empty())
+            .map(|(key, entry)| {
+                (
+                    self.block_memo_key(&key),
+                    std::sync::Arc::new(MemoBlock {
+                        items: entry.items.clone(),
+                        out: entry.out,
+                        x: entry.x,
+                        y: entry.y,
+                        order: entry.order,
+                        anchor: entry.anchor,
+                        order_delta: entry.order_delta,
+                        anchor_delta: entry.anchor_delta,
+                        chunks: entry
+                            .escaped
+                            .chunks
+                            .iter()
+                            .map(|c| (c.z, c.order, c.cb_order, c.items.as_slice().into()))
+                            .collect(),
+                    }),
+                )
+            })
+            .collect();
+        let new_flex: Vec<(MemoKey, std::sync::Arc<MemoFlex>)> = flex_raw
+            .into_iter()
+            .map(|(key, entry)| {
+                (
+                    self.flex_memo_key(&key),
+                    std::sync::Arc::new(MemoFlex {
+                        items: entry.items.clone(),
+                        height: entry.height,
+                        baseline: entry.baseline,
+                        order_delta: entry.order_delta,
+                        anchor_delta: entry.anchor_delta,
+                        anchor: entry.anchor,
+                        order: entry.order,
+                        chunks: entry
+                            .chunks
+                            .iter()
+                            .map(|c| (c.z, c.order, c.cb_order, c.items.as_slice().into()))
+                            .collect(),
+                    }),
+                )
+            })
+            .collect();
+        let recalled_roots = self.recalled_roots.take();
+        let mut images = self.image_list.borrow().images.clone();
+        let prev_last_compacted = self
+            .memo
+            .as_ref()
+            .map_or(images.len(), |m| m.last_compacted_images);
+        let (epoch, recalled_history, blocks, flex, last_compacted_images) =
+            if let Some(prior) = self.memo.as_ref()
+                && !recalled_roots.is_empty()
+            {
+                let new_epoch = prior.epoch + 1;
+                let mut history = prior.recalled_history.clone();
+                history.push(std::sync::Arc::new(recalled_roots));
+                let mut blocks_delta = prior.blocks.delta.clone();
+                blocks_delta.reserve(new_blocks.len());
+                for (k, v) in new_blocks {
+                    blocks_delta.insert(k, (new_epoch, v));
+                }
+                let mut flex_delta = prior.flex.delta.clone();
+                flex_delta.reserve(new_flex.len());
+                for (k, v) in new_flex {
+                    flex_delta.insert(k, (new_epoch, v));
+                }
+                let max_entries = (self.doc.len() * 4).max(1024);
+                let need_image_compact =
+                    images.len() > prev_last_compacted.saturating_mul(2).max(16);
+                let need_store_compact = need_image_compact
+                    || history.len() >= MAX_MEMO_HISTORY
+                    || (blocks_delta.len() > 512
+                        && blocks_delta.len() * 4 > prior.blocks.base.len())
+                    || (flex_delta.len() > 512 && flex_delta.len() * 4 > prior.flex.base.len())
+                    || (prior.blocks.base.len() + blocks_delta.len() > max_entries)
+                    || (prior.flex.base.len() + flex_delta.len() > max_entries);
+                if need_store_compact {
+                    let mut cache = aero_style::FxHashMap::default();
+                    let mut compact_blocks = compact_memo_store(
+                        self.doc,
+                        &prior.blocks.base,
+                        &blocks_delta,
+                        &history,
+                        &mut cache,
+                    );
+                    let mut compact_flex = compact_memo_store(
+                        self.doc,
+                        &prior.flex.base,
+                        &flex_delta,
+                        &history,
+                        &mut cache,
+                    );
+                    let last_compacted = if need_image_compact {
+                        compact_memo_images(&mut images, &mut compact_blocks, &mut compact_flex);
+                        images.len()
+                    } else {
+                        prev_last_compacted
+                    };
+                    (
+                        0,
+                        Vec::new(),
+                        MemoStore::from_base(compact_blocks),
+                        MemoStore::from_base(compact_flex),
+                        last_compacted,
+                    )
+                } else {
+                    (
+                        new_epoch,
+                        history,
+                        MemoStore {
+                            base: std::sync::Arc::clone(&prior.blocks.base),
+                            delta: blocks_delta,
+                        },
+                        MemoStore {
+                            base: std::sync::Arc::clone(&prior.flex.base),
+                            delta: flex_delta,
+                        },
+                        prev_last_compacted,
+                    )
+                }
+            } else {
+                let mut blocks_map: aero_style::FxHashMap<MemoKey, std::sync::Arc<MemoBlock>> =
+                    new_blocks.into_iter().collect();
+                let mut flex_map: aero_style::FxHashMap<MemoKey, std::sync::Arc<MemoFlex>> =
+                    new_flex.into_iter().collect();
+                if self.memo.is_some() && images.len() > 16 {
+                    compact_memo_images(&mut images, &mut blocks_map, &mut flex_map);
+                }
+                let last_compacted = images.len();
+                (
+                    0,
+                    Vec::new(),
+                    MemoStore::from_base(blocks_map),
+                    MemoStore::from_base(flex_map),
+                    last_compacted,
+                )
+            };
         LayoutMemo {
             version: self.doc.version(),
+            generation: self.styled.generation,
             styles,
             counters: std::sync::Arc::clone(&self.counter_texts),
-            blocks: blocks
-                .into_iter()
-                .filter(|(_, entry)| entry.escaped.deferred.is_empty())
-                .map(|(key, entry)| {
-                    (
-                        self.block_memo_key(&key),
-                        MemoBlock {
-                            items: entry.items.clone(),
-                            out: entry.out,
-                            x: entry.x,
-                            y: entry.y,
-                            order: entry.order,
-                            anchor: entry.anchor,
-                            order_delta: entry.order_delta,
-                            anchor_delta: entry.anchor_delta,
-                            chunks: entry
-                                .escaped
-                                .chunks
-                                .iter()
-                                .map(|c| (c.z, c.order, c.cb_order, c.items.as_slice().into()))
-                                .collect(),
-                        },
-                    )
-                })
-                .collect(),
-            flex: flex
-                .into_iter()
-                .map(|(key, entry)| {
-                    (
-                        self.flex_memo_key(&key),
-                        MemoFlex {
-                            items: entry.items.clone(),
-                            height: entry.height,
-                            baseline: entry.baseline,
-                            order_delta: entry.order_delta,
-                            anchor_delta: entry.anchor_delta,
-                            anchor: entry.anchor,
-                            order: entry.order,
-                            chunks: entry
-                                .chunks
-                                .iter()
-                                .map(|c| (c.z, c.order, c.cb_order, c.items.as_slice().into()))
-                                .collect(),
-                        },
-                    )
-                })
-                .collect(),
-            images: self.image_list.borrow().clone(),
+            epoch,
+            recalled_history,
+            blocks,
+            flex,
+            images,
+            last_compacted_images,
+            canvas_nodes: std::sync::Arc::clone(&self.canvas_nodes),
+            canvas_ancestors: std::sync::Arc::clone(&self.canvas_ancestors),
         }
     }
 
@@ -2353,7 +2565,7 @@ impl<'a> Layout<'a> {
                     height: image_height,
                 };
                 let rect = object_fit_rect(s, content, image.width() as f32, image.height() as f32);
-                self.image_list.borrow_mut().push(image);
+                let image_idx = self.image_list.borrow_mut().push(image);
                 let clip = rect.width > content.width + 0.01 || rect.height > content.height + 0.01;
                 if clip {
                     self.items.push(DisplayItem::PushClip {
@@ -2363,7 +2575,7 @@ impl<'a> Layout<'a> {
                 }
                 self.items.push(DisplayItem::Image {
                     rect,
-                    image: self.image_list.borrow().len() - 1,
+                    image: image_idx,
                 });
                 if clip {
                     self.items.push(DisplayItem::PopClip);
@@ -3536,8 +3748,7 @@ impl<'a> Layout<'a> {
             } else {
                 content_x - w - gap
             };
-            let mut list = self.image_list.borrow_mut();
-            list.push(image.clone());
+            let image_idx = self.image_list.borrow_mut().push(image.clone());
             return Some(DisplayItem::Image {
                 rect: Rect {
                     x,
@@ -3545,7 +3756,7 @@ impl<'a> Layout<'a> {
                     width: w,
                     height: h,
                 },
-                image: list.len() - 1,
+                image: image_idx,
             });
         }
         let text = self.marker_text(e, s)?;
@@ -4446,13 +4657,68 @@ fn group_boxes(boxes: &mut super::geometry::BoxCollector, items: &[DisplayItem],
 
 /// The paint items of a layout kept for the next one (see
 /// `layout_document_memo`): its groups expanded, anchors and box fragments
-/// dropped.
-#[cfg_attr(not(feature = "script"), allow(dead_code))]
+/// dropped, without allocating a throwaway `BoxCollector`.
+#[cfg(test)]
 pub(crate) fn flatten_kept_items(items: &[DisplayItem]) -> Vec<DisplayItem> {
-    let mut boxes = super::geometry::BoxCollector::new();
     let mut out = Vec::with_capacity(items.len());
-    finish_group(&mut out, &mut boxes, items, 0., 0., 0);
+    flatten_group_paint(&mut out, items, 0., 0., 0, None);
     out
+}
+
+/// Like `flatten_kept_items`, resolving text-node hit regions to their owning
+/// element in the same pass.
+#[cfg(feature = "script")]
+pub(crate) fn flatten_kept_items_for_paint(
+    doc: &Document,
+    items: &[DisplayItem],
+) -> Vec<DisplayItem> {
+    let mut out = Vec::with_capacity(items.len());
+    flatten_group_paint(&mut out, items, 0., 0., 0, Some(doc));
+    out
+}
+
+fn flatten_group_paint(
+    out: &mut Vec<DisplayItem>,
+    items: &[DisplayItem],
+    dx: f32,
+    dy: f32,
+    images: usize,
+    doc: Option<&Document>,
+) {
+    for item in items {
+        match item {
+            DisplayItem::Group {
+                items,
+                dx: gx,
+                dy: gy,
+                image_shift,
+                ..
+            } => flatten_group_paint(out, items, dx + gx, dy + gy, images + image_shift, doc),
+            DisplayItem::Anchor { .. } | DisplayItem::BoxFragment { .. } => {}
+            item => {
+                let mut item = item.clone();
+                if dx != 0. || dy != 0. {
+                    translate(&mut item, dx, dy);
+                }
+                match &mut item {
+                    DisplayItem::Image { image, .. }
+                    | DisplayItem::MaskedColor { image, .. }
+                    | DisplayItem::BackgroundImage { image, .. }
+                        if images != 0 =>
+                    {
+                        *image += images;
+                    }
+                    DisplayItem::HitRegion { node, .. } => {
+                        if let Some(doc) = doc {
+                            *node = super::resolve_hit_node(doc, *node);
+                        }
+                    }
+                    _ => {}
+                }
+                out.push(item);
+            }
+        }
+    }
 }
 
 /// The final items of a kept group: translated by its offset (and those of
@@ -4734,7 +5000,7 @@ fn box_decorations(
     s: &ComputedStyle,
     background: bool,
     images: &super::ImageCache,
-    image_list: &mut Vec<std::sync::Arc<super::images::ImageData>>,
+    image_list: &mut ImageTable,
 ) {
     let radii = corner_radii(s, b);
     let rounded = radii.iter().any(|&(h, v)| h > 0. && v > 0.);
@@ -4755,10 +5021,10 @@ fn box_decorations(
         if let (true, Some(mask)) = (background && s.background_color.a > 0, mask) {
             let (iw, ih) = (mask.width() as f32, mask.height() as f32);
             let (tile, origin) = layer_tile(s.mask_size, s.mask_position, area, iw, ih);
-            image_list.push(mask.clone());
+            let image = image_list.push(mask.clone());
             out.push(DisplayItem::MaskedColor {
                 rect: b,
-                image: image_list.len() - 1,
+                image,
                 origin,
                 tile,
                 repeat: s.mask_repeat,
@@ -4859,11 +5125,11 @@ fn box_decorations(
                             decoded.width() as f32,
                             decoded.height() as f32,
                         );
-                        image_list.push(decoded.clone());
+                        let image = image_list.push(decoded.clone());
                         out.push(DisplayItem::BackgroundImage {
                             rect: b,
                             radii,
-                            image: image_list.len() - 1,
+                            image,
                             origin,
                             tile,
                             repeat: s.background_repeat,
@@ -6752,6 +7018,11 @@ pub(crate) fn layout_document_memo<'a>(
         let unchanged = memo.as_ref().is_some_and(|m| *computed == *m.counters);
         (computed, unchanged)
     };
+    let image_list = std::rc::Rc::new(std::cell::RefCell::new(match memo.as_ref() {
+        Some(m) if !m.images.is_empty() => ImageTable::from_memo(&m.images),
+        _ => ImageTable::default(),
+    }));
+    let (canvas_nodes, canvas_ancestors) = compute_canvas_sets(document, memo.as_deref());
     let mut layout = Layout {
         doc: document,
         styled,
@@ -6767,7 +7038,7 @@ pub(crate) fn layout_document_memo<'a>(
         intrinsic_cache: Default::default(),
         empty_cache: Default::default(),
         top_margin_cache: Default::default(),
-        image_list: Default::default(),
+        image_list,
         next_anchor: 0,
         link: None,
         counter_texts,
@@ -6781,7 +7052,10 @@ pub(crate) fn layout_document_memo<'a>(
         skip_block_cache: false,
         item_z_index: false,
         memo,
-        memo_images: Default::default(),
+        recalled_roots: Default::default(),
+        covered_cache: Default::default(),
+        canvas_nodes,
+        canvas_ancestors,
         clean: Default::default(),
         light_clean: Default::default(),
     };
@@ -6925,12 +7199,372 @@ pub(crate) fn layout_document_memo<'a>(
             boxes,
             content_height,
             width,
-            images: layout.image_list.take(),
+            images: layout.image_list.take().images,
         },
         None,
         kept,
         measured,
     ))
+}
+
+/// Bitmask of incremental frames in `history` covering `id` (bit `k` is set iff
+/// `id` or an inclusive flat-tree ancestor of `id` was cleanly recalled on frame `k + 1`).
+fn covered_mask_in(
+    doc: &Document,
+    history: &[std::sync::Arc<aero_style::FxHashSet<NodeId>>],
+    cache: &mut aero_style::FxHashMap<NodeId, u8>,
+    id: NodeId,
+) -> u8 {
+    if history.is_empty() {
+        return 0;
+    }
+    if let Some(&mask) = cache.get(&id) {
+        return mask;
+    }
+    let flat = doc.has_shadow_trees();
+    let mut chain = Vec::new();
+    let mut cur = Some(id);
+    let mut parent_mask = 0u8;
+    while let Some(node) = cur {
+        if let Some(&cached) = cache.get(&node) {
+            parent_mask = cached;
+            break;
+        }
+        chain.push(node);
+        cur = if flat {
+            doc.flat_parent(node)
+        } else {
+            doc.get(node).and_then(|n| n.parent)
+        };
+    }
+    let mut mask = parent_mask;
+    for node in chain.into_iter().rev() {
+        for (bit, set) in history.iter().enumerate() {
+            if set.contains(&node) {
+                mask |= 1u8 << bit;
+            }
+        }
+        cache.insert(node, mask);
+    }
+    mask
+}
+
+/// True iff an entry for `id` written at `entry_epoch` remained inside cleanly
+/// recalled subtrees across every subsequent frame in `history`.
+fn is_entry_valid_at(
+    doc: &Document,
+    history: &[std::sync::Arc<aero_style::FxHashSet<NodeId>>],
+    cache: &mut aero_style::FxHashMap<NodeId, u8>,
+    id: NodeId,
+    entry_epoch: u32,
+) -> bool {
+    let epoch = history.len() as u32;
+    if entry_epoch >= epoch {
+        return true;
+    }
+    let required = ((1u16 << epoch) - (1u16 << entry_epoch)) as u8;
+    let mask = covered_mask_in(doc, history, cache, id);
+    (mask & required) == required
+}
+
+fn compact_memo_store<T>(
+    doc: &Document,
+    base: &aero_style::FxHashMap<MemoKey, std::sync::Arc<T>>,
+    delta: &aero_style::FxHashMap<MemoKey, (u32, std::sync::Arc<T>)>,
+    history: &[std::sync::Arc<aero_style::FxHashSet<NodeId>>],
+    cache: &mut aero_style::FxHashMap<NodeId, u8>,
+) -> aero_style::FxHashMap<MemoKey, std::sync::Arc<T>> {
+    let mut out = aero_style::FxHashMap::default();
+    out.reserve(base.len().min(doc.len() * 2) + delta.len());
+    for (key, (entry_epoch, val)) in delta {
+        if doc.in_document(key.id)
+            && is_entry_valid_at(doc, history, cache, key.id, *entry_epoch)
+        {
+            out.insert(*key, std::sync::Arc::clone(val));
+        }
+    }
+    for (key, val) in base {
+        if !delta.contains_key(key)
+            && doc.in_document(key.id)
+            && is_entry_valid_at(doc, history, cache, key.id, 0)
+        {
+            out.insert(*key, std::sync::Arc::clone(val));
+        }
+    }
+    out
+}
+
+fn mark_used_images(
+    items: &std::sync::Arc<[DisplayItem]>,
+    shift: usize,
+    used: &mut [bool],
+    visited: &mut aero_style::FxHashSet<(usize, usize)>,
+) {
+    if items.is_empty() || !visited.insert((std::sync::Arc::as_ptr(items) as *const DisplayItem as usize, shift)) {
+        return;
+    }
+    for item in items.iter() {
+        match item {
+            DisplayItem::Image { image, .. }
+            | DisplayItem::MaskedColor { image, .. }
+            | DisplayItem::BackgroundImage { image, .. } => {
+                if let Some(slot) = used.get_mut(*image + shift) {
+                    *slot = true;
+                }
+            }
+            DisplayItem::Group {
+                items: inner,
+                image_shift,
+                ..
+            } => mark_used_images(inner, shift + *image_shift, used, visited),
+            _ => {}
+        }
+    }
+}
+
+fn remap_image_slice(
+    items: &std::sync::Arc<[DisplayItem]>,
+    shift: usize,
+    remap: &[Option<usize>],
+    cache: &mut aero_style::FxHashMap<(usize, usize), std::sync::Arc<[DisplayItem]>>,
+) -> std::sync::Arc<[DisplayItem]> {
+    if items.is_empty() {
+        return std::sync::Arc::clone(items);
+    }
+    let key = (std::sync::Arc::as_ptr(items) as *const DisplayItem as usize, shift);
+    if let Some(cached) = cache.get(&key) {
+        return std::sync::Arc::clone(cached);
+    }
+    let mut changed = false;
+    let mut out: Option<Vec<DisplayItem>> = None;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            DisplayItem::Image { image, .. }
+            | DisplayItem::MaskedColor { image, .. }
+            | DisplayItem::BackgroundImage { image, .. } => {
+                let target = remap[*image + shift].expect("used image remapped");
+                if target != *image {
+                    let vec = out.get_or_insert_with(|| items[..i].to_vec());
+                    let mut cloned = item.clone();
+                    match &mut cloned {
+                        DisplayItem::Image { image, .. }
+                        | DisplayItem::MaskedColor { image, .. }
+                        | DisplayItem::BackgroundImage { image, .. } => *image = target,
+                        _ => unreachable!(),
+                    }
+                    vec.push(cloned);
+                    changed = true;
+                } else if let Some(vec) = out.as_mut() {
+                    vec.push(item.clone());
+                }
+            }
+            DisplayItem::Group {
+                items: inner,
+                dx,
+                dy,
+                anchor_shift,
+                image_shift,
+                open_sticky,
+            } => {
+                let next_inner = remap_image_slice(inner, shift + *image_shift, remap, cache);
+                if *image_shift != 0 || !std::sync::Arc::ptr_eq(&next_inner, inner) {
+                    let vec = out.get_or_insert_with(|| items[..i].to_vec());
+                    vec.push(DisplayItem::Group {
+                        items: next_inner,
+                        dx: *dx,
+                        dy: *dy,
+                        anchor_shift: *anchor_shift,
+                        image_shift: 0,
+                        open_sticky: *open_sticky,
+                    });
+                    changed = true;
+                } else if let Some(vec) = out.as_mut() {
+                    vec.push(item.clone());
+                }
+            }
+            _ => {
+                if let Some(vec) = out.as_mut() {
+                    vec.push(item.clone());
+                }
+            }
+        }
+    }
+    let result = if changed {
+        std::sync::Arc::from(out.expect("out populated when changed"))
+    } else {
+        std::sync::Arc::clone(items)
+    };
+    cache.insert(key, std::sync::Arc::clone(&result));
+    result
+}
+
+/// Drops unreferenced images from `images` and remaps any `DisplayItem` image
+/// indices inside `blocks` and `flex` so `LayoutMemo::images` stays bounded.
+fn compact_memo_images(
+    images: &mut Vec<std::sync::Arc<super::images::ImageData>>,
+    blocks: &mut aero_style::FxHashMap<MemoKey, std::sync::Arc<MemoBlock>>,
+    flex: &mut aero_style::FxHashMap<MemoKey, std::sync::Arc<MemoFlex>>,
+) {
+    if images.is_empty() {
+        return;
+    }
+    let mut used = vec![false; images.len()];
+    let mut visited = aero_style::FxHashSet::default();
+    for entry in blocks.values() {
+        mark_used_images(&entry.items, 0, &mut used, &mut visited);
+        for (_, _, _, items) in &entry.chunks {
+            mark_used_images(items, 0, &mut used, &mut visited);
+        }
+    }
+    for entry in flex.values() {
+        mark_used_images(&entry.items, 0, &mut used, &mut visited);
+        for (_, _, _, items) in &entry.chunks {
+            mark_used_images(items, 0, &mut used, &mut visited);
+        }
+    }
+    let mut new_images: Vec<std::sync::Arc<super::images::ImageData>> = Vec::new();
+    let mut by_ptr: aero_style::FxHashMap<usize, usize> = Default::default();
+    let mut remap: Vec<Option<usize>> = vec![None; images.len()];
+    for (old_idx, img) in images.iter().enumerate() {
+        if !used[old_idx] {
+            continue;
+        }
+        let ptr = std::sync::Arc::as_ptr(img) as usize;
+        let new_idx = *by_ptr.entry(ptr).or_insert_with(|| {
+            let idx = new_images.len();
+            new_images.push(std::sync::Arc::clone(img));
+            idx
+        });
+        remap[old_idx] = Some(new_idx);
+    }
+    if new_images.len() == images.len()
+        && remap
+            .iter()
+            .enumerate()
+            .all(|(i, mapped)| *mapped == Some(i))
+    {
+        return;
+    }
+    let mut remap_cache = aero_style::FxHashMap::default();
+    for entry in blocks.values_mut() {
+        let items = remap_image_slice(&entry.items, 0, &remap, &mut remap_cache);
+        let mut changed = !std::sync::Arc::ptr_eq(&items, &entry.items);
+        let mut chunks_out: Option<Vec<MemoChunk>> = None;
+        for (i, (z, order, cb_order, chunk_items)) in entry.chunks.iter().enumerate() {
+            let next = remap_image_slice(chunk_items, 0, &remap, &mut remap_cache);
+            if !std::sync::Arc::ptr_eq(&next, chunk_items) {
+                let vec = chunks_out.get_or_insert_with(|| entry.chunks[..i].to_vec());
+                vec.push((*z, *order, *cb_order, next));
+                changed = true;
+            } else if let Some(vec) = chunks_out.as_mut() {
+                vec.push((*z, *order, *cb_order, std::sync::Arc::clone(chunk_items)));
+            }
+        }
+        if changed {
+            *entry = std::sync::Arc::new(MemoBlock {
+                items,
+                out: entry.out,
+                x: entry.x,
+                y: entry.y,
+                order: entry.order,
+                anchor: entry.anchor,
+                order_delta: entry.order_delta,
+                anchor_delta: entry.anchor_delta,
+                chunks: chunks_out.unwrap_or_else(|| entry.chunks.clone()),
+            });
+        }
+    }
+    for entry in flex.values_mut() {
+        let items = remap_image_slice(&entry.items, 0, &remap, &mut remap_cache);
+        let mut changed = !std::sync::Arc::ptr_eq(&items, &entry.items);
+        let mut chunks_out: Option<Vec<MemoChunk>> = None;
+        for (i, (z, order, cb_order, chunk_items)) in entry.chunks.iter().enumerate() {
+            let next = remap_image_slice(chunk_items, 0, &remap, &mut remap_cache);
+            if !std::sync::Arc::ptr_eq(&next, chunk_items) {
+                let vec = chunks_out.get_or_insert_with(|| entry.chunks[..i].to_vec());
+                vec.push((*z, *order, *cb_order, next));
+                changed = true;
+            } else if let Some(vec) = chunks_out.as_mut() {
+                vec.push((*z, *order, *cb_order, std::sync::Arc::clone(chunk_items)));
+            }
+        }
+        if changed {
+            *entry = std::sync::Arc::new(MemoFlex {
+                items,
+                height: entry.height,
+                baseline: entry.baseline,
+                order_delta: entry.order_delta,
+                anchor_delta: entry.anchor_delta,
+                anchor: entry.anchor,
+                order: entry.order,
+                chunks: chunks_out.unwrap_or_else(|| entry.chunks.clone()),
+            });
+        }
+    }
+    *images = new_images;
+}
+
+/// Computes the connected `<canvas>` elements and their inclusive flat-tree and
+/// DOM ancestors so `subtree_clean` only falls back to walking subtrees that
+/// actually contain a `<canvas>`.
+fn compute_canvas_sets(
+    doc: &Document,
+    memo: Option<&LayoutMemo>,
+) -> (
+    std::sync::Arc<aero_style::FxHashSet<NodeId>>,
+    std::sync::Arc<aero_style::FxHashSet<NodeId>>,
+) {
+    if !doc.has_canvas_elements() {
+        let empty = std::sync::Arc::new(aero_style::FxHashSet::default());
+        return (std::sync::Arc::clone(&empty), empty);
+    }
+    if let Some(m) = memo
+        && doc.version() == m.version
+    {
+        return (
+            std::sync::Arc::clone(&m.canvas_nodes),
+            std::sync::Arc::clone(&m.canvas_ancestors),
+        );
+    }
+    let mut nodes = memo.map(|m| (*m.canvas_nodes).clone()).unwrap_or_default();
+    nodes.retain(|&id| doc.in_document(id));
+    let mut stack = vec![doc.root];
+    while let Some(id) = stack.pop() {
+        if let Some(e) = DomElement::new(doc, id) {
+            if e.local_name() == "canvas" {
+                nodes.insert(id);
+            }
+            if let Some(m) = memo
+                && doc.subtree_generation(id) <= m.generation
+                && m.styles.get(id, None).is_some()
+            {
+                continue;
+            }
+            if let Some(shadow) = doc.shadow_root(id) {
+                stack.push(shadow);
+            }
+        }
+        stack.extend(doc.children(id));
+    }
+    let mut ancestors = aero_style::FxHashSet::default();
+    let flat = doc.has_shadow_trees();
+    for &id in &nodes {
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            if !ancestors.insert(n) {
+                break;
+            }
+            cur = doc.shadow_including_parent(n);
+        }
+        if flat {
+            let mut cur = Some(id);
+            while let Some(n) = cur {
+                ancestors.insert(n);
+                cur = doc.flat_parent(n);
+            }
+        }
+    }
+    (std::sync::Arc::new(nodes), std::sync::Arc::new(ancestors))
 }
 
 /// A line of preserved white space as inline layout lays it out: without a
@@ -7802,5 +8436,62 @@ mod cache_tests {
             texts.iter().any(|t| t.contains("4.6%")),
             "expected '4.6%' to stay together in RTL, got {texts:?}"
         );
+    }
+
+    #[test]
+    fn layout_memo_persists_descendants_across_sections_and_scopes_canvas() {
+        let mut html = String::from(
+            r#"<!doctype html><style>
+                body { margin: 0; font: 12px sans-serif }
+                .sec { padding: 4px }
+                .item { padding: 2px; border: 1px solid #ccc }
+                .hot { color: red }
+            </style><section class=sec id=sec_a>"#,
+        );
+        for i in 0..20 {
+            html.push_str(&format!("<div class=item id=a{i}>item a{i}</div>"));
+        }
+        html.push_str("</section><section class=sec id=sec_b>");
+        for i in 0..20 {
+            html.push_str(&format!("<div class=item id=b{i}>item b{i}</div>"));
+        }
+        html.push_str("</section><section class=sec id=sec_c><canvas width=40 height=20></canvas></section>");
+
+        let mut document = crate::parser::parse(html.as_bytes()).unwrap();
+        let fresh = |document: &Document| {
+            let list = layout_viewport(document, 400, 300).unwrap();
+            (
+                serde_json::to_string(&list.items).unwrap(),
+                list.boxes
+                    .iter()
+                    .map(|b| format!("{:?}", b.metrics))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+
+        // Frame 1: initial layout populates memo for sec_a, a0..a19, sec_b, b0..b19.
+        let (items, boxes, recalls, memo1) = memo_layout(&document, None);
+        assert_eq!(recalls, 0);
+        assert_eq!((items, boxes), fresh(&document));
+
+        // Frame 2: mutate a0 inside sec_a. sec_b hits memo as a whole, while
+        // sec_c contains a <canvas> and still does not prevent sec_b/a1..a19 from recalling.
+        let a0 = document.get_element_by_id("a0").unwrap();
+        document.set_attribute(a0, "class", "item hot").unwrap();
+        let (items, boxes, recalls, memo2) = memo_layout(&document, Some(memo1));
+        assert!(recalls >= 19, "expected sec_b and a1..a19 to recall, got {recalls}");
+        assert_eq!((items, boxes), fresh(&document));
+
+        // Frame 3: move edit to b0 inside sec_b. Because memo2 carried forward
+        // b1..b19 from memo1 when sec_b was recalled on Frame 2, b1..b19 MUST hit!
+        let b0 = document.get_element_by_id("b0").unwrap();
+        document.set_attribute(b0, "class", "item hot").unwrap();
+        let (items, boxes, recalls, _memo3) = memo_layout(&document, Some(memo2));
+        assert!(
+            recalls >= 19,
+            "expected sec_a and carried-forward b1..b19 to recall, got {recalls}"
+        );
+        assert_eq!((items, boxes), fresh(&document));
     }
 }

@@ -1070,6 +1070,7 @@ impl<'a> Snapshot<'a> {
     /// used), the subtree of an element that will keep its style and whose
     /// descendants did not change since the prior cascade is left out: its
     /// descendants keep their styles too (see `fill_skipped`).
+    #[allow(clippy::too_many_arguments)]
     fn new(
         root: DomElement<'a>,
         scopes: &ShadowScopes,
@@ -1080,6 +1081,7 @@ impl<'a> Snapshot<'a> {
         interaction_sibling_compounds: &[(aero_style::selector::Selector, u16)],
         quirks: bool,
         dirty_scopes: &aero_style::FxHashSet<u32>,
+        device_resized: bool,
     ) -> Self {
         let match_cx = aero_style::selector::MatchContext {
             quirks,
@@ -1120,6 +1122,21 @@ impl<'a> Snapshot<'a> {
             Default::default()
         };
         let skip = prior.filter(|_| skip);
+        let mut viewport_ancestors = aero_style::FxHashSet::default();
+        if device_resized
+            && let Some(prior) = skip
+            && !prior.viewport_unit_nodes.is_empty()
+        {
+            for &id in prior.viewport_unit_nodes.iter() {
+                let mut next = doc.shadow_including_parent(id);
+                while let Some(anc) = next {
+                    if !viewport_ancestors.insert(anc) {
+                        break;
+                    }
+                    next = doc.shadow_including_parent(anc);
+                }
+            }
+        }
         let cap = if skip.is_none() {
             prior.map_or(256, |p| p.styles.base_len())
         } else {
@@ -1288,9 +1305,15 @@ impl<'a> Snapshot<'a> {
                         || old_active.contains(&e.id)
                         || focus_within.contains(&e.id)
                         || old_focus_within.contains(&e.id));
+                let in_viewport_chain = device_resized
+                    && skip.is_some_and(|prior| {
+                        prior.viewport_unit_nodes.contains(&e.id)
+                            || viewport_ancestors.contains(&e.id)
+                    });
                 let leave_out = kept
                     && may_leave_out
                     && !in_interaction_chain
+                    && !in_viewport_chain
                     && skip.is_some_and(|prior| doc.subtree_generation(e.id) <= prior.generation);
                 if leave_out {
                     snap.skipped.push(index);
@@ -1609,13 +1632,14 @@ fn style_snapshot<'a>(
 
 /// A cascade's styles, the style table (for O(1) lookup & O(dirty) reuse),
 /// whether any styled element uses CSS counters, `:has()` predicate cache
-/// updates, and the skipped subtree roots.
+/// updates, the skipped subtree roots, and elements whose style uses viewport units.
 type Restyled<'a> = (
     StyleTree<DomElement<'a>>,
     Option<StyleTable>,
     bool,
     Vec<((NodeId, u32), bool)>,
     Unchanged,
+    Arc<aero_style::FxHashSet<NodeId>>,
 );
 
 /// An element's computed styles from an earlier cascade, with the style it
@@ -1844,6 +1868,13 @@ pub(crate) struct StylePrior {
     styles: StyleTable,
     /// True if any element or pseudo-element in `styles` uses CSS counters.
     uses_counters: bool,
+    /// Elements whose computed style or pseudo-element style uses viewport units
+    /// (`vw`/`vh`/`vmin`/`vmax`).
+    viewport_unit_nodes: Arc<aero_style::FxHashSet<NodeId>>,
+    /// Cached `@font-face` rules from author sheets.
+    font_faces: Arc<Vec<aero_style::stylesheet::FontFaceRule>>,
+    /// Whether any active sheet contains `@container` rules.
+    has_container_rules: bool,
     /// Cached `:has(...)` predicate truth values per `(anchor_node, anchor_idx)`.
     has_cache: Arc<aero_style::FxHashMap<(NodeId, u32), bool>>,
     /// The query container sizes the styles were computed with, and the
@@ -1923,9 +1954,13 @@ impl StylePrior {
         base.resize_with(len, || None);
         let mut pseudos_by_idx: Vec<aero_style::Pseudos> = vec![Default::default(); len];
         let mut uses_counters = false;
+        let mut viewport_unit_nodes = aero_style::FxHashSet::default();
         for ((e, p), style) in &restyled.tree.pseudo_styles {
             if pseudo_uses_counters(style) {
                 uses_counters = true;
+            }
+            if style.uses_viewport_units {
+                viewport_unit_nodes.insert(e.id);
             }
             let slot = match p {
                 aero_style::PseudoElement::Before => 0,
@@ -1942,6 +1977,9 @@ impl StylePrior {
         for (e, style) in &restyled.tree.styles {
             if style_uses_counters(style) {
                 uses_counters = true;
+            }
+            if style.uses_viewport_units {
+                viewport_unit_nodes.insert(e.id);
             }
             let idx = e.id.arena_index();
             let parent_id = if flat {
@@ -1966,8 +2004,16 @@ impl StylePrior {
         }
         self.styles = StyleTable::from_base(base);
         self.uses_counters = uses_counters;
+        self.viewport_unit_nodes = Arc::new(viewport_unit_nodes);
         self.container_sizes = sizes.clone();
         self.measured = Some(sizes);
+    }
+
+    /// Whether any active stylesheet rule sets `cursor` on an interaction pseudo-class.
+    #[cfg(feature = "script")]
+    #[allow(dead_code)]
+    pub(crate) fn has_interaction_cursor_rules(&self) -> bool {
+        self.stylist.has_interaction_cursor_rules()
     }
 
     /// O(1) lookup of an element's (or `::before`/`::after`) computed style by arena index.
@@ -2005,7 +2051,6 @@ fn style_snapshot_reusing<'a>(
     // pass falls back to a full snapshot and cools down briefly so repeated
     // broad DOM mutations avoid double cascades.
     let skip = previous.is_none()
-        && !device_resized
         && (!stylist.uses_has() || stylist.has_anchors().is_some())
         && resized.is_empty()
         && added_filter.is_none()
@@ -2032,6 +2077,15 @@ fn style_snapshot_reusing<'a>(
     if skip && prior.is_some() && std::env::var_os("AERO_STYLE_TIMINGS").is_some() {
         eprintln!("style skip pass fell back");
     }
+    // If a viewport resize changed the root element (e.g. `html { font-size: 2vw }`),
+    // drop `prior` on the fallback pass so `rem` descendants recompute cleanly.
+    let fallback_prior = if device_resized
+        && prior.is_some_and(|p| p.viewport_unit_nodes.contains(&root.id))
+    {
+        None
+    } else {
+        prior
+    };
     let next_cooldown = 0;
     let styled = style_snapshot_pass(
         stylist,
@@ -2039,7 +2093,7 @@ fn style_snapshot_reusing<'a>(
         scopes,
         &container_size,
         previous,
-        prior,
+        fallback_prior,
         resized,
         dirty_scopes,
         added_filter,
@@ -2184,6 +2238,7 @@ fn style_snapshot_pass<'a>(
         interaction_sibling_compounds.as_deref().unwrap_or(&[]),
         stylist.quirks_mode,
         dirty_scopes,
+        device_resized,
     );
     let mut has_updates = Vec::new();
     if let Some(prior) = prior
@@ -2242,6 +2297,17 @@ fn style_snapshot_pass<'a>(
     } else {
         stylist.restyle_reusing(first, hints, sizes, previous.as_ref(), reuse)
     };
+    // If a viewport resize changed the root element's font-size (e.g. `html { font-size: 2vw }`),
+    // `rem` units anywhere in skipped subtrees may have changed; fall back to a full pass.
+    if skip
+        && device_resized
+        && let Some(prior) = prior
+        && let Some(kept_root) = prior.styles.get(root.id)
+        && let Some(new_root) = tree.styles.get(&first)
+        && new_root.font_size != kept_root.style.font_size
+    {
+        return None;
+    }
     // The left-out subtrees: verify only their roots kept their styles, and
     // record only those roots in `unchanged` (no O(N) descendant walk).
     let mut unchanged = Unchanged::default();
@@ -2261,6 +2327,8 @@ fn style_snapshot_pass<'a>(
         }
     }
     let mut uses_counters = prior.is_some_and(|p| !snap.skipped.is_empty() && p.uses_counters);
+    let mut viewport_unit_nodes: Arc<aero_style::FxHashSet<NodeId>> =
+        Arc::new(aero_style::FxHashSet::default());
     let need_table = keep || (prior.is_some() && !snap.skipped.is_empty());
     let table = need_table.then(|| {
         // By snapshot index first, so parents are found without hashing.
@@ -2286,8 +2354,19 @@ fn style_snapshot_pass<'a>(
         }
         if let Some(prior) = prior.filter(|_| !snap.skipped.is_empty()) {
             let mut updates = Vec::with_capacity(snap.nodes.len());
+            let mut vp_add = Vec::new();
+            let mut vp_remove = Vec::new();
             for (i, node) in snap.nodes.iter().enumerate() {
                 let Some(style) = styles[i] else { continue };
+                let node_pseudos = std::mem::take(&mut pseudos[i]);
+                let uses_vp = style.uses_viewport_units
+                    || node_pseudos.iter().flatten().any(|p| p.uses_viewport_units);
+                let was_vp = prior.viewport_unit_nodes.contains(&node.node);
+                if uses_vp && !was_vp {
+                    vp_add.push(node.node);
+                } else if !uses_vp && was_vp {
+                    vp_remove.push(node.node);
+                }
                 let parent = styles
                     .get(node.flat_parent as usize)
                     .copied()
@@ -2296,7 +2375,7 @@ fn style_snapshot_pass<'a>(
                 updates.push(PriorStyle {
                     node: node.node,
                     style: style.clone(),
-                    pseudos: std::mem::take(&mut pseudos[i]),
+                    pseudos: node_pseudos,
                     parent,
                     state: node.state,
                 });
@@ -2316,6 +2395,9 @@ fn style_snapshot_pass<'a>(
                     while let Some(id) = stack.pop() {
                         if DomElement::new(root.doc, id).is_some() {
                             removals.push(id);
+                            if prior.viewport_unit_nodes.contains(&id) {
+                                vp_remove.push(id);
+                            }
                         }
                         if let Some(shadow) = root.doc.shadow_root(id) {
                             let mut c = root.doc.node(shadow).first_child;
@@ -2333,6 +2415,26 @@ fn style_snapshot_pass<'a>(
                 }
                 None => force_compact = true,
             }
+            let need_vp_prune = force_compact
+                && prior
+                    .viewport_unit_nodes
+                    .iter()
+                    .any(|&id| !root.doc.in_document(id));
+            viewport_unit_nodes = if vp_add.is_empty() && vp_remove.is_empty() && !need_vp_prune {
+                Arc::clone(&prior.viewport_unit_nodes)
+            } else {
+                let mut set = (*prior.viewport_unit_nodes).clone();
+                if need_vp_prune {
+                    set.retain(|&id| root.doc.in_document(id));
+                }
+                for id in vp_remove {
+                    set.remove(&id);
+                }
+                for id in vp_add {
+                    set.insert(id);
+                }
+                Arc::new(set)
+            };
             prior
                 .styles
                 .with_updates(root.doc, updates, &removals, force_compact)
@@ -2345,8 +2447,15 @@ fn style_snapshot_pass<'a>(
                 .unwrap_or(0);
             let mut base: Vec<Option<PriorStyle>> = Vec::with_capacity(len);
             base.resize_with(len, || None);
+            let mut vp_set = aero_style::FxHashSet::default();
             for (i, node) in snap.nodes.iter().enumerate() {
                 let Some(style) = styles[i] else { continue };
+                let node_pseudos = std::mem::take(&mut pseudos[i]);
+                if style.uses_viewport_units
+                    || node_pseudos.iter().flatten().any(|p| p.uses_viewport_units)
+                {
+                    vp_set.insert(node.node);
+                }
                 let parent = styles
                     .get(node.flat_parent as usize)
                     .copied()
@@ -2355,11 +2464,12 @@ fn style_snapshot_pass<'a>(
                 base[node.node.arena_index()] = Some(PriorStyle {
                     node: node.node,
                     style: style.clone(),
-                    pseudos: std::mem::take(&mut pseudos[i]),
+                    pseudos: node_pseudos,
                     parent,
                     state: node.state,
                 });
             }
+            viewport_unit_nodes = Arc::new(vp_set);
             StyleTable::from_base(base)
         }
     });
@@ -2368,7 +2478,14 @@ fn style_snapshot_pass<'a>(
             || tree.pseudo_styles.values().any(|s| pseudo_uses_counters(s));
     }
     let out = snap.dom_tree(root.doc, tree);
-    Some((out, table, uses_counters, has_updates, unchanged))
+    Some((
+        out,
+        table,
+        uses_counters,
+        has_updates,
+        unchanged,
+        viewport_unit_nodes,
+    ))
 }
 
 /// A set of skipped unchanged subtree root elements by arena index.
@@ -2424,7 +2541,7 @@ pub struct StyledDocument<'a> {
     pub prior_generation: Option<u32>,
     pub sheet_diagnostics: Arc<Vec<String>>,
     /// `@font-face` rules from all author sheets, with absolute source URLs.
-    pub font_faces: Vec<aero_style::stylesheet::FontFaceRule>,
+    pub font_faces: Arc<Vec<aero_style::stylesheet::FontFaceRule>>,
     /// Kept for restyling once query containers have been measured.
     stylist: std::cell::RefCell<Stylist>,
     /// Some author rule depends on a `@container` query.
@@ -2828,7 +2945,39 @@ pub(crate) fn style_document_kept<'a>(
     let resized_containers = prior
         .map(|prior| changed_containers(&prior.container_sizes, &container_sizes, prior, &mut stylist))
         .unwrap_or_default();
-    let ((tree, table, uses_counters, has_updates, unchanged), next_cooldown) =
+    let (
+        (tree, table, uses_counters, has_updates, unchanged, viewport_unit_nodes),
+        next_cooldown,
+    ) = if let Some(prior) = prior
+        && reused_stylist.is_some()
+        && !media_flipped
+        && doc.version() == prior.version
+        && prior.interaction == doc.interaction
+        && resized_containers.is_empty()
+        && (!device_resized || prior.viewport_unit_nodes.is_empty())
+        && std::env::var_os("AERO_NO_STYLE_SKIP").is_none()
+    {
+        // O(1) reuse: unchanged DOM, interaction, sheets, media and containers,
+        // and either no viewport resize or no element uses viewport units.
+        let mut unchanged = Unchanged::default();
+        unchanged.insert(root.id);
+        let empty_tree = StyleTree {
+            styles: Default::default(),
+            pseudo_styles: Default::default(),
+            diagnostics: Vec::new(),
+        };
+        (
+            (
+                empty_tree,
+                Some(prior.styles.clone()),
+                prior.uses_counters,
+                Vec::new(),
+                unchanged,
+                Arc::clone(&prior.viewport_unit_nodes),
+            ),
+            prior_cooldown,
+        )
+    } else {
         style_snapshot_reusing(
             &mut stylist,
             root,
@@ -2842,15 +2991,23 @@ pub(crate) fn style_document_kept<'a>(
             device_resized,
             keep,
             prior_cooldown,
+        )
+    };
+    let (font_faces, has_container_rules) = if let Some(prior) = reused_stylist {
+        (Arc::clone(&prior.font_faces), prior.has_container_rules)
+    } else {
+        let faces = Arc::new(
+            stylist
+                .stylesheets()
+                .filter(|(origin, _)| *origin == Origin::Author)
+                .flat_map(|(_, sheet)| sheet.font_faces.iter().cloned())
+                .collect(),
         );
-    let font_faces = stylist
-        .stylesheets()
-        .filter(|(origin, _)| *origin == Origin::Author)
-        .flat_map(|(_, sheet)| sheet.font_faces.iter().cloned())
-        .collect();
-    let has_container_rules = stylist
-        .stylesheets()
-        .any(|(_, sheet)| sheet.has_container_rules());
+        let containers = stylist
+            .stylesheets()
+            .any(|(_, sheet)| sheet.has_container_rules());
+        (faces, containers)
+    };
     let has_cache = if keep {
         match (prior, has_updates.is_empty()) {
             (Some(p), true) => Arc::clone(&p.has_cache),
@@ -2884,6 +3041,9 @@ pub(crate) fn style_document_kept<'a>(
             interaction: doc.interaction,
             styles,
             uses_counters,
+            viewport_unit_nodes,
+            font_faces: Arc::clone(&font_faces),
+            has_container_rules,
             has_cache,
             container_sizes: container_sizes.clone(),
             measured: None,
@@ -3506,6 +3666,7 @@ mod tests {
             &[],
             false,
             &Default::default(),
+            false,
         );
         let first = snap.element(0).unwrap();
         let sequential = snap.dom_tree(
@@ -4172,5 +4333,98 @@ mod tests {
             s2.style_for(DomElement::new(&doc, card_el).unwrap()).unwrap().color,
             aero_style::Rgba::new(255, 0, 0, 255)
         );
+    }
+
+    #[test]
+    fn viewport_resize_reuses_and_skips_unchanged_subtrees() {
+        let d1 = Device {
+            viewport_width: 800.,
+            viewport_height: 600.,
+            ..Device::default()
+        };
+        let d2 = Device {
+            viewport_width: 1200.,
+            viewport_height: 900.,
+            ..Device::default()
+        };
+        let values = |doc: &Document, styled: &StyledDocument<'_>| {
+            let mut styles: Vec<(String, String)> = Vec::new();
+            styled.for_each_owner_style(doc, |id, pseudo, s| {
+                styles.push((format!("{id:?}:{pseudo:?}"), format!("{s:?}")));
+            });
+            styles.sort();
+            styles
+        };
+
+        // 1. Document with zero viewport units: O(1) full reuse on resize.
+        let doc_no_vp = crate::parser::parse(
+            br#"<!doctype html><style>div { color: blue; padding: 8px; }</style>
+                <div id=a><span>hello</span></div><div id=b><p>world</p></div>"#,
+        )
+        .unwrap();
+        let (s0, p0) =
+            style_document_kept(&doc_no_vp, d1, &mut Subresources::none(), None, true).unwrap();
+        let prior0 = p0.unwrap();
+        assert!(prior0.viewport_unit_nodes.is_empty());
+        let a_el = doc_no_vp.get_element_by_id("a").unwrap();
+        let a_ptr = Arc::as_ptr(s0.style_for(DomElement::new(&doc_no_vp, a_el).unwrap()).unwrap());
+        let (s1, _p1) =
+            style_document_kept(&doc_no_vp, d2, &mut Subresources::none(), Some(&prior0), true)
+                .unwrap();
+        assert!(s1.tree.styles.is_empty(), "expected O(1) reuse without snapshotting");
+        assert!(s1.is_unchanged(&doc_no_vp, a_el));
+        assert_eq!(
+            Arc::as_ptr(s1.style_for(DomElement::new(&doc_no_vp, a_el).unwrap()).unwrap()),
+            a_ptr
+        );
+        let fresh_no_vp = style_document(&doc_no_vp, d2).unwrap();
+        assert_eq!(values(&doc_no_vp, &s1), values(&doc_no_vp, &fresh_no_vp));
+
+        // 2. Document with a few viewport-unit elements (including body min-height: 100vh):
+        // skips unrelated subtrees while updating viewport-unit elements and pseudos.
+        let doc_vp = crate::parser::parse(
+            br#"<!doctype html><style>
+                body { min-height: 100vh; }
+                #hero { width: 50vw; }
+                #hero::before { content: ""; display: block; height: 10vh; }
+                #static { width: 200px; color: green; }
+            </style>
+            <div id=hero><span>h</span></div>
+            <section id=static><div><b>nested</b></div></section>"#,
+        )
+        .unwrap();
+        let (_s0, p0) =
+            style_document_kept(&doc_vp, d1, &mut Subresources::none(), None, true).unwrap();
+        let prior0 = p0.unwrap();
+        assert!(!prior0.viewport_unit_nodes.is_empty());
+        let static_el = doc_vp.get_element_by_id("static").unwrap();
+        let (s1, _p1) =
+            style_document_kept(&doc_vp, d2, &mut Subresources::none(), Some(&prior0), true)
+                .unwrap();
+        assert!(
+            s1.is_unchanged(&doc_vp, static_el),
+            "unrelated #static subtree should be skipped on viewport resize"
+        );
+        let fresh_vp = style_document(&doc_vp, d2).unwrap();
+        assert_eq!(values(&doc_vp, &s1), values(&doc_vp, &fresh_vp));
+
+        // 3. Document where root font-size uses `vw` and a descendant uses `rem`:
+        // falls back cleanly so `rem` units recompute to match fresh styles.
+        let doc_rem = crate::parser::parse(
+            br#"<!doctype html><style>
+                html { font-size: 2vw; }
+                body { font-size: 16px; }
+                #box { width: 10rem; }
+            </style><div><div id=box>x</div></div>"#,
+        )
+        .unwrap();
+        let (_s0, p0) =
+            style_document_kept(&doc_rem, d1, &mut Subresources::none(), None, true).unwrap();
+        let prior0 = p0.unwrap();
+        let (s1, _) =
+            style_document_kept(&doc_rem, d2, &mut Subresources::none(), Some(&prior0), true)
+                .unwrap();
+        let fresh_rem = style_document(&doc_rem, d2).unwrap();
+        assert_eq!(values(&doc_rem, &s1), values(&doc_rem, &fresh_rem));
     }
 }

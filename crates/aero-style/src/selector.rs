@@ -482,6 +482,34 @@ impl Selector {
         }
     }
 
+    /// Whether this selector tests any interaction [`ElementState`]
+    /// (`:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`)
+    /// at any depth.
+    pub fn uses_interaction_state(&self) -> bool {
+        const INTERACTION: u16 = ElementState::HOVER.0
+            | ElementState::ACTIVE.0
+            | ElementState::FOCUS.0
+            | ElementState::FOCUS_VISIBLE.0
+            | ElementState::FOCUS_WITHIN.0;
+
+        fn simple(s: &Simple) -> bool {
+            match s {
+                Simple::State(st) => (st.0 & INTERACTION) != 0,
+                Simple::Not(list) | Simple::Is(list) | Simple::Where(list) => {
+                    list.iter().any(Selector::uses_interaction_state)
+                }
+                Simple::Has(list) => list.iter().any(|(_, sel)| sel.uses_interaction_state()),
+                Simple::Host(Some(arg)) | Simple::HostContext(arg) => arg.uses_interaction_state(),
+                _ => false,
+            }
+        }
+        self.compounds
+            .iter()
+            .flat_map(|c| &c.simples)
+            .chain(self.slotted.iter().flatten())
+            .any(simple)
+    }
+
     /// Collects non-subject compounds (and `:host-context(...)` arguments) that
     /// test an interaction [`ElementState`] (`HOVER`, `ACTIVE`, `FOCUS`,
     /// `FOCUS_VISIBLE`, `FOCUS_WITHIN`), stripped of those state checks, paired
