@@ -40,17 +40,23 @@ pub struct TrackBuffer {
 
 impl TrackBuffer {
     fn insert(&mut self, dts: Nanos, frame: Coded) {
-        self.bytes += frame.data.len();
+        self.bytes = self.bytes.saturating_add(frame.data.len());
         if let Some(old) = self.frames.insert(dts, frame) {
-            self.bytes -= old.data.len();
+            self.bytes = self.bytes.saturating_sub(old.data.len());
         }
     }
 
     /// Removes frames presented in [start, end), then the frames that
     /// depend on them up to the next random access point (§3.5.9 step 3).
     fn remove(&mut self, start: Nanos, end: Nanos) -> bool {
+        if start >= end {
+            return false;
+        }
         let lo = start.saturating_sub(REORDER);
         let hi = end.saturating_add(REORDER);
+        if lo >= hi {
+            return false;
+        }
         let doomed: Vec<Nanos> = self
             .frames
             .range(lo..hi)
@@ -62,7 +68,7 @@ impl TrackBuffer {
         };
         for dts in &doomed {
             if let Some(old) = self.frames.remove(dts) {
-                self.bytes -= old.data.len();
+                self.bytes = self.bytes.saturating_sub(old.data.len());
             }
         }
         let dependents: Vec<Nanos> = self
@@ -73,7 +79,28 @@ impl TrackBuffer {
             .collect();
         for dts in dependents {
             if let Some(old) = self.frames.remove(&dts) {
-                self.bytes -= old.data.len();
+                self.bytes = self.bytes.saturating_sub(old.data.len());
+            }
+        }
+        true
+    }
+
+    /// Removes the frame at `dts` and any immediately following non-key
+    /// dependents (used when evicting a GOP whose PTS is `Nanos::MAX`).
+    fn remove_from_dts(&mut self, dts: Nanos) -> bool {
+        let Some(old) = self.frames.remove(&dts) else {
+            return false;
+        };
+        self.bytes = self.bytes.saturating_sub(old.data.len());
+        let dependents: Vec<Nanos> = self
+            .frames
+            .range(dts..)
+            .take_while(|(_, f)| !f.key)
+            .map(|(d, _)| *d)
+            .collect();
+        for dep in dependents {
+            if let Some(old) = self.frames.remove(&dep) {
+                self.bytes = self.bytes.saturating_sub(old.data.len());
             }
         }
         true
@@ -85,14 +112,17 @@ impl TrackBuffer {
         let mut spans: Vec<(Nanos, Nanos)> = self
             .frames
             .values()
-            .map(|f| (f.pts, f.pts + f.duration.max(1)))
+            .map(|f| (f.pts, f.pts.saturating_add(f.duration.max(1))))
             .collect();
         spans.sort_unstable();
         let mut ranges: Vec<(Nanos, Nanos)> = Vec::new();
         for (start, end) in spans {
-            let slack = (end - start).max(SECOND / 100) * 2;
+            let slack = end
+                .saturating_sub(start)
+                .max(SECOND / 100)
+                .saturating_mul(2);
             match ranges.last_mut() {
-                Some(last) if start <= last.1 + slack => last.1 = last.1.max(end),
+                Some(last) if start <= last.1.saturating_add(slack) => last.1 = last.1.max(end),
                 _ => ranges.push((start, end)),
             }
         }
@@ -101,8 +131,11 @@ impl TrackBuffer {
 
     /// The frame decoded after `after` (or the first one).
     pub fn next(&self, after: Option<Nanos>) -> Option<(Nanos, Coded)> {
+        use std::ops::Bound;
         let mut range = match after {
-            Some(after) => self.frames.range(after.saturating_add(1)..),
+            Some(after) => self
+                .frames
+                .range((Bound::Excluded(after), Bound::Unbounded)),
             None => self.frames.range(..),
         };
         range.next().map(|(dts, f)| (*dts, f.clone()))
@@ -115,10 +148,10 @@ impl TrackBuffer {
         let ranges = self.ranges();
         let range = ranges
             .iter()
-            .find(|(s, e)| t >= *s - SECOND / 10 && t < *e)?;
+            .find(|(s, e)| t >= s.saturating_sub(SECOND / 10) && t < *e)?;
         let t = t.max(range.0);
         self.frames
-            .range(..t.saturating_add(REORDER))
+            .range(..=t.saturating_add(REORDER))
             .rev()
             .filter(|(_, f)| f.key && f.pts <= t && f.pts >= range.0)
             .map(|(dts, _)| *dts)
@@ -235,10 +268,14 @@ impl SourceBuffer {
         } else {
             AUDIO_LIMIT
         };
-        if self.bytes() + incoming <= limit {
+        if self.bytes().saturating_add(incoming) <= limit {
             return true;
         }
-        let now = (now * SECOND as f64) as Nanos;
+        let now = if now.is_finite() {
+            (now * SECOND as f64) as Nanos
+        } else {
+            0
+        };
         for (_, _, shared, _) in &self.tracks {
             let mut buffer = shared.lock();
             // Everything presented before the random access point of the
@@ -248,34 +285,43 @@ impl SourceBuffer {
             {
                 buffer.remove(Nanos::MIN, pts);
             } else {
-                buffer.remove(Nanos::MIN, now - 5 * SECOND);
+                buffer.remove(Nanos::MIN, now.saturating_sub(5 * SECOND));
             }
             shared.touch(&mut buffer);
         }
-        if self.bytes() + incoming <= limit {
+        if self.bytes().saturating_add(incoming) <= limit {
             return true;
         }
         // Then the furthest media ahead (at least 10 s past now).
+        let per_track_limit = limit / self.tracks.len().max(1);
         for (_, _, shared, _) in &self.tracks {
             let mut buffer = shared.lock();
-            while buffer.bytes() + incoming > limit / self.tracks.len().max(1) {
-                let Some(last) = buffer
+            while buffer.bytes().saturating_add(incoming) > per_track_limit {
+                let Some((last_dts, last_pts)) = buffer
                     .frames
                     .iter()
                     .rev()
                     .find(|(_, f)| f.key)
-                    .map(|(_, f)| f.pts)
+                    .map(|(&dts, f)| (dts, f.pts))
                 else {
                     break;
                 };
-                if last <= now + 10 * SECOND {
+                if last_pts <= now.saturating_add(10 * SECOND) {
                     break;
                 }
-                buffer.remove(last, Nanos::MAX);
+                let before = buffer.bytes();
+                let removed = if last_pts == Nanos::MAX {
+                    buffer.remove_from_dts(last_dts)
+                } else {
+                    buffer.remove(last_pts, Nanos::MAX)
+                };
+                if !removed || buffer.bytes() >= before {
+                    break;
+                }
             }
             shared.touch(&mut buffer);
         }
-        self.bytes() + incoming <= limit
+        self.bytes().saturating_add(incoming) <= limit
     }
 
     /// SourceBuffer.abort() / resetParserState: drops a partial segment.
@@ -362,7 +408,13 @@ impl SourceBuffer {
     /// seconds when it was added.
     fn process(&mut self, frame: Frame) -> Option<f64> {
         let index = self.tracks.iter().position(|t| t.1 == frame.track)?;
-        let secs = |s: f64| (s * SECOND as f64).round() as Nanos;
+        let secs = |s: f64| -> Nanos {
+            if s.is_nan() {
+                0
+            } else {
+                (s * SECOND as f64).round() as Nanos
+            }
+        };
         loop {
             if self.sequence
                 && let Some(start) = self.group_start.take()
@@ -376,12 +428,13 @@ impl SourceBuffer {
                 }
             }
             let offset = secs(self.timestamp_offset);
-            let pts = frame.pts + offset;
-            let dts = frame.dts + offset;
+            let pts = frame.pts.saturating_add(offset);
+            let dts = frame.dts.saturating_add(offset);
             let state = &self.states[index];
             // A discontinuity: decode time went back or jumped ahead.
             if let Some(last) = state.last_dts
-                && (dts < last || dts - last > 2 * state.last_duration.max(1))
+                && (dts < last
+                    || dts.saturating_sub(last) > state.last_duration.max(1).saturating_mul(2))
             {
                 if self.sequence {
                     self.group_start = Some(self.group_end);
@@ -398,7 +451,7 @@ impl SourceBuffer {
                     continue;
                 }
             }
-            let end = pts + frame.duration;
+            let end = pts.saturating_add(frame.duration);
             let state = &mut self.states[index];
             if pts < secs(self.window_start)
                 || (self.window_end.is_finite() && end > secs(self.window_end))
@@ -414,12 +467,13 @@ impl SourceBuffer {
             }
             let (_, _, shared, config) = &self.tracks[index];
             let mut buffer = shared.lock();
+            let remove_end = end.max(pts.saturating_add(1));
             match state.highest_end {
                 None => {
-                    buffer.remove(pts, end.max(pts + 1));
+                    buffer.remove(pts, remove_end);
                 }
                 Some(highest) if highest <= pts => {
-                    buffer.remove(highest, end.max(pts + 1));
+                    buffer.remove(highest, remove_end);
                 }
                 Some(_) => {}
             }
@@ -445,6 +499,9 @@ impl SourceBuffer {
 
     /// SourceBuffer.remove(start, end) on every track (seconds).
     pub fn remove(&mut self, start: f64, end: f64) {
+        if start.is_nan() || end.is_nan() || start >= end {
+            return;
+        }
         let start = (start * SECOND as f64) as Nanos;
         let end = if end.is_finite() {
             (end * SECOND as f64) as Nanos
@@ -653,5 +710,83 @@ mod tests {
             [(5, 10), (20, 25)]
         );
         assert_eq!(intersect(&[a, b], true), [(5, 10), (20, 30)]);
+    }
+
+    fn dummy_config(kind: TrackKind) -> Arc<CodecConfig> {
+        Arc::new(CodecConfig {
+            kind,
+            codec: "aac",
+            codec_data: None,
+            width: 0,
+            height: 0,
+            rate: 48_000,
+            channels: 2,
+        })
+    }
+
+    #[test]
+    fn track_buffer_remove_inverted_bounds_does_not_panic() {
+        let mut track = TrackBuffer::default();
+        track.insert(
+            5,
+            Coded {
+                pts: 5,
+                duration: SECOND,
+                key: true,
+                data: Arc::from([1u8, 2, 3, 4]),
+                config: dummy_config(TrackKind::Audio),
+            },
+        );
+        assert!(!track.remove(10, 0));
+        assert!(!track.remove(10 * SECOND, 0));
+        assert!(!track.remove(Nanos::MAX, Nanos::MIN));
+        assert!(!track.remove(5, 5));
+        assert_eq!(track.bytes(), 4);
+    }
+
+    #[test]
+    fn source_buffer_process_and_evict_with_pts_max_do_not_overflow_or_hang() {
+        let mut buffer = SourceBuffer::new("audio/mp4").unwrap();
+        let config = dummy_config(TrackKind::Audio);
+        buffer
+            .init(&[crate::media::demux::Track {
+                id: 1,
+                config: config.clone(),
+            }])
+            .unwrap();
+        buffer.first_init = true;
+
+        // Process a frame at Nanos::MAX with Nanos::MAX duration (must not panic/wrap).
+        let end = buffer.process(Frame {
+            track: 1,
+            pts: Nanos::MAX,
+            dts: Nanos::MAX,
+            duration: Nanos::MAX,
+            key: true,
+            data: Arc::from(vec![0u8; 64]),
+        });
+        assert!(end.is_some());
+        {
+            let track = buffer.tracks[0].2.lock();
+            assert_eq!(track.bytes(), 64);
+            assert!(track.next(Some(Nanos::MAX)).is_none());
+            assert!(!track.ranges().is_empty());
+        }
+
+        // Evict when the only keyframe has pts == Nanos::MAX and incoming exceeds quota.
+        // Previously `buffer.remove(Nanos::MAX, Nanos::MAX)` returned false and spun forever.
+        assert!(buffer.evict(0., AUDIO_LIMIT));
+        assert_eq!(buffer.bytes(), 0);
+
+        // Even with a 0-byte frame at Nanos::MAX and usize::MAX incoming, evict terminates cleanly.
+        buffer.process(Frame {
+            track: 1,
+            pts: Nanos::MAX,
+            dts: Nanos::MAX,
+            duration: 1,
+            key: true,
+            data: Arc::from([]),
+        });
+        assert!(!buffer.evict(0., usize::MAX));
     }
 }

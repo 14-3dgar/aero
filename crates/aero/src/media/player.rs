@@ -12,7 +12,7 @@ use gstreamer_app as gst_app;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -21,6 +21,64 @@ use std::{
 /// Bytes an app source may queue ahead of the decoder.
 const VIDEO_QUEUE: u64 = 4 << 20;
 const AUDIO_QUEUE: u64 = 512 << 10;
+/// Maximum accepted video frame width or height in pixels.
+const MAX_VIDEO_DIMENSION: u32 = 8192;
+/// Maximum concurrent `Player` instances per renderer process.
+const MAX_PLAYERS: usize = 16;
+
+static ACTIVE_PLAYERS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII reservation of one concurrent player slot.
+struct PlayerSlot;
+
+impl PlayerSlot {
+    fn acquire() -> Result<Self, String> {
+        let mut current = ACTIVE_PLAYERS.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_PLAYERS {
+                return Err(format!("too many active media players (max {MAX_PLAYERS})"));
+            }
+            match ACTIVE_PLAYERS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for PlayerSlot {
+    fn drop(&mut self) {
+        ACTIVE_PLAYERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Validates that a media URL uses only `http` or `https`, preventing untrusted
+/// pages from invoking `file://`, `rtsp://`, `fd://`, or other GStreamer URI handlers.
+fn validate_media_url(raw: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(raw).map_err(|_| "invalid media URL".to_owned())?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(parsed.into()),
+        scheme => Err(format!("disallowed media URL scheme: {scheme}")),
+    }
+}
+
+/// Validates decoded video dimensions and computes `(width, height, row_bytes, total_bytes)`
+/// using checked multiplication.
+fn video_buffer_layout(width: i32, height: i32) -> Option<(u32, u32, usize, usize)> {
+    let width = u32::try_from(width).ok()?;
+    let height = u32::try_from(height).ok()?;
+    if width == 0 || height == 0 || width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
+        return None;
+    }
+    let row = (width as usize).checked_mul(4)?;
+    let total = row.checked_mul(height as usize)?;
+    Some((width, height, row, total))
+}
 
 /// Initializes GStreamer once; false when it is unavailable.
 pub fn available() -> bool {
@@ -144,34 +202,37 @@ fn store_sample(shared: &Shared, sample: &gst::Sample) {
     let (Ok(width), Ok(height)) = (s.get::<i32>("width"), s.get::<i32>("height")) else {
         return;
     };
-    let (width, height) = (width.max(0) as u32, height.max(0) as u32);
+    let Some((width, height, row, total)) = video_buffer_layout(width, height) else {
+        return;
+    };
     let Ok(map) = buffer.map_readable() else {
         return;
     };
-    let row = width as usize * 4;
     let data = map.as_slice();
-    if height == 0 || row == 0 {
-        return;
-    }
     // Rows may be padded: the stride is the buffer size per row.
     let stride = (data.len() / height as usize).max(row);
-    let pixels = if stride == row && data.len() >= row * height as usize {
-        data[..row * height as usize].to_vec()
+    let pixels = if stride == row && data.len() >= total {
+        data[..total].to_vec()
     } else {
-        let mut pixels = Vec::with_capacity(row * height as usize);
+        let mut pixels = Vec::with_capacity(total);
         for y in 0..height as usize {
-            let Some(line) = data.get(y * stride..y * stride + row) else {
+            let Some(start) = y.checked_mul(stride) else {
+                return;
+            };
+            let Some(end) = start.checked_add(row) else {
+                return;
+            };
+            let Some(line) = data.get(start..end) else {
                 return;
             };
             pixels.extend_from_slice(line);
         }
         pixels
     };
-    shared.publish(super::VideoFrame {
-        width,
-        height,
-        pixels,
-    });
+    let Some(image) = image::RgbaImage::from_raw(width, height, pixels) else {
+        return;
+    };
+    shared.publish(Arc::new(crate::render::ImageData::decoded(image)));
 }
 
 fn video_sink(shared: &Arc<Shared>) -> gst_app::AppSink {
@@ -234,6 +295,9 @@ impl Feeder {
 impl Drop for Feeder {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let _guard = self.track.lock();
+        }
         self.track.changed.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -272,11 +336,14 @@ fn feed(
         }
         let next = {
             let buffer = track.lock();
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             if let Some(t) = pending {
                 match buffer.seek_point(t) {
                     Some(dts) => {
                         pending = None;
-                        after = Some(dts - 1);
+                        after = dts.checked_sub(1);
                     }
                     None => {
                         let _ = track.changed.wait_timeout(buffer, wait);
@@ -290,6 +357,9 @@ fn feed(
                     if buffer.ended && !ended {
                         ended = true;
                         let _ = src.end_of_stream();
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
                     }
                     let _ = track.changed.wait_timeout(buffer, wait);
                     continue;
@@ -338,17 +408,20 @@ pub struct Player {
     pub error: Option<String>,
     duration: Option<f64>,
     position: f64,
+    _slot: PlayerSlot,
 }
 
 impl Player {
-    /// A player for a media URL (http(s), file).
+    /// A player for a media URL (`http` or `https` only).
     pub fn url(url: &str) -> Result<Self, String> {
+        let url = validate_media_url(url)?;
         if !available() {
             return Err("media playback unavailable".into());
         }
+        let slot = PlayerSlot::acquire()?;
         let shared = Arc::new(Shared::default());
         let playbin = gst::ElementFactory::make("playbin")
-            .property("uri", url)
+            .property("uri", &url)
             .build()
             .map_err(|e| e.to_string())?;
         playbin.set_property("video-sink", video_sink(&shared).upcast::<gst::Element>());
@@ -362,7 +435,7 @@ impl Player {
         let pipeline = playbin
             .downcast::<gst::Pipeline>()
             .map_err(|_| "playbin is not a pipeline")?;
-        Ok(Self::with(pipeline, shared, Vec::new(), volume))
+        Ok(Self::with(pipeline, shared, Vec::new(), volume, slot))
     }
 
     /// A player for Media Source Extensions tracks.
@@ -370,6 +443,7 @@ impl Player {
         if !available() {
             return Err("media playback unavailable".into());
         }
+        let slot = PlayerSlot::acquire()?;
         let shared = Arc::new(Shared::default());
         let pipeline = gst::Pipeline::new();
         let mut feeders = Vec::new();
@@ -432,7 +506,7 @@ impl Player {
             };
             feeders.push(Feeder::start(src, track.clone(), limit));
         }
-        Ok(Self::with(pipeline, shared, feeders, volume))
+        Ok(Self::with(pipeline, shared, feeders, volume, slot))
     }
 
     fn with(
@@ -440,6 +514,7 @@ impl Player {
         shared: Arc<Shared>,
         feeders: Vec<Feeder>,
         volume: Option<gst::Element>,
+        slot: PlayerSlot,
     ) -> Self {
         let _ = pipeline.set_state(gst::State::Paused);
         Self {
@@ -453,6 +528,7 @@ impl Player {
             error: None,
             duration: None,
             position: 0.,
+            _slot: slot,
         }
     }
 
@@ -475,9 +551,12 @@ impl Player {
 
     /// Seeks to `time` seconds (and applies the playback rate).
     pub fn seek(&mut self, time: f64) {
-        let target = (time.max(0.) * 1e9) as Nanos;
+        if !time.is_finite() || time < 0. {
+            return;
+        }
+        let target = (time * 1e9) as Nanos;
         self.ended = false;
-        self.position = time.max(0.);
+        self.position = time;
         for feeder in &self.feeders {
             let mut control = feeder.control.lock().unwrap_or_else(|e| e.into_inner());
             *control = (Some(target), true);
@@ -500,7 +579,7 @@ impl Player {
     }
 
     pub fn set_rate(&mut self, rate: f64) {
-        if rate > 0. && rate != self.rate {
+        if rate.is_finite() && rate > 0. && rate != self.rate {
             self.rate = rate;
             let position = self.position();
             self.seek(position);
@@ -508,6 +587,9 @@ impl Player {
     }
 
     pub fn set_volume(&self, volume: f64, muted: bool) {
+        if !volume.is_finite() {
+            return;
+        }
         if let Some(element) = &self.volume {
             element.set_property("volume", volume.clamp(0., 1.));
             element.set_property("mute", muted);
@@ -557,12 +639,92 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        // Stop feeding first: the app sources go away with the pipeline.
+        // Stop and join all feeder threads before transitioning the pipeline
+        // to State::Null, so no thread touches the app sources during teardown.
         super::set_playing(false, self.playing);
         for feeder in &self.feeders {
             feeder.stop.store(true, Ordering::Release);
+            {
+                let _guard = feeder.track.lock();
+            }
+            feeder.track.changed.notify_all();
         }
-        let _ = self.pipeline.set_state(gst::State::Null);
+        for feeder in &mut self.feeders {
+            if let Some(thread) = feeder.thread.take() {
+                let _ = thread.join();
+            }
+        }
         self.feeders.clear();
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_url_rejects_file_and_non_http_schemes() {
+        for bad in [
+            "file:///etc/passwd",
+            "file:///tmp/video.mp4",
+            "rtsp://example.com/stream",
+            "fd://0",
+            "data:video/mp4,AAAA",
+            "javascript:alert(1)",
+            "ftp://example.com/movie.mp4",
+            "not a valid url",
+            "",
+        ] {
+            let err = Player::url(bad)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for {bad:?}"));
+            assert!(
+                err.contains("disallowed media URL scheme") || err.contains("invalid media URL"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+
+        assert!(validate_media_url("http://example.com/video.mp4").is_ok());
+        assert!(validate_media_url("https://example.com/video.mp4").is_ok());
+        assert!(validate_media_url("HTTPS://example.com/video.mp4").is_ok());
+    }
+
+    #[test]
+    fn video_buffer_layout_enforces_dimension_limits() {
+        assert_eq!(video_buffer_layout(0, 100), None);
+        assert_eq!(video_buffer_layout(100, 0), None);
+        assert_eq!(video_buffer_layout(-16, 16), None);
+        assert_eq!(video_buffer_layout(16, -16), None);
+        assert_eq!(video_buffer_layout(MAX_VIDEO_DIMENSION as i32 + 1, 16), None);
+        assert_eq!(video_buffer_layout(16, MAX_VIDEO_DIMENSION as i32 + 1), None);
+        assert_eq!(video_buffer_layout(i32::MAX, i32::MAX), None);
+
+        assert_eq!(video_buffer_layout(1, 1), Some((1, 1, 4, 4)));
+        assert_eq!(
+            video_buffer_layout(1920, 1080),
+            Some((1920, 1080, 1920 * 4, 1920 * 1080 * 4))
+        );
+        assert_eq!(
+            video_buffer_layout(MAX_VIDEO_DIMENSION as i32, MAX_VIDEO_DIMENSION as i32),
+            Some((
+                MAX_VIDEO_DIMENSION,
+                MAX_VIDEO_DIMENSION,
+                MAX_VIDEO_DIMENSION as usize * 4,
+                MAX_VIDEO_DIMENSION as usize * MAX_VIDEO_DIMENSION as usize * 4,
+            ))
+        );
+    }
+
+    #[test]
+    fn player_slot_enforces_concurrent_limit() {
+        let mut slots = Vec::new();
+        while let Ok(slot) = PlayerSlot::acquire() {
+            slots.push(slot);
+            assert!(slots.len() <= MAX_PLAYERS);
+        }
+        assert!(PlayerSlot::acquire().is_err());
+        slots.pop();
+        assert!(PlayerSlot::acquire().is_ok());
     }
 }

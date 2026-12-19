@@ -10,6 +10,13 @@ use super::demux::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+/// Maximum buffered bytes awaiting box completion (64 MiB).
+const MAX_BUFFER_BYTES: usize = 64 << 20;
+/// Maximum samples permitted in a single `trun` box.
+const MAX_TRUN_SAMPLES: u32 = 100_000;
+/// Maximum zero-byte samples permitted in a `trun` box without per-sample sizes.
+const MAX_EMPTY_TRUN_SAMPLES: u32 = 1024;
+
 #[derive(Clone, Copy, Default)]
 struct Defaults {
     description: u32,
@@ -48,15 +55,17 @@ fn header(data: &[u8]) -> Option<([u8; 4], usize, Option<usize>)> {
 
 /// The child boxes of a box body: (type, body).
 fn children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
-    let mut pos = 0;
+    let mut pos = 0usize;
     std::iter::from_fn(move || {
         let (kind, head, size) = header(data.get(pos..)?)?;
-        let size = size.unwrap_or(data.len() - pos);
-        if size < head || pos + size > data.len() {
+        let size = size.unwrap_or(data.len().saturating_sub(pos));
+        if size < head {
             return None;
         }
-        let body = &data[pos + head..pos + size];
-        pos += size;
+        let body_start = pos.checked_add(head)?;
+        let end = pos.checked_add(size)?;
+        let body = data.get(body_start..end)?;
+        pos = end;
         Some((kind, body))
     })
 }
@@ -82,12 +91,20 @@ impl Mp4Demuxer {
 
     /// Parses `bytes` appended to the stream; Err for a malformed stream.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Event>, String> {
+        if self
+            .buffer
+            .len()
+            .checked_add(bytes.len())
+            .is_none_or(|len| len > MAX_BUFFER_BYTES)
+        {
+            self.buffer.clear();
+            return Err("MP4 buffer limit exceeded".into());
+        }
         let mut buffer = std::mem::take(&mut self.buffer);
         buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
-        let mut pos = 0;
-        loop {
-            let data = &buffer[pos..];
+        let mut pos = 0usize;
+        while let Some(data) = buffer.get(pos..) {
             let Some((kind, head, size)) = header(data) else {
                 break;
             };
@@ -102,32 +119,41 @@ impl Mp4Demuxer {
                 break;
             }
             match &kind {
-                b"moov" => events.push(self.parse_moov(&data[head..size])?),
+                b"moov" => {
+                    let body = data.get(head..size).ok_or("malformed moov")?;
+                    events.push(self.parse_moov(body)?);
+                }
                 b"moof" => {
                     // The samples are in the mdat after the moof: wait for it.
-                    let rest = &data[size..];
+                    let rest = data.get(size..).unwrap_or(&[]);
                     let Some((next, next_head, next_size)) = header(rest) else {
                         break;
                     };
                     if &next == b"mdat" {
                         let next_size = next_size.ok_or("unsized mdat")?;
+                        if next_size < next_head {
+                            return Err("malformed mdat size".into());
+                        }
                         if rest.len() < next_size {
                             break;
                         }
-                        let _ = next_head;
-                        let segment = &data[..size + next_size];
-                        self.parse_moof(&segment[head..size], segment, &mut events)?;
-                        pos += size + next_size;
+                        let total = size.checked_add(next_size).ok_or("segment size overflow")?;
+                        let segment = data.get(..total).ok_or("segment out of bounds")?;
+                        let moof_body = segment.get(head..size).ok_or("malformed moof")?;
+                        self.parse_moof(moof_body, segment, &mut events)?;
+                        pos = pos.checked_add(total).ok_or("buffer offset overflow")?;
                         continue;
                     }
                     // Samples placed elsewhere (or a moof without mdat): use what is here.
-                    self.parse_moof(&data[head..size], &data[..size], &mut events)?;
+                    let moof_body = data.get(head..size).ok_or("malformed moof")?;
+                    let segment = data.get(..size).ok_or("segment out of bounds")?;
+                    self.parse_moof(moof_body, segment, &mut events)?;
                 }
                 _ => {}
             }
-            pos += size;
+            pos = pos.checked_add(size).ok_or("buffer offset overflow")?;
         }
-        buffer.drain(..pos);
+        buffer.drain(..pos.min(buffer.len()));
         self.buffer = buffer;
         Ok(events)
     }
@@ -260,13 +286,47 @@ impl Mp4Demuxer {
                 }
                 let (version, flags, mut r) = full(trun).ok_or("short trun")?;
                 let count = r.u32().ok_or("short trun")?;
+                if count > MAX_TRUN_SAMPLES {
+                    return Err("too many samples in trun".into());
+                }
                 let mut offset = if flags & 0x1 != 0 {
                     i64::from(r.u32().ok_or("short trun")? as i32)
                 } else {
                     // Without an offset, samples follow the moof's mdat header.
-                    (moof.len() + 8 + 8) as i64
+                    let default_offset = moof
+                        .len()
+                        .checked_add(16)
+                        .ok_or("data offset overflow")?;
+                    i64::try_from(default_offset).map_err(|_| "data offset overflow")?
                 };
-                let first_flags = if flags & 0x4 != 0 { r.u32() } else { None };
+                let first_flags = if flags & 0x4 != 0 {
+                    Some(r.u32().ok_or("short trun")?)
+                } else {
+                    None
+                };
+                // Bound `count` by remaining trun bytes and segment/mdat bytes before looping.
+                let per_sample_bytes = (usize::from(flags & 0x100 != 0)
+                    + usize::from(flags & 0x200 != 0)
+                    + usize::from(flags & 0x400 != 0)
+                    + usize::from(flags & 0x800 != 0))
+                    * 4;
+                if per_sample_bytes > 0 && (count as usize) > r.left() / per_sample_bytes {
+                    return Err("short trun".into());
+                }
+                if flags & 0x200 == 0 && count > 0 {
+                    if defaults.size > 0 {
+                        let start = usize::try_from(offset).map_err(|_| "negative data offset")?;
+                        let avail = segment
+                            .len()
+                            .checked_sub(start)
+                            .ok_or("sample outside its segment")?;
+                        if (count as usize) > avail / (defaults.size as usize) {
+                            return Err("sample outside its segment".into());
+                        }
+                    } else if count > MAX_EMPTY_TRUN_SAMPLES {
+                        return Err("too many empty samples in trun".into());
+                    }
+                }
                 for index in 0..count {
                     let duration = if flags & 0x100 != 0 {
                         r.u32().ok_or("short trun")?
@@ -305,8 +365,10 @@ impl Mp4Demuxer {
                     let data = segment
                         .get(start..end)
                         .ok_or("sample outside its segment")?;
-                    offset += i64::from(size);
-                    let pts = dts + cto;
+                    offset = offset
+                        .checked_add(i64::from(size))
+                        .ok_or("data offset overflow")?;
+                    let pts = dts.saturating_add(cto);
                     events.push(Event::Frame(Frame {
                         track: id,
                         pts: scale(pts, timescale),
@@ -316,7 +378,7 @@ impl Mp4Demuxer {
                         key: sample_flags & 0x1_0000 == 0,
                         data: data.into(),
                     }));
-                    dts += i64::from(duration);
+                    dts = dts.saturating_add(i64::from(duration));
                 }
             }
             state.next_dts = dts;
@@ -488,4 +550,140 @@ fn parse_esds(esds: &[u8]) -> Option<(u8, Option<Vec<u8>>)> {
         _ => None,
     };
     Some((object, specific))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_with(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn largesize_box(kind: &[u8; 4], largesize: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + body.len());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&largesize.to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn crafted_largesize_u64_max_does_not_panic() {
+        // Put a valid 8-byte box first so `pos > 0` before the `u64::MAX` largesize box;
+        // unchecked `pos + size` would wrap in release mode and panic on slice indexing.
+        let mut body = box_with(b"free", &[]);
+        body.extend_from_slice(&largesize_box(b"trak", u64::MAX, &[0u8; 8]));
+
+        let parsed: Vec<_> = children(&body).collect();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(&parsed[0].0, b"free");
+
+        // Also test inside a `moov` pushed to `Mp4Demuxer`.
+        let moov = box_with(b"moov", &body);
+        let mut demuxer = Mp4Demuxer::new();
+        let events = demuxer.push(&moov).expect("moov parses without panicking");
+        assert_eq!(events.len(), 1);
+
+        // And a top-level box claiming `largesize = u64::MAX` stays buffered without panic.
+        let top = largesize_box(b"free", u64::MAX, &[0u8; 8]);
+        let events = demuxer.push(&top).expect("waits cleanly for bytes");
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn crafted_trun_count_u32_max_is_bounded() {
+        let mut demuxer = Mp4Demuxer::new();
+        demuxer.tracks.insert(
+            1,
+            TrackState {
+                timescale: 90_000,
+                defaults: Defaults {
+                    description: 1,
+                    duration: 3000,
+                    size: 0,
+                    flags: 0,
+                },
+                next_dts: 0,
+            },
+        );
+
+        // Minimal tfhd for track 1 (version=0, flags=0, track_ID=1).
+        let mut tfhd_body = Vec::new();
+        tfhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tfhd_body.extend_from_slice(&1u32.to_be_bytes());
+        let tfhd = box_with(b"tfhd", &tfhd_body);
+
+        // Crafted 24-byte trun: version=0, flags=0x000001 (data_offset present, no per-sample fields),
+        // sample_count = u32::MAX, data_offset = 0.
+        let mut trun_body = Vec::new();
+        trun_body.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+        trun_body.extend_from_slice(&u32::MAX.to_be_bytes());
+        trun_body.extend_from_slice(&0i32.to_be_bytes());
+        let trun = box_with(b"trun", &trun_body);
+        assert_eq!(trun.len(), 20);
+
+        let mut traf_body = Vec::new();
+        traf_body.extend_from_slice(&tfhd);
+        traf_body.extend_from_slice(&trun);
+        let traf = box_with(b"traf", &traf_body);
+        let moof = box_with(b"moof", &traf);
+        let mdat = box_with(b"mdat", &[1, 2, 3, 4]);
+
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&moof);
+        segment.extend_from_slice(&mdat);
+
+        let err = demuxer
+            .push(&segment)
+            .expect_err("u32::MAX trun count must be rejected");
+        assert!(err.contains("too many samples"), "unexpected error: {err}");
+
+        // Also test default_size = 0 with count > MAX_EMPTY_TRUN_SAMPLES.
+        let mut trun_empty_body = Vec::new();
+        trun_empty_body.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+        trun_empty_body.extend_from_slice(&(MAX_EMPTY_TRUN_SAMPLES + 1).to_be_bytes());
+        trun_empty_body.extend_from_slice(&0i32.to_be_bytes());
+        let mut traf_body2 = Vec::new();
+        traf_body2.extend_from_slice(&tfhd);
+        traf_body2.extend_from_slice(&box_with(b"trun", &trun_empty_body));
+        let mut seg2 = box_with(b"moof", &box_with(b"traf", &traf_body2));
+        seg2.extend_from_slice(&mdat);
+        assert!(demuxer.push(&seg2).is_err());
+
+        // Also test default_size > 0 exceeding remaining mdat bytes.
+        demuxer.tracks.get_mut(&1).unwrap().defaults.size = 16;
+        let mut trun_sized_body = Vec::new();
+        trun_sized_body.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+        trun_sized_body.extend_from_slice(&100u32.to_be_bytes());
+        trun_sized_body.extend_from_slice(&0i32.to_be_bytes());
+        let mut traf_body3 = Vec::new();
+        traf_body3.extend_from_slice(&tfhd);
+        traf_body3.extend_from_slice(&box_with(b"trun", &trun_sized_body));
+        let mut seg3 = box_with(b"moof", &box_with(b"traf", &traf_body3));
+        seg3.extend_from_slice(&mdat);
+        assert!(demuxer.push(&seg3).is_err());
+    }
+
+    #[test]
+    fn buffer_limit_rejects_oversized_input() {
+        let mut demuxer = Mp4Demuxer::new();
+        // Start an incomplete box so bytes remain buffered.
+        let mut partial = Vec::with_capacity(MAX_BUFFER_BYTES + 1);
+        partial.extend_from_slice(&u32::MAX.to_be_bytes());
+        partial.extend_from_slice(b"mdat");
+        partial.resize(MAX_BUFFER_BYTES + 1, 0);
+
+        let err = demuxer
+            .push(&partial)
+            .expect_err("buffer cap must reject >64 MiB");
+        assert!(err.contains("buffer limit"), "unexpected error: {err}");
+        assert!(demuxer.buffer.is_empty());
+    }
 }

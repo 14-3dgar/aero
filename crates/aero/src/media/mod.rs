@@ -19,33 +19,26 @@ use std::{
     },
 };
 
-/// The newest decoded picture of a video.
-pub struct VideoFrame {
-    pub width: u32,
-    pub height: u32,
-    /// RGBA, `width * height * 4` bytes.
-    pub pixels: Vec<u8>,
-}
-
-/// Where a player publishes its pictures.
+/// Where a player publishes its pictures as decoded `ImageData` so snapshots
+/// can clone an `Arc` without copying RGBA pixels.
 #[derive(Default)]
 pub struct Pictures {
-    pub frame: Mutex<Option<Arc<VideoFrame>>>,
+    pub frame: Mutex<Option<Arc<ImageData>>>,
     /// Counts published pictures.
     pub count: AtomicU64,
 }
 
 impl Pictures {
-    pub fn publish(&self, frame: VideoFrame) {
+    pub fn publish(&self, image: Arc<ImageData>) {
         if let Ok(mut slot) = self.frame.lock() {
-            *slot = Some(Arc::new(frame));
+            *slot = Some(image);
         }
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Release);
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
     pub fn size(&self) -> Option<(u32, u32)> {
         let frame = self.frame.lock().ok()?;
-        frame.as_ref().map(|f| (f.width, f.height))
+        frame.as_ref().map(|f| (f.width(), f.height()))
     }
 }
 
@@ -156,17 +149,51 @@ pub fn newer_pictures(images: &[Arc<ImageData>]) -> Vec<(usize, Arc<ImageData>)>
 pub fn snapshot(node: NodeId) -> Option<Arc<ImageData>> {
     let mut videos = videos().lock().ok()?;
     let entry = videos.get_mut(&node)?;
-    let count = entry.pictures.count.load(Ordering::Relaxed);
+    let count = entry.pictures.count.load(Ordering::Acquire);
     if let Some((seen, image)) = &entry.image
         && *seen == count
     {
         return Some(image.clone());
     }
-    let frame = entry.pictures.frame.lock().ok()?.clone()?;
-    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone())?;
-    let image = Arc::new(ImageData::decoded(image));
-    entry.issued.retain(|weak| weak.strong_count() > 0);
-    entry.issued.push(Arc::downgrade(&image));
+    let image = entry.pictures.frame.lock().ok()?.clone()?;
+    if !entry
+        .image
+        .as_ref()
+        .is_some_and(|(_, prev)| Arc::ptr_eq(prev, &image))
+    {
+        entry.issued.retain(|weak| weak.strong_count() > 0);
+        entry.issued.push(Arc::downgrade(&image));
+    }
     entry.image = Some((count, image.clone()));
     Some(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_shares_published_image_arc_without_copying() {
+        let node = crate::dom::Document::new().root;
+        let pictures = Arc::new(Pictures::default());
+        attach(node, pictures.clone());
+
+        let img1 = Arc::new(ImageData::decoded(image::RgbaImage::new(4, 2)));
+        pictures.publish(img1.clone());
+        assert_eq!(pictures.size(), Some((4, 2)));
+
+        let snap1 = snapshot(node).expect("first snapshot");
+        assert!(Arc::ptr_eq(&img1, &snap1));
+        let snap1_cached = snapshot(node).expect("cached snapshot");
+        assert!(Arc::ptr_eq(&img1, &snap1_cached));
+
+        let img2 = Arc::new(ImageData::decoded(image::RgbaImage::new(8, 4)));
+        pictures.publish(img2.clone());
+        let snap2 = snapshot(node).expect("updated snapshot");
+        assert!(Arc::ptr_eq(&img2, &snap2));
+        assert!(!Arc::ptr_eq(&snap1, &snap2));
+
+        detach(node, &pictures);
+        assert!(snapshot(node).is_none());
+    }
 }

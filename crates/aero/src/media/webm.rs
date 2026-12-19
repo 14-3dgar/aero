@@ -12,6 +12,11 @@ use super::demux::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+/// Maximum buffered bytes awaiting element completion (64 MiB).
+const MAX_BUFFER_BYTES: usize = 64 << 20;
+/// Maximum nested master element stack depth.
+const MAX_STACK_DEPTH: usize = 64;
+
 const EBML: u32 = 0x1A45_DFA3;
 const SEGMENT: u32 = 0x1853_8067;
 const INFO: u32 = 0x1549_A966;
@@ -113,8 +118,9 @@ fn element_id(data: &[u8]) -> Option<(u32, usize)> {
 /// An element header: (ID, header length, body size; None = unknown).
 fn element_header(data: &[u8]) -> Option<(u32, usize, Option<u64>)> {
     let (id, id_len) = element_id(data)?;
-    let (size, size_len, unknown) = vint(&data[id_len..])?;
-    Some((id, id_len + size_len, (!unknown).then_some(size)))
+    let (size, size_len, unknown) = vint(data.get(id_len..)?)?;
+    let head = id_len.checked_add(size_len)?;
+    Some((id, head, (!unknown).then_some(size)))
 }
 
 fn uint(body: &[u8]) -> u64 {
@@ -135,8 +141,10 @@ fn elements(data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     std::iter::from_fn(move || {
         let (id, head, size) = element_header(data.get(pos..)?)?;
         let size = usize::try_from(size?).ok()?;
-        let body = data.get(pos + head..pos + head + size)?;
-        pos += head + size;
+        let body_start = pos.checked_add(head)?;
+        let end = body_start.checked_add(size)?;
+        let body = data.get(body_start..end)?;
+        pos = end;
         Some((id, body))
     })
 }
@@ -149,7 +157,7 @@ impl WebmDemuxer {
     /// Forgets a partial element (SourceBuffer.abort(), resetParserState):
     /// parsing resumes at the next element header at the Segment's level.
     pub fn reset(&mut self) {
-        self.offset += self.buffer.len() as u64;
+        self.offset = self.offset.saturating_add(self.buffer.len() as u64);
         self.buffer.clear();
         self.stack.retain(|open| open.id == SEGMENT);
         for open in &mut self.stack {
@@ -158,12 +166,21 @@ impl WebmDemuxer {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Event>, String> {
+        if self
+            .buffer
+            .len()
+            .checked_add(bytes.len())
+            .is_none_or(|len| len > MAX_BUFFER_BYTES)
+        {
+            self.buffer.clear();
+            return Err("WebM buffer limit exceeded".into());
+        }
         let mut buffer = std::mem::take(&mut self.buffer);
         buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
         let mut pos = 0usize;
         loop {
-            let here = self.offset + pos as u64;
+            let here = self.offset.saturating_add(pos as u64);
             // Leave masters whose end was reached.
             while let Some(open) = self.stack.last()
                 && open.end.is_some_and(|end| here >= end)
@@ -174,7 +191,9 @@ impl WebmDemuxer {
                     self.flush(&mut events);
                 }
             }
-            let data = &buffer[pos..];
+            let Some(data) = buffer.get(pos..) else {
+                break;
+            };
             let Some((id, head, size)) = element_header(data) else {
                 break;
             };
@@ -194,11 +213,14 @@ impl WebmDemuxer {
                     if id == CLUSTER {
                         self.flush(&mut events);
                     }
+                    if self.stack.len() >= MAX_STACK_DEPTH {
+                        return Err("WebM nesting depth exceeded".into());
+                    }
                     self.stack.push(Open {
                         id,
-                        end: size.map(|size| here + head as u64 + size),
+                        end: size.and_then(|size| here.checked_add(head as u64)?.checked_add(size)),
                     });
-                    pos += head;
+                    pos = pos.checked_add(head).ok_or("WebM offset overflow")?;
                     continue;
                 }
                 _ => {}
@@ -206,10 +228,13 @@ impl WebmDemuxer {
             let Some(size) = size.and_then(|size| usize::try_from(size).ok()) else {
                 return Err(format!("unknown-size element {id:#x}"));
             };
-            if data.len() < head + size {
+            let total = head
+                .checked_add(size)
+                .ok_or("WebM element size overflow")?;
+            if data.len() < total {
                 break;
             }
-            let body = &data[head..head + size];
+            let body = data.get(head..total).ok_or("WebM element out of bounds")?;
             match id {
                 INFO => self.parse_info(body),
                 TRACKS => {
@@ -219,7 +244,7 @@ impl WebmDemuxer {
                         duration: self.duration,
                     });
                 }
-                TIMECODE => self.cluster_time = uint(body) as i64,
+                TIMECODE => self.cluster_time = i64::try_from(uint(body)).unwrap_or(i64::MAX),
                 SIMPLE_BLOCK => self.parse_block(body, None, None, &mut events)?,
                 BLOCK_GROUP => {
                     let mut block = None;
@@ -239,10 +264,10 @@ impl WebmDemuxer {
                 }
                 _ => {}
             }
-            pos += head + size;
+            pos = pos.checked_add(total).ok_or("WebM offset overflow")?;
         }
-        self.offset += pos as u64;
-        buffer.drain(..pos);
+        self.offset = self.offset.saturating_add(pos as u64);
+        buffer.drain(..pos.min(buffer.len()));
         self.buffer = buffer;
         // Frames held for their duration are released at the end of each
         // append when nothing else is buffered (a segment ended).
@@ -312,7 +337,9 @@ impl WebmDemuxer {
                     }
                     0x86 => codec_id = String::from_utf8_lossy(body).into_owned(),
                     0x63A2 => private = Some(body.to_vec()),
-                    0x23E383 => default_duration = Some(uint(body) as i64),
+                    0x23E383 => {
+                        default_duration = Some(i64::try_from(uint(body)).unwrap_or(i64::MAX))
+                    }
                     0xE0 => {
                         for (id, body) in elements(body) {
                             match id {
@@ -392,13 +419,13 @@ impl WebmDemuxer {
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
         let (track, len, _) = vint(block).ok_or("short block")?;
-        let mut r = Reader::new(&block[len..]);
+        let mut r = Reader::new(block.get(len..).ok_or("short block")?);
         let relative = r.u16().ok_or("short block")? as i16;
         let flags = r.u8().ok_or("short block")?;
         let key = group_key.unwrap_or(flags & 0x80 != 0);
         let frames = laced_frames(flags, r.rest())?;
-        let time = self.scale(self.cluster_time + i64::from(relative));
-        let block_duration = duration.map(|d| self.scale(d as i64));
+        let time = self.scale(self.cluster_time.saturating_add(i64::from(relative)));
+        let block_duration = duration.map(|d| self.scale(i64::try_from(d).unwrap_or(i64::MAX)));
         let Some(state) = self.tracks.get_mut(&track) else {
             return Ok(());
         };
@@ -420,7 +447,7 @@ impl WebmDemuxer {
                 .unwrap_or(0);
             if let Some(mut prior) = state.held.take() {
                 if prior.duration <= 0 {
-                    prior.duration = (at - prior.pts).max(0);
+                    prior.duration = at.saturating_sub(prior.pts).max(0);
                 }
                 if prior.duration > 0 {
                     state.last_duration = prior.duration;
@@ -435,7 +462,7 @@ impl WebmDemuxer {
                 key: key || state.kind == TrackKind::Audio,
                 data: data.into(),
             });
-            at += frame_duration;
+            at = at.saturating_add(frame_duration);
         }
         Ok(())
     }
@@ -457,7 +484,7 @@ fn laced_frames(flags: u8, data: &[u8]) -> Result<Vec<&[u8]>, String> {
                 let mut size = 0usize;
                 loop {
                     let b = r.u8().ok_or("short lacing")?;
-                    size += usize::from(b);
+                    size = size.checked_add(usize::from(b)).ok_or("laced size overflow")?;
                     if b != 255 {
                         break;
                     }
@@ -467,21 +494,23 @@ fn laced_frames(flags: u8, data: &[u8]) -> Result<Vec<&[u8]>, String> {
         }
         // EBML: the first size, then signed differences.
         3 => {
-            let rest = &data[r.pos..];
+            let rest = data.get(r.pos..).ok_or("short lacing")?;
             let (first, len, _) = vint(rest).ok_or("short lacing")?;
-            r.skip(len);
-            let mut size = first as i64;
-            sizes.push(size as usize);
+            r.skip(len).ok_or("short lacing")?;
+            let mut size = i64::try_from(first).map_err(|_| "laced size overflow")?;
+            sizes.push(usize::try_from(size).map_err(|_| "laced size overflow")?);
             for _ in 1..count - 1 {
-                let rest = &data[r.pos..];
+                let rest = data.get(r.pos..).ok_or("short lacing")?;
                 let (raw, len, _) = vint(rest).ok_or("short lacing")?;
-                r.skip(len);
+                r.skip(len).ok_or("short lacing")?;
                 let bias = (1i64 << (7 * len - 1)) - 1;
-                size += raw as i64 - bias;
+                let raw = i64::try_from(raw).map_err(|_| "laced size overflow")?;
+                let delta = raw.checked_sub(bias).ok_or("laced size overflow")?;
+                size = size.checked_add(delta).ok_or("laced size overflow")?;
                 if size < 0 {
                     return Err("negative laced size".into());
                 }
-                sizes.push(size as usize);
+                sizes.push(usize::try_from(size).map_err(|_| "laced size overflow")?);
             }
         }
         // Fixed: equal sizes.
@@ -496,4 +525,53 @@ fn laced_frames(flags: u8, data: &[u8]) -> Result<Vec<&[u8]>, String> {
     }
     frames.push(r.rest());
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_nesting_exceeding_stack_cap_returns_error() {
+        let mut demuxer = WebmDemuxer::new();
+        // Repeat unknown-size SEGMENT headers (4-byte ID 0x18538067 + 1-byte unknown size 0xFF).
+        // SEGMENT is not in SEGMENT_CHILDREN so each pushes onto `stack`.
+        let mut nested = Vec::new();
+        for _ in 0..=MAX_STACK_DEPTH {
+            nested.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
+        }
+        let err = demuxer
+            .push(&nested)
+            .expect_err("deeply nested segments must be rejected");
+        assert!(err.contains("nesting depth"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn elements_with_huge_size_does_not_panic() {
+        // Valid 3-byte element (ID 0xEC Void, size 1, 1 byte) followed by an element
+        // claiming size 2^56 - 2.
+        let data = [
+            0xEC, 0x81, 0x00, // Void(1 byte)
+            0xEC, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, // Void(2^56 - 2)
+        ];
+        let parsed: Vec<_> = elements(&data).collect();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, 0xEC);
+        assert_eq!(parsed[0].1, &[0x00]);
+    }
+
+    #[test]
+    fn buffer_limit_rejects_oversized_input() {
+        let mut demuxer = WebmDemuxer::new();
+        let mut partial = Vec::with_capacity(MAX_BUFFER_BYTES + 1);
+        // Void element claiming size > 64 MiB so bytes stay buffered.
+        partial.extend_from_slice(&[0xEC, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+        partial.resize(MAX_BUFFER_BYTES + 1, 0);
+
+        let err = demuxer
+            .push(&partial)
+            .expect_err("buffer cap must reject >64 MiB");
+        assert!(err.contains("buffer limit"), "unexpected error: {err}");
+        assert!(demuxer.buffer.is_empty());
+    }
 }

@@ -42,11 +42,13 @@ fn with<R>(f: impl FnOnce(&mut State) -> anyhow::Result<R>) -> anyhow::Result<R>
 
 /// Stops every player (a new document starts or the renderer closes).
 pub(in crate::script) fn reset() {
-    STATE.with(|state| {
-        if let Ok(mut state) = state.try_borrow_mut() {
-            *state = State::default();
-        }
+    let old = STATE.with(|state| {
+        state
+            .try_borrow_mut()
+            .ok()
+            .map(|mut state| std::mem::take(&mut *state))
     });
+    drop(old);
     crate::media::reset();
 }
 
@@ -170,8 +172,8 @@ native!(media_player_url, false, |ctx| {
     let node = ctx.node(0)?;
     let url = ctx.string(1)?;
     let player = Player::url(&url).map_err(|e| anyhow::anyhow!(e))?;
-    crate::media::attach(node, player.shared.clone());
     with(|state| {
+        crate::media::attach(node, player.shared.clone());
         let id = state.id();
         state.players.insert(id, PlayerEntry { player, node });
         Ok(id as i32)
@@ -350,8 +352,16 @@ native!(media_source_append, false, realm, |ctx| {
 // when the buffer stays full (QuotaExceededError).
 native!(media_source_evict, false, realm, |ctx| {
     source_op(ctx, |source, ctx| {
-        let size = ctx.number(2)?.max(0.) as usize;
-        Ok(source.evict(ctx.number(1)?, size))
+        let now = ctx.number(1)?;
+        let raw_size = ctx.number(2)?;
+        let size = if raw_size.is_finite() && raw_size > 0. {
+            raw_size as usize
+        } else if raw_size.is_infinite() && raw_size.is_sign_positive() {
+            usize::MAX
+        } else {
+            0
+        };
+        Ok(source.evict(now, size))
     })
 });
 
