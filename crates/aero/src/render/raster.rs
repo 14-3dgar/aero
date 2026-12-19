@@ -44,25 +44,27 @@ struct SavedCorner {
     cy: f32,
     rx: f32,
     ry: f32,
-    pixels: Vec<Pixel>,
+    /// Saved backdrop pixels (`None` when the active layer had no pixels yet, i.e. all `[0; 4]`).
+    pixels: Option<Vec<Pixel>>,
 }
 
 struct RoundedClipMask {
     corners: Vec<SavedCorner>,
 }
 
-struct Canvas {
+struct Layer<'a> {
+    /// Lazily allocated on first paint (`None` means all transparent `[0; 4]`).
+    pixels: Option<Vec<Pixel>>,
+    opacity: f32,
+    transform: Option<LayerTransform>,
+    filters: Option<&'a [super::FilterOp]>,
+    bounds: Bounds,
+}
+
+struct Canvas<'a> {
     width: usize,
     height: usize,
-    /// Pixels, group opacity, and an optional affine transform applied when compositing.
-    /// Each layer's pixels, opacity, and for a transform layer its matrix
-    /// and the viewport clip it composites through.
-    layers: Vec<(Vec<Pixel>, f32, Option<LayerTransform>)>,
-    /// Filters to apply to each pushed layer, parallel to `layers` (None for the base and other groups).
-    filters: Vec<Option<Vec<super::FilterOp>>>,
-    /// Painted area of each layer, parallel to `layers`, so filters and compositing
-    /// only touch it instead of the whole viewport.
-    bounds: Vec<Bounds>,
+    layers: Vec<Layer<'a>>,
     /// Groups pushed beyond [`MAX_LAYERS`], painted straight into the innermost
     /// layer (their opacity, transform or filter is dropped).
     flattened: usize,
@@ -139,16 +141,30 @@ fn filter_margin(filters: &[super::FilterOp]) -> usize {
         .sum()
 }
 
-impl Canvas {
+impl<'a> Canvas<'a> {
     fn new(width: usize, height: usize) -> Self {
         Self {
             width,
             height,
-            layers: vec![(layer_buffer(width * height, [255; 4]), 1., None)],
-            filters: vec![None],
-            bounds: vec![Bounds([0, 0, width, height])],
+            layers: vec![Layer {
+                pixels: Some(layer_buffer(width * height, [255; 4])),
+                opacity: 1.,
+                transform: None,
+                filters: None,
+                bounds: Bounds([0, 0, width, height]),
+            }],
             flattened: 0,
         }
+    }
+
+    #[inline(always)]
+    fn active_layer_mut(&mut self) -> (&mut [Pixel], &mut Bounds) {
+        let len = self.width * self.height;
+        let layer = self.layers.last_mut().expect("base layer");
+        let pixels = layer
+            .pixels
+            .get_or_insert_with(|| layer_buffer(len, [0; 4]));
+        (pixels, &mut layer.bounds)
     }
 
     /// Whether another layer may be pushed; otherwise the group is flattened.
@@ -170,9 +186,10 @@ impl Canvas {
         if a <= 0. {
             return;
         }
-        let layer = &mut self.layers.last_mut().expect("base layer").0;
-        self.bounds.last_mut().expect("base layer").add(x, y);
-        let dst = &mut layer[y * self.width + x];
+        let width = self.width;
+        let (layer, bounds) = self.active_layer_mut();
+        bounds.add(x, y);
+        let dst = &mut layer[y * width + x];
         let inv = 1. - a;
         dst[0] = (f32::from(color[0]) * a + f32::from(dst[0]) * inv + 0.5).min(255.) as u8;
         dst[1] = (f32::from(color[1]) * a + f32::from(dst[1]) * inv + 0.5).min(255.) as u8;
@@ -180,30 +197,133 @@ impl Canvas {
         dst[3] = (a * 255. + f32::from(dst[3]) * inv + 0.5).min(255.) as u8;
     }
 
-    /// Source-over of a premultiplied RGBA pixel at `opacity` (0..1).
-    #[inline]
-    fn blend_premultiplied(&mut self, x: usize, y: usize, pixel: &[u8], opacity: f32) {
-        if pixel[3] == 0 || opacity <= 0. {
+    /// Blits a rasterized glyph bitmap at `(left, top)` clipped to `[cx0, cy0, cx1, cy1)`
+    /// using integer premultiplied blending, with a single clip calculation and bounds update.
+    fn blit_glyph(
+        &mut self,
+        bitmap: &super::text::GlyphBitmap,
+        left: i32,
+        top: i32,
+        color: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        let alpha = color[3];
+        if alpha == 0 || bitmap.width == 0 || bitmap.height == 0 {
             return;
         }
-        let op = f32_to_u8(opacity);
-        if op == 0 {
+        let cx0 = clip[0].max(0);
+        let cy0 = clip[1].max(0);
+        let cx1 = clip[2].min(self.width as i32);
+        let cy1 = clip[3].min(self.height as i32);
+        let gx0 = left.max(cx0);
+        let gy0 = top.max(cy0);
+        let gx1 = left.saturating_add(bitmap.width as i32).min(cx1);
+        let gy1 = top.saturating_add(bitmap.height as i32).min(cy1);
+        if gx0 >= gx1 || gy0 >= gy1 {
             return;
         }
-        let sa = mul255(pixel[3], op);
-        if sa == 0 {
+        let x0 = gx0 as usize;
+        let y0 = gy0 as usize;
+        let x1 = gx1 as usize;
+        let y1 = gy1 as usize;
+        let src_x0 = (gx0 - left) as usize;
+        let src_y0 = (gy0 - top) as usize;
+        let copy_w = x1 - x0;
+        let copy_h = y1 - y0;
+        let bw = bitmap.width;
+        let cw = self.width;
+        let (layer, bounds) = self.active_layer_mut();
+        bounds.add(x0, y0);
+        bounds.add(x1 - 1, y1 - 1);
+
+        if let Some(pixels) = &bitmap.color {
+            // Color glyphs keep their premultiplied colors; text alpha fades them.
+            if alpha == 255 {
+                for row in 0..copy_h {
+                    let src_start = ((src_y0 + row) * bw + src_x0) * 4;
+                    let src_row = &pixels[src_start..src_start + copy_w * 4];
+                    let dst_row = &mut layer[(y0 + row) * cw + x0..][..copy_w];
+                    for (dst, p) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                        src_over(dst, p[0], p[1], p[2], p[3]);
+                    }
+                }
+            } else {
+                for row in 0..copy_h {
+                    let src_start = ((src_y0 + row) * bw + src_x0) * 4;
+                    let src_row = &pixels[src_start..src_start + copy_w * 4];
+                    let dst_row = &mut layer[(y0 + row) * cw + x0..][..copy_w];
+                    for (dst, p) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                        let sa = mul255(p[3], alpha);
+                        if sa != 0 {
+                            src_over(
+                                dst,
+                                mul255(p[0], alpha),
+                                mul255(p[1], alpha),
+                                mul255(p[2], alpha),
+                                sa,
+                            );
+                        }
+                    }
+                }
+            }
             return;
         }
-        let layer = &mut self.layers.last_mut().expect("base layer").0;
-        self.bounds.last_mut().expect("base layer").add(x, y);
-        let dst = &mut layer[y * self.width + x];
-        src_over(
-            dst,
-            mul255(pixel[0], op),
-            mul255(pixel[1], op),
-            mul255(pixel[2], op),
-            sa,
-        );
+
+        let [cr, cg, cb, _] = color;
+        let (cr32, cg32, cb32) = (u32::from(cr), u32::from(cg), u32::from(cb));
+        if alpha == 255 {
+            let opaque = [cr, cg, cb, 255];
+            for row in 0..copy_h {
+                let src_row = &bitmap.coverage[(src_y0 + row) * bw + src_x0..][..copy_w];
+                let dst_row = &mut layer[(y0 + row) * cw + x0..][..copy_w];
+                for (dst, &cov) in dst_row.iter_mut().zip(src_row) {
+                    if cov == 0 {
+                        continue;
+                    }
+                    if cov == 255 {
+                        *dst = opaque;
+                        continue;
+                    }
+                    let c = u32::from(cov);
+                    let inv = 255 - c;
+                    let r = cr32 * c + u32::from(dst[0]) * inv + 128;
+                    let g = cg32 * c + u32::from(dst[1]) * inv + 128;
+                    let b = cb32 * c + u32::from(dst[2]) * inv + 128;
+                    dst[0] = ((r + (r >> 8)) >> 8) as u8;
+                    dst[1] = ((g + (g >> 8)) >> 8) as u8;
+                    dst[2] = ((b + (b >> 8)) >> 8) as u8;
+                    if dst[3] < 255 {
+                        let a = 255 * c + u32::from(dst[3]) * inv + 128;
+                        dst[3] = ((a + (a >> 8)) >> 8) as u8;
+                    }
+                }
+            }
+        } else {
+            for row in 0..copy_h {
+                let src_row = &bitmap.coverage[(src_y0 + row) * bw + src_x0..][..copy_w];
+                let dst_row = &mut layer[(y0 + row) * cw + x0..][..copy_w];
+                for (dst, &cov) in dst_row.iter_mut().zip(src_row) {
+                    if cov == 0 {
+                        continue;
+                    }
+                    let sa = u32::from(mul255(alpha, cov));
+                    if sa == 0 {
+                        continue;
+                    }
+                    let inv = 255 - sa;
+                    let r = cr32 * sa + u32::from(dst[0]) * inv + 128;
+                    let g = cg32 * sa + u32::from(dst[1]) * inv + 128;
+                    let b = cb32 * sa + u32::from(dst[2]) * inv + 128;
+                    dst[0] = ((r + (r >> 8)) >> 8) as u8;
+                    dst[1] = ((g + (g >> 8)) >> 8) as u8;
+                    dst[2] = ((b + (b >> 8)) >> 8) as u8;
+                    if dst[3] < 255 {
+                        let a = 255 * sa + u32::from(dst[3]) * inv + 128;
+                        dst[3] = ((a + (a >> 8)) >> 8) as u8;
+                    }
+                }
+            }
+        }
     }
 
     /// Source-over of `color` on the pixels `[x0, x1) × [y0, y1)` (clamped to the
@@ -215,11 +335,10 @@ impl Canvas {
         if sa == 0 || x0 >= x1 || y0 >= y1 {
             return;
         }
-        let bounds = self.bounds.last_mut().expect("base layer");
+        let width = self.width;
+        let (layer, bounds) = self.active_layer_mut();
         bounds.add(x0, y0);
         bounds.add(x1 - 1, y1 - 1);
-        let width = self.width;
-        let layer = &mut self.layers.last_mut().expect("base layer").0;
         if sa == 255 {
             // Opaque: the result is the color itself.
             for y in y0..y1 {
@@ -245,13 +364,13 @@ impl Canvas {
         if !self.layer_room() {
             return;
         }
-        self.layers.push((
-            layer_buffer(self.width * self.height, [0; 4]),
+        self.layers.push(Layer {
+            pixels: None,
             opacity,
-            None,
-        ));
-        self.filters.push(None);
-        self.bounds.push(Bounds::EMPTY);
+            transform: None,
+            filters: None,
+            bounds: Bounds::EMPTY,
+        });
     }
 
     /// Opens a layer composited through `matrix` within `clip` (viewport
@@ -261,24 +380,27 @@ impl Canvas {
         if !self.layer_room() {
             return false;
         }
-        self.layers.push((
-            layer_buffer(self.width * self.height, [0; 4]),
-            1.,
-            Some((matrix, clip)),
-        ));
-        self.filters.push(None);
-        self.bounds.push(Bounds::EMPTY);
+        self.layers.push(Layer {
+            pixels: None,
+            opacity: 1.,
+            transform: Some((matrix, clip)),
+            filters: None,
+            bounds: Bounds::EMPTY,
+        });
         true
     }
 
-    fn push_filter(&mut self, filters: Vec<super::FilterOp>) {
+    fn push_filter(&mut self, filters: &'a [super::FilterOp]) {
         if !self.layer_room() {
             return;
         }
-        self.layers
-            .push((layer_buffer(self.width * self.height, [0; 4]), 1., None));
-        self.filters.push(Some(filters));
-        self.bounds.push(Bounds::EMPTY);
+        self.layers.push(Layer {
+            pixels: None,
+            opacity: 1.,
+            transform: None,
+            filters: Some(filters),
+            bounds: Bounds::EMPTY,
+        });
     }
 
     fn pop_layer(&mut self) {
@@ -289,20 +411,27 @@ impl Canvas {
         if self.layers.len() < 2 {
             return;
         }
-        let (mut layer, opacity, matrix) = self.layers.pop().expect("checked length");
-        let filters = self.filters.pop().flatten();
-        let bounds = self.bounds.pop().expect("checked length");
-        if !bounds.is_empty() {
+        let layer = self.layers.pop().expect("checked length");
+        let Some(mut pixels) = layer.pixels else {
+            return;
+        };
+        if !layer.bounds.is_empty() {
             // Zero what was painted (and filtered), so the buffer goes back
             // clear without touching the rest of it.
             let [x0, y0, x1, y1] = self
-                .composite(&mut layer, opacity, matrix, filters, bounds)
+                .composite(
+                    &mut pixels,
+                    layer.opacity,
+                    layer.transform,
+                    layer.filters,
+                    layer.bounds,
+                )
                 .0;
             for y in y0..y1 {
-                layer[y * self.width + x0..y * self.width + x1].fill([0; 4]);
+                pixels[y * self.width + x0..y * self.width + x1].fill([0; 4]);
             }
         }
-        recycle_layer(layer, true);
+        recycle_layer(pixels, true);
     }
 
     /// Saves backdrop pixels inside the four corner boxes of a rounded clip so
@@ -386,17 +515,20 @@ impl Canvas {
             ),
         ];
 
-        let src = &self.layers.last().expect("base layer").0;
+        let src = self.layers.last().expect("base layer").pixels.as_deref();
         let mut corners = Vec::new();
         for ((rx, ry), cx, cy, x0, y0, x1, y1) in specs {
             if rx <= 0. || ry <= 0. || x0 >= x1 || y0 >= y1 {
                 continue;
             }
-            let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
-            for y in y0..y1 {
-                let row = y * self.width;
-                pixels.extend_from_slice(&src[row + x0..row + x1]);
-            }
+            let pixels = src.map(|src| {
+                let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
+                for y in y0..y1 {
+                    let row = y * self.width;
+                    pixels.extend_from_slice(&src[row + x0..row + x1]);
+                }
+                pixels
+            });
             corners.push(SavedCorner {
                 x0,
                 y0,
@@ -415,7 +547,15 @@ impl Canvas {
     /// Masks painted child pixels in each saved corner box against the corner ellipse
     /// and restores the saved backdrop outside it.
     fn restore_rounded_corners(&mut self, mask: RoundedClipMask) {
-        let dst = &mut self.layers.last_mut().expect("base layer").0;
+        let Some(dst) = self
+            .layers
+            .last_mut()
+            .expect("base layer")
+            .pixels
+            .as_deref_mut()
+        else {
+            return;
+        };
         for corner in mask.corners {
             let min_r = corner.rx.min(corner.ry);
             let mut idx = 0;
@@ -425,7 +565,10 @@ impl Canvas {
                 let dy2 = dy * dy;
                 let row = y * self.width;
                 for x in corner.x0..corner.x1 {
-                    let saved = corner.pixels[idx];
+                    let saved = corner
+                        .pixels
+                        .as_ref()
+                        .map_or([0; 4], |pixels| pixels[idx]);
                     idx += 1;
                     let px = x as f32 + 0.5;
                     let dx = (px - corner.cx) / corner.rx;
@@ -457,7 +600,7 @@ impl Canvas {
         layer: &mut [Pixel],
         opacity: f32,
         matrix: Option<LayerTransform>,
-        filters: Option<Vec<super::FilterOp>>,
+        filters: Option<&[super::FilterOp]>,
         mut bounds: Bounds,
     ) -> Bounds {
         let w = self.width;
@@ -465,7 +608,7 @@ impl Canvas {
         if let Some(filters) = filters {
             let orig_bounds = bounds;
             // Filter only the painted area plus how far the filters can spread it.
-            bounds = bounds.grow(filter_margin(&filters), w, self.height);
+            bounds = bounds.grow(filter_margin(filters), w, self.height);
             let [x0, y0, x1, y1] = bounds.0;
             let (rw, rh) = (x1 - x0, y1 - y0);
             const INV255: f32 = 1. / 255.;
@@ -480,10 +623,10 @@ impl Canvas {
                     ]);
                 }
             }
-            apply_filters(&mut region, rw, rh, &filters);
+            apply_filters(&mut region, rw, rh, filters);
             if matrix.is_none() {
-                self.bounds.last_mut().expect("base layer").union(bounds);
-                let below = &mut self.layers.last_mut().expect("base layer").0;
+                let (below, dst_bounds) = self.active_layer_mut();
+                dst_bounds.union(bounds);
                 for (row_idx, y) in (y0..y1).enumerate() {
                     let row = y * w;
                     let src_row = &region[row_idx * rw..(row_idx + 1) * rw];
@@ -522,8 +665,8 @@ impl Canvas {
             return bounds;
         }
         let [x0, y0, x1, y1] = bounds.0;
-        self.bounds.last_mut().expect("base layer").union(bounds);
-        let below = &mut self.layers.last_mut().expect("base layer").0;
+        let (below, dst_bounds) = self.active_layer_mut();
+        dst_bounds.union(bounds);
         if op_u8 == 255 {
             for y in y0..y1 {
                 let row = y * w;
@@ -634,12 +777,12 @@ impl Canvas {
                 layer[y as usize * w + x as usize]
             }
         };
-        if min_x < max_x && min_y < max_y {
-            let target = self.bounds.last_mut().expect("base layer");
-            target.add(min_x, min_y);
-            target.add(max_x - 1, max_y - 1);
+        if min_x >= max_x || min_y >= max_y {
+            return;
         }
-        let below = &mut self.layers.last_mut().expect("base layer").0;
+        let (below, target) = self.active_layer_mut();
+        target.add(min_x, min_y);
+        target.add(max_x - 1, max_y - 1);
         for y in min_y..max_y {
             for x in min_x..max_x {
                 let (px, py) = (x as f32 + 0.5 - m[4], y as f32 + 0.5 - m[5]);
@@ -680,7 +823,12 @@ impl Canvas {
         while self.layers.len() > 1 {
             self.pop_layer();
         }
-        let (base, ..) = self.layers.pop().expect("base layer");
+        let base = self
+            .layers
+            .pop()
+            .expect("base layer")
+            .pixels
+            .expect("base layer pixels");
         // Base layer starts opaque ([255; 4]) and src_over preserves alpha=255.
         let mut raw = vec![0u8; self.width * self.height * 4];
         raw.copy_from_slice(base.as_flattened());
@@ -733,6 +881,9 @@ fn recycle_layer(buffer: Vec<Pixel>, clean: bool) {
 /// Pixel bounds of `r` intersected with `clip`.
 fn pixel_bounds(r: Rect, clip: Rect) -> (usize, usize, usize, usize) {
     let c = clip.intersect(r);
+    if c.width <= 0. || c.height <= 0. {
+        return (0, 0, 0, 0);
+    }
     let x0 = c.x.floor().max(0.) as usize;
     let y0 = c.y.floor().max(0.) as usize;
     let x1 = (c.x + c.width).ceil().max(0.) as usize;
@@ -983,10 +1134,17 @@ fn full_span_within(
 }
 
 fn fill_rrect(canvas: &mut Canvas, r: Rect, radii: [(f32, f32); 4], color: [u8; 4], clip: Rect) {
-    let radii = fit_radii(r, radii);
+    if color[3] == 0 {
+        return;
+    }
     let (x0, y0, x1, y1) = pixel_bounds(r, clip);
     let x1 = x1.min(canvas.width);
-    for y in y0..y1.min(canvas.height) {
+    let y1 = y1.min(canvas.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let radii = fit_radii(r, radii);
+    for y in y0..y1 {
         let (start, end) = full_span_within(y, r, &radii, x0, x1);
         for x in (x0..start).chain(end..x1) {
             let c = rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, r, &radii);
@@ -999,6 +1157,15 @@ fn fill_rrect(canvas: &mut Canvas, r: Rect, radii: [(f32, f32); 4], color: [u8; 
 /// Fills the convex quadrilateral `points` (relative to `r`'s origin, any
 /// winding), anti-aliased by 4×4 supersampling where an edge crosses a pixel.
 fn fill_quad(canvas: &mut Canvas, r: Rect, points: [(f32, f32); 4], color: [u8; 4], clip: Rect) {
+    if color[3] == 0 {
+        return;
+    }
+    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    let x1 = x1.min(canvas.width);
+    let y1 = y1.min(canvas.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     let p = points.map(|(x, y)| (r.x + x, r.y + y));
     // Signed area: edges face inward for a positive orientation.
     let area: f32 = (0..4)
@@ -1023,9 +1190,8 @@ fn fill_quad(canvas: &mut Canvas, r: Rect, points: [(f32, f32); 4], color: [u8; 
         let (nx, ny) = (-dy * sign / len, dx * sign / len);
         edges.push((nx, ny, -(nx * a.0 + ny * a.1)));
     }
-    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
-    for y in y0..y1.min(canvas.height) {
-        for x in x0..x1.min(canvas.width) {
+    for y in y0..y1 {
+        for x in x0..x1 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
             let distance = edges
                 .iter()
@@ -1066,11 +1232,18 @@ fn fill_ring(
     color: [u8; 4],
     clip: Rect,
 ) {
-    let outer_radii = fit_radii(outer, outer_radii);
-    let inner_radii = fit_radii(inner, inner_radii);
+    if color[3] == 0 {
+        return;
+    }
     let (x0, y0, x1, y1) = pixel_bounds(outer, clip);
     let x1 = x1.min(canvas.width);
-    for y in y0..y1.min(canvas.height) {
+    let y1 = y1.min(canvas.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let outer_radii = fit_radii(outer, outer_radii);
+    let inner_radii = fit_radii(inner, inner_radii);
+    for y in y0..y1 {
         // Where the inner shape covers fully, the ring covers nothing.
         let (start, end) = full_span_within(y, inner, &inner_radii, x0, x1);
         for x in (x0..start).chain(end..x1) {
@@ -1659,21 +1832,25 @@ fn linear_gradient(
     if stops.is_empty() {
         return;
     }
+    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
+    let x1 = x1.min(canvas.width);
+    let y1 = y1.min(canvas.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     let radii = fit_radii(r, radii);
     let length = (r.width * direction.0).abs() + (r.height * direction.1).abs();
     let (cx, cy) = (r.x + r.width / 2., r.y + r.height / 2.);
-    let (x0, y0, x1, y1) = pixel_bounds(r, clip);
-    let x1 = x1.min(canvas.width);
     // Axis-aligned gradients repeat `t` along rows or columns: reuse the
     // last color (vertical ones), or the first row's colors (horizontal ones,
     // where `t` depends on the column alone).
     let mut last: Option<(u32, [u8; 4])> = None;
     let mut columns: Vec<Option<[u8; 4]>> = if direction.1 == 0. {
-        vec![None; x1.saturating_sub(x0)]
+        vec![None; x1 - x0]
     } else {
         Vec::new()
     };
-    for y in y0..y1.min(canvas.height) {
+    for y in y0..y1 {
         let (start, end) = full_span_within(y, r, &radii, x0, x1);
         for x in x0..x1 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -1891,7 +2068,7 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
     const INV255: f32 = 1. / 255.;
 
     let width = canvas.width;
-    let layer = &mut canvas.layers.last_mut().expect("base layer").0;
+    let (layer, bounds) = canvas.active_layer_mut();
 
     // Fast 1:1 unscaled integer-aligned path (no bilinear interpolation, no
     // full-image opacity pre-scan).
@@ -1926,7 +2103,6 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
                 }
             }
             if drew_any {
-                let bounds = canvas.bounds.last_mut().expect("base layer");
                 bounds.add(x0, y0);
                 bounds.add(x1 - 1, y1 - 1);
             }
@@ -2029,7 +2205,6 @@ fn draw_image(canvas: &mut Canvas, r: Rect, image: &RgbaImage, clip: Rect) {
         }
     }
     if drew_any {
-        let bounds = canvas.bounds.last_mut().expect("base layer");
         bounds.add(x0, y0);
         bounds.add(x1 - 1, y1 - 1);
     }
@@ -2144,12 +2319,12 @@ fn skip_group(
     is_pop: impl Fn(&DisplayItem) -> bool,
 ) -> usize {
     let mut depth = 0usize;
-    for (i, item) in items.iter().enumerate().skip(start) {
+    for (offset, item) in items[start..].iter().enumerate() {
         if is_push(item) {
             depth += 1;
         } else if is_pop(item) {
             if depth == 0 {
-                return i + 1;
+                return start + offset + 1;
             }
             depth -= 1;
         }
@@ -2303,6 +2478,14 @@ fn transform_group_scan(
     (moving, max_filter_margin)
 }
 
+/// Snaps a vertical scroll offset to whole physical pixels so full rasters,
+/// incremental scroll blits, and partial re-rasters all align on the same
+/// pixel grid without seam artifacts (especially at fractional HiDPI/zoom scales).
+#[inline]
+fn snap_scroll(page_scroll: f32) -> f32 {
+    page_scroll.round()
+}
+
 /// Rasterizes `list` with the viewport scrolled by `page_scroll` and no scroll
 /// container scrolled.
 pub fn rasterize(list: &DisplayList, height: u32, page_scroll: f32) -> anyhow::Result<RgbaImage> {
@@ -2329,6 +2512,7 @@ pub fn rasterize_scrolled(
         page_scroll.is_finite() && page_scroll >= 0.,
         "invalid scroll offset"
     );
+    let page_scroll = snap_scroll(page_scroll);
     let (bands, pad) = band_plan(list, height, page_scroll, offsets, super::cores());
     Ok(rasterize_in_bands(
         list,
@@ -2505,7 +2689,19 @@ fn band_reach(
             DisplayItem::PushFixed => shifts.push((0., page_scroll)),
             DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
             DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
-            DisplayItem::PushClip { rect, .. } => clips.push(clip.intersect(scrolled(rect))),
+            DisplayItem::PushClip { rect, .. } => {
+                let next = clip.intersect(scrolled(rect));
+                if next.width <= 0. || next.height <= 0. {
+                    index = skip_group(
+                        &list.items,
+                        index + 1,
+                        |i| matches!(i, DisplayItem::PushClip { .. }),
+                        |i| matches!(i, DisplayItem::PopClip),
+                    );
+                    continue;
+                }
+                clips.push(next);
+            }
             DisplayItem::PopClip => {
                 if clips.len() > 1 {
                     clips.pop();
@@ -2615,6 +2811,7 @@ pub fn image_rows(
     page_scroll: f32,
     changed: impl Fn(usize) -> bool,
 ) -> Option<Vec<(u32, u32)>> {
+    let page_scroll = snap_scroll(page_scroll);
     if !rows_local(list) {
         return None;
     }
@@ -2659,6 +2856,7 @@ pub fn rerasterize_rows(
     offsets: &ScrollOffsets,
     (top, bottom): (u32, u32),
 ) {
+    let page_scroll = snap_scroll(page_scroll);
     let height = image.height();
     let bottom = bottom.min(height);
     if top >= bottom || image.width() != list.width {
@@ -2681,6 +2879,7 @@ pub fn rerasterize_images(
     offsets: &ScrollOffsets,
     changed: impl Fn(usize) -> bool,
 ) -> bool {
+    let page_scroll = snap_scroll(page_scroll);
     let (width, height) = image.dimensions();
     if width != list.width || height == 0 {
         return false;
@@ -3044,8 +3243,9 @@ pub fn rerasterize_images(
 /// Shifts `image` (a raster of `list` at `old_scroll`) to `new_scroll` by
 /// moving the already-rasterized rows and re-rasterizing only the newly
 /// exposed strip plus any fixed/sticky bands. Returns `false` if a full
-/// raster is needed (non-integer scroll delta, large scroll, or incompatible
-/// transforms).
+/// raster is needed (large scroll or incompatible transforms). Both
+/// `old_scroll` and `new_scroll` are snapped to integer physical pixels via
+/// [`snap_scroll`], matching [`rasterize_scrolled`] identically.
 pub fn scroll_image(
     list: &DisplayList,
     image: &mut RgbaImage,
@@ -3057,11 +3257,13 @@ pub fn scroll_image(
     if width != list.width || height == 0 || !old_scroll.is_finite() || !new_scroll.is_finite() {
         return false;
     }
+    let old_scroll = snap_scroll(old_scroll);
+    let new_scroll = snap_scroll(new_scroll);
     let delta = new_scroll - old_scroll;
-    let dy = delta.round() as i32;
-    if (delta - dy as f32).abs() > 1e-3 {
+    if !delta.is_finite() || delta.abs() >= height as f32 {
         return false;
     }
+    let dy = delta.round() as i32;
     if dy == 0 {
         return true;
     }
@@ -3103,7 +3305,9 @@ pub fn scroll_image(
         let mut shifts = Shifts::new(page_scroll);
         let mut pinned_depth = 0usize;
         let mut transforms: Vec<bool> = Vec::new();
-        for item in &list.items {
+        let mut index = 0usize;
+        while index < list.items.len() {
+            let item = &list.items[index];
             let clip = *clips.last().expect("clip stack never empties");
             let (scroll_x, scroll_y) = shifts.scroll();
             let scrolled = |r: &Rect| Rect {
@@ -3126,7 +3330,19 @@ pub fn scroll_image(
                 }
                 DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
                 DisplayItem::PopScroll => shifts.pop(),
-                DisplayItem::PushClip { rect, .. } => clips.push(clip.intersect(scrolled(rect))),
+                DisplayItem::PushClip { rect, .. } => {
+                    let next = clip.intersect(scrolled(rect));
+                    if next.width <= 0. || next.height <= 0. {
+                        index = skip_group(
+                            &list.items,
+                            index + 1,
+                            |i| matches!(i, DisplayItem::PushClip { .. }),
+                            |i| matches!(i, DisplayItem::PopClip),
+                        );
+                        continue;
+                    }
+                    clips.push(next);
+                }
                 DisplayItem::PopClip => {
                     if clips.len() > 1 {
                         clips.pop();
@@ -3205,6 +3421,7 @@ pub fn scroll_image(
                 }
                 _ => {}
             }
+            index += 1;
         }
     };
     // Old fixed/sticky pixels moved by -dy when we shift the framebuffer, so
@@ -3567,6 +3784,7 @@ pub fn rerasterize_diff(
     page_scroll: f32,
     offsets: &ScrollOffsets,
 ) -> bool {
+    let page_scroll = snap_scroll(page_scroll);
     let (width, height) = image.dimensions();
     if width != new.width || old.width != new.width || height == 0 {
         return false;
@@ -4142,6 +4360,33 @@ enum TransformMode {
     Flattened,
 }
 
+#[inline(always)]
+fn intersects_clip(
+    r: &Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+    clip: Rect,
+    clip_x1: f32,
+    clip_y1: f32,
+) -> bool {
+    let ry = r.y - scroll_y;
+    if ry >= clip_y1 || ry + r.height <= clip.y || r.height <= 0. {
+        return false;
+    }
+    let rx = r.x - scroll_x;
+    rx < clip_x1 && rx + r.width > clip.x && r.width > 0.
+}
+
+#[inline(always)]
+fn clip_bounds_i32(clip: Rect, width: usize, height: usize) -> [i32; 4] {
+    [
+        (clip.x.round() as i32).max(0),
+        (clip.y.round() as i32).max(0),
+        ((clip.x + clip.width).round() as i32).min(width as i32),
+        ((clip.y + clip.height).round() as i32).min(height as i32),
+    ]
+}
+
 /// Rasterizes the viewport sub-rectangle `[left, left + width) × [top, top + rows)`.
 #[allow(clippy::too_many_arguments)]
 fn rasterize_rect(
@@ -4161,34 +4406,303 @@ fn rasterize_rect(
         width: width as f32,
         height: rows as f32,
     };
+    let left_f = left as f32;
+    let top_f = top as f32;
     let mut clips = vec![band];
     let mut clip_masks: Vec<Option<RoundedClipMask>> = Vec::new();
     let mut shifts = Shifts::new(page_scroll);
     let mut transforms: Vec<TransformMode> = Vec::new();
+    let mut clip = band;
+    let mut clip_x1 = band.x + band.width;
+    let mut clip_y1 = band.y + band.height;
+    let mut clip_i32 = clip_bounds_i32(clip, canvas.width, canvas.height);
+    let (sx0, sy0) = shifts.scroll();
+    let mut scroll_x = sx0 + left_f;
+    let mut scroll_y = sy0 + top_f;
     let mut index = 0usize;
     while index < list.items.len() {
         let item = &list.items[index];
-        let clip = *clips.last().expect("clip stack never empties");
-        let (scroll_x, scroll_y) = shifts.scroll();
-        // Region coordinates: the viewport's, moved by the region's origin.
-        let scroll_x = scroll_x + left as f32;
-        let scroll_y = scroll_y + top as f32;
-        let scrolled = |r: &Rect| Rect {
-            x: r.x - scroll_x,
-            y: r.y - scroll_y,
-            ..*r
-        };
         match item {
-            DisplayItem::PushSticky { sticky, container } => {
-                shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32))
+            DisplayItem::Anchor { .. }
+            | DisplayItem::HitRegion { .. }
+            | DisplayItem::BoxFragment { .. } => {}
+            DisplayItem::Rect { rect, color } => {
+                if color[3] != 0 && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                {
+                    let r = clip.intersect(Rect {
+                        x: rect.x - scroll_x,
+                        y: rect.y - scroll_y,
+                        ..*rect
+                    });
+                    let (x0, y0) = (r.x.round().max(0.) as usize, r.y.round().max(0.) as usize);
+                    let (x1, y1) = (
+                        (r.x + r.width).round().max(0.) as usize,
+                        (r.y + r.height).round().max(0.) as usize,
+                    );
+                    canvas.fill_rect(x0, y0, x1, y1, *color);
+                }
             }
-            DisplayItem::PushFixed => shifts.push((0., page_scroll)),
-            DisplayItem::PushScroll { node } => shifts.push_scroll(*node, offsets),
+            DisplayItem::Text {
+                x,
+                baseline,
+                text,
+                size,
+                face,
+                color,
+                letter_spacing,
+                ..
+            } => {
+                let by = baseline - scroll_y;
+                if color[3] == 0
+                    || text.is_empty()
+                    || by + size < clip.y
+                    || by - size > clip_y1
+                    || x - scroll_x > clip_x1
+                    || clip_i32[0] >= clip_i32[2]
+                    || clip_i32[1] >= clip_i32[3]
+                {
+                    index += 1;
+                    continue;
+                }
+                let shaped = super::text::shape(text, *face, *size);
+                let base_x = x - scroll_x;
+                for (i, glyph) in shaped.glyphs.iter().enumerate() {
+                    let bitmap = super::text::glyph(glyph.font, glyph.id, *size);
+                    let pen = base_x + glyph.x + letter_spacing * i as f32;
+                    let gleft = pen.round() as i32 + bitmap.left;
+                    let gtop = (by - glyph.y).round() as i32 + bitmap.top;
+                    canvas.blit_glyph(&bitmap, gleft, gtop, *color, clip_i32);
+                }
+            }
+            DisplayItem::RoundedRect { rect, radii, color } => {
+                if color[3] != 0 && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                {
+                    let r = Rect {
+                        x: rect.x - scroll_x,
+                        y: rect.y - scroll_y,
+                        ..*rect
+                    };
+                    fill_rrect(&mut canvas, r, *radii, *color, clip);
+                }
+            }
+            DisplayItem::Quad {
+                rect,
+                points,
+                color,
+            } => {
+                if color[3] != 0 && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                {
+                    let r = Rect {
+                        x: rect.x - scroll_x,
+                        y: rect.y - scroll_y,
+                        ..*rect
+                    };
+                    fill_quad(&mut canvas, r, *points, *color, clip);
+                }
+            }
+            DisplayItem::RoundedBorder {
+                outer,
+                outer_radii,
+                inner,
+                inner_radii,
+                color,
+            } => {
+                if color[3] != 0
+                    && intersects_clip(outer, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                {
+                    let outer_s = Rect {
+                        x: outer.x - scroll_x,
+                        y: outer.y - scroll_y,
+                        ..*outer
+                    };
+                    let inner_s = Rect {
+                        x: inner.x - scroll_x,
+                        y: inner.y - scroll_y,
+                        ..*inner
+                    };
+                    fill_ring(
+                        &mut canvas,
+                        outer_s,
+                        *outer_radii,
+                        inner_s,
+                        *inner_radii,
+                        *color,
+                        clip,
+                    );
+                }
+            }
+            DisplayItem::BoxShadow {
+                rect,
+                radii,
+                offset,
+                blur,
+                spread,
+                color,
+                inset,
+            } => {
+                if color[3] != 0 {
+                    let visible = if *inset {
+                        intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                    } else {
+                        let margin = (blur / 2. * 3.).ceil() + 1.;
+                        let expand = spread + margin;
+                        let area = Rect {
+                            x: rect.x + offset.0 - expand,
+                            y: rect.y + offset.1 - expand,
+                            width: (rect.width + 2. * spread).max(0.) + 2. * margin,
+                            height: (rect.height + 2. * spread).max(0.) + 2. * margin,
+                        };
+                        intersects_clip(&area, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                    };
+                    if visible {
+                        let r = Rect {
+                            x: rect.x - scroll_x,
+                            y: rect.y - scroll_y,
+                            ..*rect
+                        };
+                        box_shadow(
+                            &mut canvas,
+                            r,
+                            *radii,
+                            *offset,
+                            *blur,
+                            *spread,
+                            *color,
+                            *inset,
+                            clip,
+                        );
+                    }
+                }
+            }
+            DisplayItem::MaskedColor {
+                rect,
+                image,
+                origin,
+                tile,
+                repeat,
+                color,
+            } => {
+                if color[3] != 0 && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                {
+                    let r = Rect {
+                        x: rect.x - scroll_x,
+                        y: rect.y - scroll_y,
+                        ..*rect
+                    };
+                    if let Some(image) = painted_pixels(list, *image, clip, r) {
+                        let origin = (origin.0 - scroll_x, origin.1 - scroll_y);
+                        draw_masked(
+                            &mut canvas,
+                            r,
+                            image,
+                            origin,
+                            *tile,
+                            *repeat,
+                            *color,
+                            clip,
+                        );
+                    }
+                }
+            }
+            DisplayItem::BackgroundImage {
+                rect,
+                radii,
+                image,
+                origin,
+                tile,
+                repeat,
+            } => {
+                if intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1) {
+                    let r = Rect {
+                        x: rect.x - scroll_x,
+                        y: rect.y - scroll_y,
+                        ..*rect
+                    };
+                    if let Some(image) = painted_pixels(list, *image, clip, r) {
+                        let origin = (origin.0 - scroll_x, origin.1 - scroll_y);
+                        draw_background(
+                            &mut canvas,
+                            r,
+                            *radii,
+                            image,
+                            origin,
+                            *tile,
+                            *repeat,
+                            clip,
+                        );
+                    }
+                }
+            }
+            DisplayItem::Image { rect, image } => {
+                if intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1) {
+                    let r = Rect {
+                        x: rect.x - scroll_x,
+                        y: rect.y - scroll_y,
+                        ..*rect
+                    };
+                    if let Some(image) = painted_pixels(list, *image, clip, r) {
+                        draw_image(&mut canvas, r, image, clip);
+                    }
+                }
+            }
+            DisplayItem::LinearGradient {
+                rect,
+                radii,
+                direction,
+                stops,
+                repeating,
+            } => {
+                if !stops.is_empty()
+                    && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                {
+                    let r = Rect {
+                        x: rect.x - scroll_x,
+                        y: rect.y - scroll_y,
+                        ..*rect
+                    };
+                    linear_gradient(
+                        &mut canvas,
+                        r,
+                        *radii,
+                        *direction,
+                        stops,
+                        *repeating,
+                        clip,
+                    );
+                }
+            }
+            DisplayItem::PushSticky { sticky, container } => {
+                shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32));
+                let (sx, sy) = shifts.scroll();
+                scroll_x = sx + left_f;
+                scroll_y = sy + top_f;
+            }
+            DisplayItem::PushFixed => {
+                shifts.push((0., page_scroll));
+                let (sx, sy) = shifts.scroll();
+                scroll_x = sx + left_f;
+                scroll_y = sy + top_f;
+            }
+            DisplayItem::PushScroll { node } => {
+                shifts.push_scroll(*node, offsets);
+                let (sx, sy) = shifts.scroll();
+                scroll_x = sx + left_f;
+                scroll_y = sy + top_f;
+            }
             // Layout flattens groups before returning a display list.
             DisplayItem::Group { .. } => debug_assert!(false, "unflattened display group"),
-            DisplayItem::PopSticky | DisplayItem::PopScroll => shifts.pop(),
+            DisplayItem::PopSticky | DisplayItem::PopScroll => {
+                shifts.pop();
+                let (sx, sy) = shifts.scroll();
+                scroll_x = sx + left_f;
+                scroll_y = sy + top_f;
+            }
             DisplayItem::PushClip { rect, radii } => {
-                let r = scrolled(rect);
+                let r = Rect {
+                    x: rect.x - scroll_x,
+                    y: rect.y - scroll_y,
+                    ..*rect
+                };
                 let next = clip.intersect(r);
                 if next.width <= 0. || next.height <= 0. {
                     index = skip_group(
@@ -4200,6 +4714,10 @@ fn rasterize_rect(
                     continue;
                 }
                 clips.push(next);
+                clip = next;
+                clip_x1 = clip.x + clip.width;
+                clip_y1 = clip.y + clip.height;
+                clip_i32 = clip_bounds_i32(clip, canvas.width, canvas.height);
                 let mask = if radii.iter().any(|&(rx, ry)| rx > 0. && ry > 0.) {
                     Some(canvas.save_rounded_corners(r, *radii, next))
                 } else {
@@ -4213,11 +4731,12 @@ fn rasterize_rect(
                 }
                 if clips.len() > 1 {
                     clips.pop();
+                    clip = *clips.last().expect("clip stack never empties");
+                    clip_x1 = clip.x + clip.width;
+                    clip_y1 = clip.y + clip.height;
+                    clip_i32 = clip_bounds_i32(clip, canvas.width, canvas.height);
                 }
             }
-            DisplayItem::Anchor { .. }
-            | DisplayItem::HitRegion { .. }
-            | DisplayItem::BoxFragment { .. } => {}
             DisplayItem::PushOpacity { opacity } => {
                 if *opacity <= 0. || clip.width <= 0. || clip.height <= 0. {
                     index = skip_group(
@@ -4232,11 +4751,23 @@ fn rasterize_rect(
             }
             DisplayItem::PopOpacity | DisplayItem::PopFilter => canvas.pop_layer(),
             DisplayItem::PopTransform => match transforms.pop() {
-                Some(TransformMode::Shift) => shifts.pop(),
+                Some(TransformMode::Shift) => {
+                    shifts.pop();
+                    let (sx, sy) = shifts.scroll();
+                    scroll_x = sx + left_f;
+                    scroll_y = sy + top_f;
+                }
                 Some(TransformMode::Layer) => {
                     canvas.pop_layer();
                     shifts.pop();
+                    let (sx, sy) = shifts.scroll();
+                    scroll_x = sx + left_f;
+                    scroll_y = sy + top_f;
                     clips.pop();
+                    clip = *clips.last().expect("clip stack never empties");
+                    clip_x1 = clip.x + clip.width;
+                    clip_y1 = clip.y + clip.height;
+                    clip_i32 = clip_bounds_i32(clip, canvas.width, canvas.height);
                 }
                 Some(TransformMode::Flattened) | None => canvas.pop_layer(),
             },
@@ -4250,7 +4781,7 @@ fn rasterize_rect(
                     );
                     continue;
                 }
-                canvas.push_filter(filters.clone());
+                canvas.push_filter(filters);
             }
             DisplayItem::PushTransform { matrix } => {
                 if clip.width <= 0. || clip.height <= 0. || is_singular(*matrix) {
@@ -4264,6 +4795,9 @@ fn rasterize_rect(
                 }
                 if let Some((tx, ty)) = is_translation(*matrix) {
                     shifts.push((tx, ty));
+                    let (sx, sy) = shifts.scroll();
+                    scroll_x = sx + left_f;
+                    scroll_y = sy + top_f;
                     transforms.push(TransformMode::Shift);
                     index += 1;
                     continue;
@@ -4273,7 +4807,11 @@ fn rasterize_rect(
                 // clip applies in viewport coordinates when it composites.
                 let m = to_viewport(*matrix, scroll_x, scroll_y);
                 let end = group_end(&list.items, index + 1);
-                let content = group_bounds(&list.items, index + 1).map(|r| scrolled(&r));
+                let content = group_bounds(&list.items, index + 1).map(|r| Rect {
+                    x: r.x - scroll_x,
+                    y: r.y - scroll_y,
+                    ..r
+                });
                 let (moving, filter_pad) = transform_group_scan(
                     &list.items[index + 1..end],
                     offsets,
@@ -4303,180 +4841,17 @@ fn rasterize_rect(
                 let pushed = canvas.push_transform(moved, clip);
                 if pushed {
                     shifts.push((-ox, -oy));
+                    let (sx, sy) = shifts.scroll();
+                    scroll_x = sx + left_f;
+                    scroll_y = sy + top_f;
                     clips.push(band);
+                    clip = band;
+                    clip_x1 = clip.x + clip.width;
+                    clip_y1 = clip.y + clip.height;
+                    clip_i32 = clip_bounds_i32(clip, canvas.width, canvas.height);
                     transforms.push(TransformMode::Layer);
                 } else {
                     transforms.push(TransformMode::Flattened);
-                }
-            }
-            DisplayItem::Rect { rect, color } => {
-                let r = clip.intersect(scrolled(rect));
-                let (x0, y0) = (r.x.round().max(0.) as usize, r.y.round().max(0.) as usize);
-                let (x1, y1) = (
-                    (r.x + r.width).round().max(0.) as usize,
-                    (r.y + r.height).round().max(0.) as usize,
-                );
-                canvas.fill_rect(x0, y0, x1, y1, *color);
-            }
-            DisplayItem::RoundedRect { rect, radii, color } => {
-                fill_rrect(&mut canvas, scrolled(rect), *radii, *color, clip)
-            }
-            DisplayItem::Quad {
-                rect,
-                points,
-                color,
-            } => fill_quad(&mut canvas, scrolled(rect), *points, *color, clip),
-            DisplayItem::RoundedBorder {
-                outer,
-                outer_radii,
-                inner,
-                inner_radii,
-                color,
-            } => fill_ring(
-                &mut canvas,
-                scrolled(outer),
-                *outer_radii,
-                scrolled(inner),
-                *inner_radii,
-                *color,
-                clip,
-            ),
-            DisplayItem::BoxShadow {
-                rect,
-                radii,
-                offset,
-                blur,
-                spread,
-                color,
-                inset,
-            } => box_shadow(
-                &mut canvas,
-                scrolled(rect),
-                *radii,
-                *offset,
-                *blur,
-                *spread,
-                *color,
-                *inset,
-                clip,
-            ),
-            DisplayItem::MaskedColor {
-                rect,
-                image,
-                origin,
-                tile,
-                repeat,
-                color,
-            } => {
-                if let Some(image) = painted_pixels(list, *image, clip, scrolled(rect)) {
-                    let origin = (origin.0 - scroll_x, origin.1 - scroll_y);
-                    draw_masked(
-                        &mut canvas,
-                        scrolled(rect),
-                        image,
-                        origin,
-                        *tile,
-                        *repeat,
-                        *color,
-                        clip,
-                    );
-                }
-            }
-            DisplayItem::BackgroundImage {
-                rect,
-                radii,
-                image,
-                origin,
-                tile,
-                repeat,
-            } => {
-                if let Some(image) = painted_pixels(list, *image, clip, scrolled(rect)) {
-                    let origin = (origin.0 - scroll_x, origin.1 - scroll_y);
-                    draw_background(
-                        &mut canvas,
-                        scrolled(rect),
-                        *radii,
-                        image,
-                        origin,
-                        *tile,
-                        *repeat,
-                        clip,
-                    );
-                }
-            }
-            DisplayItem::Image { rect, image } => {
-                if let Some(image) = painted_pixels(list, *image, clip, scrolled(rect)) {
-                    draw_image(&mut canvas, scrolled(rect), image, clip);
-                }
-            }
-            DisplayItem::LinearGradient {
-                rect,
-                radii,
-                direction,
-                stops,
-                repeating,
-            } => linear_gradient(
-                &mut canvas,
-                scrolled(rect),
-                *radii,
-                *direction,
-                stops,
-                *repeating,
-                clip,
-            ),
-            DisplayItem::Text {
-                x,
-                baseline,
-                text,
-                size,
-                face,
-                color,
-                letter_spacing,
-                ..
-            } => {
-                if baseline - scroll_y + size < clip.y
-                    || baseline - scroll_y - size > clip.y + clip.height
-                    || x - scroll_x > clip.x + clip.width
-                {
-                    index += 1;
-                    continue;
-                }
-                let (cx0, cy0) = (clip.x.round() as i32, clip.y.round() as i32);
-                let (cx1, cy1) = (
-                    (clip.x + clip.width).round() as i32,
-                    (clip.y + clip.height).round() as i32,
-                );
-                let shaped = super::text::shape(text, *face, *size);
-                for (i, glyph) in shaped.glyphs.iter().enumerate() {
-                    let bitmap = super::text::glyph(glyph.font, glyph.id, *size);
-                    let pen = x - scroll_x + glyph.x + letter_spacing * i as f32;
-                    let left = pen.round() as i32 + bitmap.left;
-                    let top = (baseline - scroll_y - glyph.y).round() as i32 + bitmap.top;
-                    for row in 0..bitmap.height {
-                        let y = top + row as i32;
-                        if !(cy0..cy1).contains(&y) || y < 0 || y as usize >= canvas.height {
-                            continue;
-                        }
-                        for col in 0..bitmap.width {
-                            let x = left + col as i32;
-                            if !((cx0..cx1).contains(&x) && x >= 0 && (x as usize) < canvas.width) {
-                                continue;
-                            }
-                            let at = row * bitmap.width + col;
-                            if let Some(pixels) = &bitmap.color {
-                                // Color glyphs keep their colors; the text
-                                // color's alpha still fades them.
-                                let opacity = f32::from(color[3]) / 255.;
-                                let pixel = &pixels[at * 4..at * 4 + 4];
-                                canvas.blend_premultiplied(x as usize, y as usize, pixel, opacity);
-                            } else {
-                                let coverage = f32::from(bitmap.coverage[at]) / 255.;
-                                if coverage > 0. {
-                                    canvas.blend(x as usize, y as usize, *color, coverage);
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -4615,7 +4990,7 @@ mod tests {
                     };
                     canvas.push_transform([1., 0., 0., 1., 0., 0.], everywhere);
                 }
-                _ => canvas.push_filter(Vec::new()),
+                _ => canvas.push_filter(&[]),
             }
             assert!(canvas.layers.len() <= MAX_LAYERS + 1);
         }
@@ -5298,5 +5673,267 @@ mod tests {
         // Straight edges outside the 16px corner radius remain solid red.
         assert_eq!(img.get_pixel(50, 10).0, [220, 30, 30, 255]);
         assert_eq!(img.get_pixel(10, 40).0, [220, 30, 30, 255]);
+    }
+
+    #[test]
+    fn blit_glyph_matches_blend_and_clips_cleanly() {
+        let coverage: Vec<u8> = (0..64).map(|i| ((i * 4) as u8).min(255)).collect();
+        let bitmap = super::text::GlyphBitmap {
+            left: 0,
+            top: 0,
+            width: 8,
+            height: 8,
+            coverage: coverage.clone(),
+            color: None,
+        };
+        let clip = [2, 2, 12, 12];
+        for (color, in_opacity_layer) in [
+            ([30, 90, 200, 255], false),
+            ([30, 90, 200, 140], false),
+            ([200, 40, 20, 255], true),
+            ([200, 40, 20, 160], true),
+        ] {
+            let mut fast = Canvas::new(16, 16);
+            let mut ref_canvas = Canvas::new(16, 16);
+            fast.fill_rect(0, 0, 16, 16, [240, 230, 210, 255]);
+            ref_canvas.fill_rect(0, 0, 16, 16, [240, 230, 210, 255]);
+            if in_opacity_layer {
+                fast.push_layer(0.75);
+                ref_canvas.push_layer(0.75);
+            }
+            for (left, top) in [(-3, -2), (0, 1), (6, 7), (14, 14)] {
+                fast.blit_glyph(&bitmap, left, top, color, clip);
+                for row in 0..bitmap.height {
+                    let y = top + row as i32;
+                    if !(clip[1]..clip[3]).contains(&y) || y < 0 || y >= 16 {
+                        continue;
+                    }
+                    for col in 0..bitmap.width {
+                        let x = left + col as i32;
+                        if !(clip[0]..clip[2]).contains(&x) || x < 0 || x >= 16 {
+                            continue;
+                        }
+                        let cov = f32::from(bitmap.coverage[row * bitmap.width + col]) / 255.;
+                        if cov > 0. {
+                            ref_canvas.blend(x as usize, y as usize, color, cov);
+                        }
+                    }
+                }
+            }
+            let fast_img = fast.into_image();
+            let ref_img = ref_canvas.into_image();
+            for y in 0..16 {
+                for x in 0..16 {
+                    let a = fast_img.get_pixel(x, y).0;
+                    let b = ref_img.get_pixel(x, y).0;
+                    for ch in 0..4 {
+                        assert!(
+                            a[ch].abs_diff(b[ch]) <= 1,
+                            "pixel ({x},{y}) ch {ch} color={color:?} layer={in_opacity_layer}: fast={a:?} ref={b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_image_handles_fractional_scales_without_seams() {
+        let doc = crate::dom::Document::new();
+        let node = doc.root;
+        let mut items = vec![DisplayItem::Rect {
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: 120.,
+                height: 600.,
+            },
+            color: [248, 248, 250, 255],
+        }];
+        for i in 0..24 {
+            let y = 30. + i as f32 * 22.;
+            items.push(DisplayItem::RoundedRect {
+                rect: Rect {
+                    x: 8.,
+                    y,
+                    width: 104.,
+                    height: 16.,
+                },
+                radii: [(4., 4.); 4],
+                color: [(i * 17 % 255) as u8, 120, 200, 255],
+            });
+            items.push(DisplayItem::Text {
+                node,
+                x: 14.,
+                baseline: y + 12.,
+                text: format!("Line {i}").into(),
+                size: 12.,
+                face: Face::Sans,
+                color: [20, 20, 30, 255],
+                href: None,
+                letter_spacing: 0.,
+            });
+        }
+        // Fixed header + sticky banner.
+        items.push(DisplayItem::PushFixed);
+        items.push(DisplayItem::Rect {
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: 120.,
+                height: 20.,
+            },
+            color: [20, 40, 80, 255],
+        });
+        items.push(DisplayItem::PopSticky);
+        items.push(DisplayItem::PushSticky {
+            sticky: StickyBox {
+                rect: Rect {
+                    x: 8.,
+                    y: 70.,
+                    width: 104.,
+                    height: 18.,
+                },
+                margin: [0.; 4],
+                top: Some(22.),
+                bottom: None,
+                min_x: None,
+                max_x: None,
+            },
+            container: Some(Rect {
+                x: 0.,
+                y: 20.,
+                width: 120.,
+                height: 500.,
+            }),
+        });
+        items.push(DisplayItem::Rect {
+            rect: Rect {
+                x: 8.,
+                y: 70.,
+                width: 104.,
+                height: 18.,
+            },
+            color: [220, 60, 40, 255],
+        });
+        items.push(DisplayItem::PopSticky);
+
+        let dl = DisplayList {
+            items,
+            boxes: Vec::new(),
+            content_height: 600.,
+            width: 120,
+            images: Vec::new(),
+        };
+        let offsets = ScrollOffsets::default();
+        // Simulate 125% HiDPI wheel steps: fractional physical scroll offsets.
+        let scrolls = [0.0f32, 37.5, 75.0, 112.5, 131.25, 93.75, 56.25, 18.75, 0.0];
+        let mut img = rasterize_scrolled(&dl, 180, scrolls[0], &offsets).unwrap();
+        for pair in scrolls.windows(2) {
+            assert!(
+                scroll_image(&dl, &mut img, pair[0], pair[1], &offsets),
+                "fractional scroll {} -> {} should take fast path",
+                pair[0],
+                pair[1]
+            );
+            let full = rasterize_scrolled(&dl, 180, pair[1], &offsets).unwrap();
+            assert_eq!(
+                img, full,
+                "fractional scroll {} -> {} must match full raster",
+                pair[0], pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn off_band_clipped_subtrees_preserve_stack_balance() {
+        let doc = crate::dom::Document::new();
+        let scroll_node = doc.root;
+        let mut items = vec![
+            DisplayItem::Rect {
+                rect: Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 128.,
+                    height: 320.,
+                },
+                color: [255, 255, 255, 255],
+            },
+            // Off-band clipped subtree containing every push/pop container kind.
+            DisplayItem::PushClip {
+                rect: Rect {
+                    x: 0.,
+                    y: 260.,
+                    width: 128.,
+                    height: 40.,
+                },
+                radii: [(6., 6.); 4],
+            },
+            DisplayItem::PushOpacity { opacity: 0.5 },
+            DisplayItem::PushFilter {
+                filters: vec![FilterOp::Blur(2.)],
+            },
+            DisplayItem::PushTransform {
+                matrix: [1., 0., 0., 1., 10., 10.],
+            },
+            DisplayItem::PushScroll { node: scroll_node },
+            DisplayItem::PushFixed,
+            DisplayItem::Rect {
+                rect: Rect {
+                    x: 10.,
+                    y: 265.,
+                    width: 50.,
+                    height: 20.,
+                },
+                color: [0, 180, 0, 255],
+            },
+            DisplayItem::PopSticky,
+            DisplayItem::PopScroll,
+            DisplayItem::PopTransform,
+            DisplayItem::PopFilter,
+            DisplayItem::PopOpacity,
+            DisplayItem::PopClip,
+            // Visible item after the skipped subtree must paint at exact position.
+            DisplayItem::Rect {
+                rect: Rect {
+                    x: 16.,
+                    y: 20.,
+                    width: 40.,
+                    height: 30.,
+                },
+                color: [200, 30, 30, 255],
+            },
+        ];
+        // Also an off-band opacity+filter group outside PushClip (tests lazy layers).
+        items.extend([
+            DisplayItem::PushOpacity { opacity: 0.6 },
+            DisplayItem::PushFilter {
+                filters: vec![FilterOp::Grayscale(1.)],
+            },
+            DisplayItem::RoundedRect {
+                rect: Rect {
+                    x: 10.,
+                    y: 280.,
+                    width: 40.,
+                    height: 20.,
+                },
+                radii: [(4., 4.); 4],
+                color: [30, 30, 200, 255],
+            },
+            DisplayItem::PopFilter,
+            DisplayItem::PopOpacity,
+        ]);
+        let dl = DisplayList {
+            items,
+            boxes: Vec::new(),
+            content_height: 320.,
+            width: 128,
+            images: Vec::new(),
+        };
+        let offsets = ScrollOffsets::default();
+        let single = rasterize_in_bands(&dl, 200, 0., &offsets, 1, 0);
+        let banded = rasterize_in_bands(&dl, 200, 0., &offsets, 4, 0);
+        assert_eq!(single, banded);
+        assert_eq!(single.get_pixel(20, 25).0, [200, 30, 30, 255]);
     }
 }

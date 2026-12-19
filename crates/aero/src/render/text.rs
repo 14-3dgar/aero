@@ -697,7 +697,15 @@ impl LoadedFont {
             return empty;
         };
         let transform = tiny_skia::Transform::from_translate(-left as f32, -top as f32);
-        mask.fill_path(&path, tiny_skia::FillRule::Winding, true, transform);
+        let Some(path) = path.transform(transform) else {
+            return empty;
+        };
+        mask.fill_path(
+            &path,
+            tiny_skia::FillRule::Winding,
+            true,
+            tiny_skia::Transform::identity(),
+        );
         GlyphBitmap {
             left,
             top,
@@ -756,32 +764,71 @@ impl LoadedFont {
 
 /// A cached glyph bitmap for `font` glyph `id` at `size` px.
 pub fn glyph(font_id: FontId, id: u16, size: f32) -> Arc<GlyphBitmap> {
+    use std::hash::BuildHasher;
     /// Bitmaps and their total coverage bytes: huge font sizes make huge
     /// bitmaps, so the cache is bounded by bytes as well as entries.
-    type Cache = (HashMap<(FontId, u16, u32), Arc<GlyphBitmap>>, usize);
-    const MAX_ENTRIES: usize = 20_000;
-    const MAX_BYTES: usize = 64 << 20;
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new((HashMap::new(), 0)));
+    type Key = (FontId, u16, u32);
+    type Shard = (aero_style::FxHashMap<Key, Arc<GlyphBitmap>>, usize);
+    const SHARDS: usize = 32;
+    const MAX_ENTRIES: usize = 20_000 / SHARDS;
+    const MAX_BYTES: usize = (64 << 20) / SHARDS;
+    const L1_MAX_ENTRIES: usize = 512;
+    const L1_MAX_BYTES: usize = 2 << 20;
+    const L1_MAX_ENTRY_BYTES: usize = 64 << 10;
+    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+    thread_local! {
+        static L1: std::cell::RefCell<Shard> =
+            std::cell::RefCell::new((aero_style::FxHashMap::default(), 0));
+    }
     let key = (font_id, id, size.to_bits());
-    if let Some(hit) = cache.lock().expect("glyph cache").0.get(&key) {
-        return hit.clone();
+    if let Some(hit) = L1.with_borrow(|(map, _)| map.get(&key).cloned()) {
+        return hit;
+    }
+    let hash = aero_style::FxBuildHasher.hash_one(key);
+    let shard_idx = (hash as usize ^ (hash >> 32) as usize) & (SHARDS - 1);
+    let cache = &CACHE.get_or_init(|| {
+        std::array::from_fn(|_| Mutex::new((aero_style::FxHashMap::default(), 0)))
+    })[shard_idx];
+    let insert_l1 = |key: Key, bitmap: &Arc<GlyphBitmap>, bytes: usize| {
+        if bytes <= L1_MAX_ENTRY_BYTES {
+            L1.with_borrow_mut(|(map, total)| {
+                if map.len() >= L1_MAX_ENTRIES || *total + bytes > L1_MAX_BYTES {
+                    map.clear();
+                    *total = 0;
+                }
+                if map.insert(key, bitmap.clone()).is_none() {
+                    *total += bytes;
+                }
+            });
+        }
+    };
+    if let Some(hit) = cache.lock().expect("glyph cache").0.get(&key).cloned() {
+        let bytes = hit.coverage.len() + hit.color.as_ref().map_or(0, Vec::len) + 64;
+        insert_l1(key, &hit, bytes);
+        return hit;
     }
     let bitmap = Arc::new(font(font_id).rasterize(id, size));
     let bytes = bitmap.coverage.len() + bitmap.color.as_ref().map_or(0, Vec::len) + 64;
-    // A bitmap larger than a quarter of the budget is not cached.
+    // A bitmap larger than a quarter of a shard's budget is not cached.
     if bytes > MAX_BYTES / 4 {
         return bitmap;
     }
-    let mut guard = cache.lock().expect("glyph cache");
-    let (map, total) = &mut *guard;
-    if map.len() >= MAX_ENTRIES || *total + bytes > MAX_BYTES {
-        map.clear();
-        *total = 0;
-    }
-    if map.insert(key, bitmap.clone()).is_none() {
-        *total += bytes;
-    }
+    let bitmap = {
+        let mut guard = cache.lock().expect("glyph cache");
+        let (map, total) = &mut *guard;
+        if let Some(existing) = map.get(&key) {
+            existing.clone()
+        } else {
+            if map.len() >= MAX_ENTRIES || *total + bytes > MAX_BYTES {
+                map.clear();
+                *total = 0;
+            }
+            map.insert(key, bitmap.clone());
+            *total += bytes;
+            bitmap
+        }
+    };
+    insert_l1(key, &bitmap, bytes);
     bitmap
 }
 
@@ -1325,12 +1372,20 @@ fn plan(
 }
 
 fn shape_uncached(text: &str, face: Face, size: f32) -> Shaped {
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Option<rustybuzz::UnicodeBuffer>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    const MAX_RECYCLED_RUN: usize = 16_384;
     let mut glyphs = Vec::new();
     let mut pen = 0f32;
     let mut rtl = false;
     for (font_id, range) in itemize(text, face) {
         let font = font(font_id);
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        let run_len = range.len();
+        let mut buffer = BUFFER
+            .with_borrow_mut(Option::take)
+            .unwrap_or_default();
         buffer.push_str(&text[range]);
         buffer.guess_segment_properties();
         let direction = buffer.direction();
@@ -1347,6 +1402,10 @@ fn shape_uncached(text: &str, face: Face, size: f32) -> Shaped {
             });
             pen += pos.x_advance as f32 * scale;
         }
+        if run_len <= MAX_RECYCLED_RUN {
+            let recycled = output.clear();
+            BUFFER.with_borrow_mut(|slot| *slot = Some(recycled));
+        }
     }
     let rtl = rtl || text.chars().any(is_rtl_char);
     Shaped {
@@ -1360,8 +1419,19 @@ fn shape_uncached(text: &str, face: Face, size: f32) -> Shaped {
 pub static SHAPE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[inline]
+fn shape_stats_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("AERO_TRACE").is_some()
+            || std::env::var_os("AERO_LAYOUT_TIMINGS").is_some()
+    })
+}
+
 pub fn shape(text: &str, face: Face, size: f32) -> Arc<Shaped> {
-    SHAPE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if shape_stats_enabled() {
+        SHAPE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     shape_inner(text, face, size)
 }
 
@@ -1369,41 +1439,82 @@ fn shape_inner(text: &str, face: Face, size: f32) -> Arc<Shaped> {
     use std::hash::BuildHasher;
     // Keyed by a hash of the text so lookups do not allocate; entries keep the text to
     // resolve collisions.
-    type Cache = aero_style::FxHashMap<(u64, Face, u32), Vec<(Box<str>, Arc<Shaped>)>>;
+    type Key = (u64, Face, u32);
+    type Cache = aero_style::FxHashMap<Key, Vec<(Arc<str>, Arc<Shaped>)>>;
+    type L1Cache = aero_style::FxHashMap<Key, (Arc<str>, Arc<Shaped>)>;
     // Sharded by the text hash: layout threads shape in parallel.
     const SHARDS: usize = 16;
+    const L1_MAX_ENTRIES: usize = 256;
+    const L1_MAX_COST: usize = 64 << 10;
     static CACHE: OnceLock<[Mutex<(Cache, usize)>; SHARDS]> = OnceLock::new();
+    thread_local! {
+        static L1: std::cell::RefCell<L1Cache> =
+            std::cell::RefCell::new(aero_style::FxHashMap::default());
+    }
     let hash = aero_style::FxBuildHasher.hash_one(text);
     let key = (hash, face, size.to_bits());
+    if let Some(hit) = L1.with_borrow(|l1| {
+        l1.get(&key)
+            .filter(|(t, _)| **t == *text)
+            .map(|(_, s)| s.clone())
+    }) {
+        return hit;
+    }
     let cache = &CACHE.get_or_init(Default::default)[(hash >> 32) as usize % SHARDS];
-    if let Some(hit) = cache
+    let cost = 96 + text.len() * 3;
+    let insert_l1 = |key: Key, text_arc: Arc<str>, shaped: &Arc<Shaped>| {
+        if cost <= L1_MAX_COST {
+            L1.with_borrow_mut(|l1| {
+                if l1.len() >= L1_MAX_ENTRIES {
+                    l1.clear();
+                }
+                l1.insert(key, (text_arc, shaped.clone()));
+            });
+        }
+    };
+    if let Some((hit_text, hit_shaped)) = cache
         .lock()
         .expect("shape cache")
         .0
         .get(&key)
         .and_then(|bucket| bucket.iter().find(|(t, _)| **t == *text))
+        .map(|(t, s)| (t.clone(), s.clone()))
     {
-        return hit.1.clone();
+        insert_l1(key, hit_text, &hit_shaped);
+        return hit_shaped;
     }
-    SHAPE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if shape_stats_enabled() {
+        SHAPE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let shaped = Arc::new(shape_uncached(text, face, size));
     // Bounded by approximate bytes (long texts shape into long runs) as
     // well as entries; a very long text is not cached at all.
     const MAX_BYTES: usize = (64 << 20) / SHARDS;
-    let cost = 96 + text.len() * 3;
     if cost > MAX_BYTES / 4 {
         return shaped;
     }
-    let mut guard = cache.lock().expect("shape cache");
-    let (map, bytes) = &mut *guard;
-    if *bytes + cost > MAX_BYTES || map.len() > 50_000 / SHARDS {
-        map.clear();
-        *bytes = 0;
-    }
-    map.entry(key)
-        .or_default()
-        .push((text.into(), shaped.clone()));
-    *bytes += cost;
+    let (text_arc, shaped) = {
+        let mut guard = cache.lock().expect("shape cache");
+        let (map, bytes) = &mut *guard;
+        if let Some((existing_text, existing_shaped)) = map
+            .get(&key)
+            .and_then(|bucket| bucket.iter().find(|(t, _)| **t == *text))
+        {
+            (existing_text.clone(), existing_shaped.clone())
+        } else {
+            if *bytes + cost > MAX_BYTES || map.len() > 50_000 / SHARDS {
+                map.clear();
+                *bytes = 0;
+            }
+            let text_arc: Arc<str> = text.into();
+            map.entry(key)
+                .or_default()
+                .push((text_arc.clone(), shaped.clone()));
+            *bytes += cost;
+            (text_arc, shaped)
+        }
+    };
+    insert_l1(key, text_arc, &shaped);
     shaped
 }
 
