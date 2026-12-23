@@ -1,10 +1,10 @@
 #![cfg(feature = "script")]
-//! The Fetch API (docs/speedometer/GAPS.md G2): fetch() through the agent's
+//! The Fetch API: fetch() through the agent's
 //! resource loader with Headers, Request and Response; relative URLs against
 //! `<base>` and an about:srcdoc child's inherited base; network errors,
 //! aborts, fetches after the load event and from discarded iframes; the
-//! renderer-process (IPC broker) path. Also G9: unhandled rejections inside
-//! awaited async chains are reported.
+//! renderer-process (IPC broker) path, and unhandled rejections inside
+//! awaited async chains.
 use aero::script::{ScriptEngine, ScriptResult, ScriptView, resources::ThreadedResources};
 use std::time::Duration;
 

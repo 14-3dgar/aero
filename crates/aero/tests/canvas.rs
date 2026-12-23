@@ -1,6 +1,6 @@
 #![cfg(feature = "script")]
-//! The canvas 2D context (GAPS.md G3) and `<canvas>` as a replaced element
-//! (G4): context identity, the drawing state, pixels read back through
+//! The canvas 2D context and `<canvas>` as a replaced element:
+//! context identity, the drawing state, pixels read back through
 //! getImageData, text metrics against layout, and the bitmap in the page's
 //! paint.
 use aero::script::{ScriptEngine, SessionAction};

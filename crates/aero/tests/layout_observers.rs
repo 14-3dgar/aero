@@ -1,6 +1,6 @@
 #![cfg(feature = "script")]
-//! ResizeObserver, IntersectionObserver and PerformanceObserver (GAPS.md G5,
-//! G6, G10): observations made in the rendering step after animation frame
+//! ResizeObserver, IntersectionObserver and PerformanceObserver:
+//! observations made in the rendering step after animation frame
 //! callbacks, against the document's layout (an 800x600 viewport).
 use aero::script::ScriptEngine;
 use std::time::Duration;

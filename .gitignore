@@ -5,9 +5,6 @@ target/
 # Generated renders, diagnostics, and benchmark artifacts.
 /artifacts/
 
-# Local agent settings.
-/.claude/settings.local.json
-
 # Local environment and credentials; keep shareable examples.
 .env
 .env.*

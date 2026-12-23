@@ -1,6 +1,6 @@
 #![cfg(feature = "script")]
 //! Shadow tree styling (CSS Scoping 1: scoped sheets, `:host`, `::slotted()`,
-//! flat-tree inheritance) and flat-tree layout (GAPS.md G7, G8).
+//! flat-tree inheritance) and flat-tree layout.
 use aero::script::{ScriptEngine, ScriptResult};
 use std::time::Duration;
 
