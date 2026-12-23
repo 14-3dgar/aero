@@ -3,6 +3,9 @@ name = "aero"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
 publish.workspace = true
 default-run = "aero"
 
@@ -34,7 +37,7 @@ cssparser = "0.38"
 anyhow = "1"
 html5ever = "=0.40.1"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 url = "2"
 base64 = "0.22"
 woff2-patched = "0.4"

@@ -874,7 +874,7 @@ impl Document {
     }
 
     /// Nodes named by pending mutation records or custom element reactions.
-    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    #[cfg_attr(not(feature = "script"), allow(dead_code, unused_mut))]
     fn named_elsewhere(&self) -> aero_style::FxHashSet<NodeId> {
         let mut named = self.observers.named_nodes();
         #[cfg(feature = "script")]
@@ -1240,7 +1240,6 @@ impl Document {
             self.adopt_into(child, owner);
         }
     }
-    #[cfg(feature = "script")]
     /// Whether the node's shadow-including root is any Document node of this
     /// arena (`isConnected`). Only `root` has a browsing context: script
     /// execution and stylesheet loading use `is_connected`.
@@ -1375,7 +1374,7 @@ impl Document {
             self.template_contents.insert(content);
         }
         // A node never inserted anywhere is a detached root too.
-        #[cfg(feature = "script")]
+        #[cfg(any(feature = "script", test))]
         self.detached.push(id);
         id
     }

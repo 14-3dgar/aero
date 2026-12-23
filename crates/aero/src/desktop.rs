@@ -24,6 +24,7 @@ mod downloads;
 mod history;
 mod instance;
 mod session;
+#[cfg(feature = "script")]
 mod uploads;
 
 const TAB_STRIP: f32 = 34.;
@@ -228,6 +229,7 @@ enum TabRequest {
     #[cfg(feature = "script")]
     DownloadUrl { url: String, filename: String },
     /// A file input of the page shown at `epoch` asks for files.
+    #[cfg(feature = "script")]
     PickFiles {
         epoch: u64,
         picker: aero::script::process::FilePicker,
@@ -613,6 +615,8 @@ impl Tab {
             Page::Static(page) => page.loading_resources,
             #[cfg(feature = "script")]
             Page::Live(live) => live.page.is_loading(),
+            #[cfg(not(feature = "script"))]
+            Page::Live(never) => match *never {},
         };
         resources.then_some(0.8)
     }
@@ -1643,6 +1647,7 @@ impl Browser {
                     })
                     .detach();
                 }
+                #[cfg(feature = "script")]
                 TabRequest::PickFiles { epoch, picker } => {
                     let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                         files: true,
@@ -4056,10 +4061,12 @@ impl Render for Browser {
         let zooms: Vec<f32> = self
             .tabs
             .iter()
-            .map(|tab| match tab.page {
+            .map(|tab| match &tab.page {
                 Page::Static(_) => 1.,
                 #[cfg(feature = "script")]
                 Page::Live(_) => self.zoom_of(&tab.shown_url()),
+                #[cfg(not(feature = "script"))]
+                Page::Live(never) => match *never {},
             })
             .collect();
         let mut geometry_changed = false;
