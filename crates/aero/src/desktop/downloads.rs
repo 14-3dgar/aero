@@ -41,6 +41,19 @@ impl Progress {
             .unwrap_or(State::Canceled)
     }
 
+    #[allow(dead_code)]
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn path(&self) -> Option<PathBuf> {
+        match self.state() {
+            State::Done(path) => Some(path),
+            _ => None,
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
     }
@@ -93,13 +106,180 @@ impl Progress {
 }
 
 /// "12.3 MB"
-fn byte_size(bytes: u64) -> String {
+pub(super) fn byte_size(bytes: u64) -> String {
     match bytes {
         0..1_000 => format!("{bytes} B"),
         1_000..1_000_000 => format!("{:.0} kB", bytes as f64 / 1e3),
         1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
         _ => format!("{:.2} GB", bytes as f64 / 1e9),
     }
+}
+
+/// Persisted completed download record in `<profile>/downloads.json`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Record {
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub finished_at: u64,
+}
+
+#[allow(dead_code)]
+const MAX_RECORDS: usize = 200;
+
+/// Persistent list of finished downloads (newest last on disk).
+#[allow(dead_code)]
+pub(super) struct DownloadHistory {
+    path: Option<PathBuf>,
+    pub(super) list: Vec<Record>,
+}
+
+#[allow(dead_code)]
+impl DownloadHistory {
+    pub(super) fn profile() -> Self {
+        Self::load(aero::profile::directory().map(|dir| dir.join("downloads.json")))
+    }
+
+    pub(super) fn load(path: Option<PathBuf>) -> Self {
+        let list = path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self { path, list }
+    }
+
+    pub(super) fn record(&mut self, name: String, path: PathBuf, size: u64) {
+        let finished_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.list.push(Record {
+            name,
+            path,
+            size,
+            finished_at,
+        });
+        if self.list.len() > MAX_RECORDS {
+            let excess = self.list.len() - MAX_RECORDS;
+            self.list.drain(..excess);
+        }
+        self.save();
+    }
+
+    pub(super) fn remove(&mut self, path: &std::path::Path) -> bool {
+        let before = self.list.len();
+        self.list.retain(|entry| entry.path != path);
+        if self.list.len() != before {
+            self.save();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        if !self.list.is_empty() {
+            self.list.clear();
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        let written = serde_json::to_vec_pretty(&self.list)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| std::fs::write(&tmp, bytes))
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(error) = written {
+            eprintln!("aero: cannot save downloads {}: {error}", path.display());
+        }
+    }
+}
+
+/// Opens a file or folder with the desktop environment (`xdg-open`).
+#[allow(dead_code)]
+pub(super) fn open_with_system(path: &std::path::Path) {
+    let _ = std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Downloads an `http:`/`https:` (or `data:`) URL in the background, streaming
+/// straight to the downloads directory using `fetcher`.
+#[cfg(feature = "script")]
+pub(super) fn start_url(
+    url: String,
+    suggested_name: String,
+    fetcher: Arc<aero::net::Fetcher>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Arc<Progress> {
+    let fallback_name = if !suggested_name.trim().is_empty() {
+        aero::navigation::safe_file_name(&suggested_name)
+    } else {
+        aero::navigation::safe_file_name(
+            url::Url::parse(&url)
+                .ok()
+                .and_then(|parsed| {
+                    parsed
+                        .path_segments()?
+                        .rev()
+                        .find(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                .unwrap_or("download"),
+        )
+    };
+    let progress = Arc::new(Progress {
+        name: fallback_name,
+        size: None,
+        received: AtomicU64::new(0),
+        cancel: AtomicBool::new(false),
+        state: Mutex::new((State::Running, None)),
+    });
+    let shared = Arc::clone(&progress);
+    let spawned = std::thread::Builder::new()
+        .name("aero-download-url".into())
+        .spawn(move || {
+            let state = match url.strip_prefix("data:") {
+                Some(_) => match aero::subresource::decode_data_url(&url) {
+                    Some(bytes) => save(&shared, Box::new(std::io::Cursor::new(bytes)), &*wake),
+                    None => State::Failed("invalid data URL".into()),
+                },
+                None => match url::Url::parse(&url) {
+                    Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                        match fetcher.navigate(&url, None) {
+                            Ok(response) if response.status < 400 => {
+                                let body: Box<dyn Read + Send> = match response.pending {
+                                    Some(pending) => Box::new(pending.into_reader()),
+                                    None => Box::new(std::io::Cursor::new(response.body)),
+                                };
+                                save(&shared, body, &*wake)
+                            }
+                            Ok(response) => State::Failed(format!("HTTP {}", response.status)),
+                            Err(error) => State::Failed(format!("{error:#}")),
+                        }
+                    }
+                    _ => State::Failed("unsupported download URL".into()),
+                },
+            };
+            shared.end(state);
+            wake();
+        });
+    if let Err(error) = spawned {
+        progress.end(State::Failed(error.to_string()));
+    }
+    progress
 }
 
 /// Saves `body` as `name` in the downloads directory, on a new thread.
@@ -281,6 +461,28 @@ mod tests {
         canceled.cancel();
         assert_eq!(wait(&canceled), State::Canceled);
         assert!(!directory.join("out/b.bin").exists());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn download_history_persists_removes_and_clears() {
+        let directory = std::env::temp_dir().join(format!("aero-dl-hist-{}", std::process::id()));
+        let path = directory.join("downloads.json");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut hist = DownloadHistory::load(Some(path.clone()));
+        hist.record("report.pdf".into(), PathBuf::from("/tmp/report.pdf"), 4096);
+        hist.record(
+            "archive.zip".into(),
+            PathBuf::from("/tmp/archive.zip"),
+            8192,
+        );
+        let mut loaded = DownloadHistory::load(Some(path.clone()));
+        assert_eq!(loaded.list.len(), 2);
+        assert_eq!(loaded.list[0].name, "report.pdf");
+        assert!(loaded.remove(std::path::Path::new("/tmp/report.pdf")));
+        assert_eq!(DownloadHistory::load(Some(path.clone())).list.len(), 1);
+        loaded.clear();
+        assert!(DownloadHistory::load(Some(path)).list.is_empty());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

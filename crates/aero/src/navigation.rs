@@ -401,7 +401,7 @@ fn percent_decode(text: &str) -> Vec<u8> {
 
 /// A file name safe to create in the downloads directory: no directories,
 /// no hidden or empty names.
-fn safe_file_name(name: &str) -> String {
+pub fn safe_file_name(name: &str) -> String {
     let name: String = name
         .chars()
         .map(|c| {
@@ -556,11 +556,7 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         {
-            let mut state = self
-                .queue
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
             state.stopped = true;
             if let Some(load) = state.current.take() {
                 load.cancel();
@@ -626,15 +622,9 @@ impl NavigationLoader {
             workers.push(thread::spawn(move || {
                 loop {
                     let job = {
-                        let mut state = queue
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
                         while state.queued.is_none() && !state.stopped {
-                            state = queue
-                                .wake
-                                .wait(state)
-                                .unwrap_or_else(|e| e.into_inner());
+                            state = queue.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                         }
                         if state.stopped {
                             break;
@@ -669,12 +659,7 @@ impl NavigationLoader {
                 "document URL must be HTTP(S)"
             );
         }
-        let mut state = self
-            .0
-            .queue
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.queue.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(epoch > state.epoch, "stale navigation epoch");
         if let Some(old) = state.current.take() {
             old.cancel();

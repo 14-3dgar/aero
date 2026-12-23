@@ -25,6 +25,8 @@ pub struct ScriptClient {
     navigation: Option<String>,
     /// Tabs the page opened, until `take_open_windows`.
     open_windows: Vec<super::process::OpenWindow>,
+    /// Downloads requested via `<a download>`, until `take_downloads`.
+    downloads: Vec<super::process::DownloadRequest>,
     /// A `<select>` list the page opened, until `take_select_popup`.
     select_popup: Option<super::process::SelectPopup>,
     /// A file input asking for files, until `take_file_picker`.
@@ -155,6 +157,7 @@ impl ScriptClient {
             scroll_y: 0.,
             navigation: None,
             open_windows: Vec::new(),
+            downloads: Vec::new(),
             select_popup: None,
             file_picker: None,
             context_menu: None,
@@ -275,6 +278,7 @@ impl ScriptClient {
                 scroll_y,
                 navigation,
                 open_windows,
+                downloads,
                 select_popup,
                 context_menu,
                 file_picker,
@@ -284,6 +288,7 @@ impl ScriptClient {
             }
             self.scroll_y = scroll_y;
             self.open_windows.extend(open_windows);
+            self.downloads.extend(downloads);
             if select_popup.is_some() {
                 self.select_popup = select_popup;
             }
@@ -338,7 +343,14 @@ impl ScriptClient {
         view: super::ScriptView,
         loader: Box<dyn super::resources::ResourceLoader + Send>,
     ) -> Result<Vec<String>> {
-        self.open_owned(html, budget_ms, view, loader, Some(Default::default()), false)
+        self.open_owned(
+            html,
+            budget_ms,
+            view,
+            loader,
+            Some(Default::default()),
+            false,
+        )
     }
     /// `open_progressive_with_loader` for a document that starts with the
     /// browser's cookies and storage for its URL.
@@ -740,6 +752,9 @@ impl ScriptClient {
     }
     pub fn take_open_windows(&mut self) -> Vec<super::process::OpenWindow> {
         std::mem::take(&mut self.open_windows)
+    }
+    pub fn take_downloads(&mut self) -> Vec<super::process::DownloadRequest> {
+        std::mem::take(&mut self.downloads)
     }
     /// Console messages the page logged since the last call.
     pub fn take_console(&mut self) -> Vec<super::ConsoleMessage> {

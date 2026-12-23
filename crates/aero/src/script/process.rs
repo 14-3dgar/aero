@@ -106,7 +106,9 @@ pub enum Command {
     },
     /// Updates whether the tab is visible; hidden tabs throttle timers/rAF,
     /// suspend video frame polling, and fire `visibilitychange`.
-    SetVisible { visible: bool },
+    SetVisible {
+        visible: bool,
+    },
     Close,
 }
 
@@ -224,6 +226,14 @@ pub struct FilePicker {
     pub accept: String,
 }
 
+/// A download requested by `<a download>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DownloadRequest {
+    pub url: String,
+    #[serde(default)]
+    pub filename: String,
+}
+
 /// Page state a host follows, reported with each turn's reply.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PageState {
@@ -236,6 +246,9 @@ pub struct PageState {
     /// New tabs the page opened (`target=_blank` links, `window.open`).
     #[serde(default)]
     pub open_windows: Vec<OpenWindow>,
+    /// Downloads requested via `<a download>`.
+    #[serde(default)]
+    pub downloads: Vec<DownloadRequest>,
     /// A `<select>` the user opened: the browser shows its options and
     /// answers with `InputEvent::ChooseOption`.
     #[serde(default)]
@@ -737,7 +750,14 @@ impl Rasterizer {
                     full.viewport.scroll_y = scroll_y;
                 }
                 // Keep a pending Scroll when a picture update arrives; Scroll applies newer pictures too.
-                (Some(Job::Scroll { frame_id: f, revision: r, .. }), Job::Pictures { frame_id, revision }) => {
+                (
+                    Some(Job::Scroll {
+                        frame_id: f,
+                        revision: r,
+                        ..
+                    }),
+                    Job::Pictures { frame_id, revision },
+                ) => {
                     *f = frame_id;
                     *r = revision;
                 }
@@ -789,19 +809,18 @@ fn raster_job(
                 && old.viewport.height == job.viewport.height
                 && old.offsets == job.offsets
             {
-                let scroll_ok = if old.viewport.scroll_y.to_bits()
-                    == job.viewport.scroll_y.to_bits()
-                {
-                    true
-                } else {
-                    crate::render::scroll_image(
-                        &old.list,
-                        image,
-                        old.viewport.scroll_y,
-                        job.viewport.scroll_y,
-                        &old.offsets,
-                    )
-                };
+                let scroll_ok =
+                    if old.viewport.scroll_y.to_bits() == job.viewport.scroll_y.to_bits() {
+                        true
+                    } else {
+                        crate::render::scroll_image(
+                            &old.list,
+                            image,
+                            old.viewport.scroll_y,
+                            job.viewport.scroll_y,
+                            &old.offsets,
+                        )
+                    };
                 scroll_ok
                     && (std::sync::Arc::ptr_eq(&old.list, &job.list)
                         || crate::render::rerasterize_diff(
@@ -851,15 +870,14 @@ fn raster_job(
                 changed[index] = true;
                 list.images[index] = picture;
             }
-            if !crate::render::rerasterize_images(
-                &job.list,
-                image,
-                scroll,
-                &job.offsets,
-                |index| changed.get(index).copied().unwrap_or(false),
-            ) {
+            if !crate::render::rerasterize_images(&job.list, image, scroll, &job.offsets, |index| {
+                changed.get(index).copied().unwrap_or(false)
+            }) {
                 if std::env::var_os("AERO_TRACE").is_some() {
-                    eprintln!("rerasterize_images fell back to full raster (items={})", job.list.items.len());
+                    eprintln!(
+                        "rerasterize_images fell back to full raster (items={})",
+                        job.list.items.len()
+                    );
                 }
                 *image =
                     crate::render::rasterize_scrolled(&job.list, height, scroll, &job.offsets)?;
@@ -901,20 +919,11 @@ fn raster_job(
                 c
             };
             let height = job.viewport.height;
-            let scrolled_ok = crate::render::scroll_image(
-                &job.list,
-                image,
-                old_scroll,
-                new_scroll,
-                &job.offsets,
-            );
+            let scrolled_ok =
+                crate::render::scroll_image(&job.list, image, old_scroll, new_scroll, &job.offsets);
             if !scrolled_ok {
-                *image = crate::render::rasterize_scrolled(
-                    &job.list,
-                    height,
-                    new_scroll,
-                    &job.offsets,
-                )?;
+                *image =
+                    crate::render::rasterize_scrolled(&job.list, height, new_scroll, &job.offsets)?;
             } else if !changed.is_empty() {
                 let changed_ref = std::mem::take(&mut changed);
                 if !crate::render::rerasterize_images(
@@ -979,6 +988,7 @@ fn page_state() -> PageState {
         scroll_y: super::host::scroll_y(),
         navigation: super::host::take_navigation(),
         open_windows: super::host::take_open_windows(),
+        downloads: super::host::take_downloads(),
         select_popup: super::host::take_select_popup(),
         context_menu: super::host::take_context_menu(),
         file_picker: super::host::take_file_picker(),
@@ -1239,7 +1249,16 @@ fn serve_with(
                     url,
                     resource_loading,
                     view,
-                } => (html, budget_ms, url, resource_loading, view, false, false, false),
+                } => (
+                    html,
+                    budget_ms,
+                    url,
+                    resource_loading,
+                    view,
+                    false,
+                    false,
+                    false,
+                ),
                 Command::OpenConcurrent {
                     html,
                     budget_ms,
@@ -1742,7 +1761,13 @@ fn input_source(
             realm: hit.realm,
             kind,
             target: handle,
-            args: [f64::from(hit.x), f64::from(hit.y), extra[0], extra[1], extra[2]],
+            args: [
+                f64::from(hit.x),
+                f64::from(hit.y),
+                extra[0],
+                extra[1],
+                extra[2],
+            ],
         });
         Ok((
             super::SessionAction::CallInput(calls),

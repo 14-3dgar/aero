@@ -291,13 +291,14 @@
     if (N.ownerDocument(handle) !== id(document)) return;
     const href = N.getAttribute(handle, 'href');
     if (href === null) return;
-    if (N.hasAttribute(handle, 'download')) {
-      consoleEmit('warn', `Aero: downloading ${href} is not supported yet`);
-      return;
-    }
     const record = N.urlParse(href, nodeBaseURL(handle));
     if (record === null) return;
     const url = record[HREF];
+    if (N.hasAttribute(handle, 'download')) {
+      const filename = N.getAttribute(handle, 'download') ?? '';
+      call('downloadUrl', 0, url, filename);
+      return;
+    }
     const target = (N.getAttribute(handle, 'target') ?? '').toLowerCase();
     const control = event !== null && (event.ctrlKey || event.metaKey);
     const tab = background || control || (event !== null && event.shiftKey);

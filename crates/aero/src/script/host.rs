@@ -167,6 +167,8 @@ pub(super) struct Agent {
     /// New top-level browsing contexts (tabs) the page asked for
     /// (`openWindow`), until the host takes them with a reply.
     open_windows: Vec<super::process::OpenWindow>,
+    /// Downloads requested via `<a download>`, until the host takes them.
+    downloads: Vec<super::process::DownloadRequest>,
     /// A `<select>` list the page opened (`openSelect`), until the host
     /// takes it with a reply.
     select_popup: Option<super::process::SelectPopup>,
@@ -830,6 +832,17 @@ pub(super) fn take_open_windows() -> Vec<super::process::OpenWindow> {
             .unwrap_or_default()
     })
 }
+pub(super) fn take_downloads() -> Vec<super::process::DownloadRequest> {
+    AGENT.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| {
+                slot.as_mut()
+                    .map(|agent| std::mem::take(&mut agent.downloads))
+            })
+            .unwrap_or_default()
+    })
+}
 
 /// How long a user's press or key keeps the page allowed to open a tab
 /// (HTML's transient activation duration; Chrome uses 5 s).
@@ -1055,6 +1068,7 @@ impl Agent {
             navigation: None,
             clipboard: None,
             open_windows: Vec::new(),
+            downloads: Vec::new(),
             select_popup: None,
             file_picker: None,
             chosen_files: None,
@@ -1286,7 +1300,9 @@ impl Agent {
             .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
         let view = Rc::clone(&entry.view);
         let view = view.borrow();
-        let snapshot = entry.observations.get_for_paint(&document, &view, entry.epoch)?;
+        let snapshot = entry
+            .observations
+            .get_for_paint(&document, &view, entry.epoch)?;
         Ok(f(&document, snapshot))
     }
     /// The browsing contexts of realm `realm`'s document: (iframe, realm).
@@ -2325,9 +2341,10 @@ impl Agent {
                         .map_err(|_| anyhow::anyhow!("document is in use by parser"))?;
                     let view = Rc::clone(&entry.view);
                     let view = view.borrow();
-                    let snapshot = entry
-                        .observations
-                        .get_reuse_interaction(&document, &view, entry.epoch)?;
+                    let snapshot =
+                        entry
+                            .observations
+                            .get_reuse_interaction(&document, &view, entry.epoch)?;
                     crate::render::selection::caret_at(
                         snapshot.display_list(&document),
                         &document,
@@ -2440,6 +2457,17 @@ impl Agent {
                         .push(super::process::OpenWindow { url, background });
                 }
                 return Ok(json!(opened));
+            }
+            "downloadUrl" => {
+                const MAX_DOWNLOADS: usize = 8;
+                let url = request.text(0)?.to_owned();
+                let filename = request.text(1).unwrap_or("").to_owned();
+                let allowed = consume_user_activation() && self.downloads.len() < MAX_DOWNLOADS;
+                if allowed {
+                    self.downloads
+                        .push(super::process::DownloadRequest { url, filename });
+                }
+                return Ok(json!(allowed));
             }
             "contextMenu" => {
                 let mut menu: super::process::ContextMenu = serde_json::from_str(request.text(0)?)
@@ -3000,9 +3028,10 @@ impl Agent {
                 );
                 let view = view_state.borrow();
                 let entry = self.entry_mut(index)?;
-                let styles = entry
-                    .observations
-                    .styles_for(&document, &view, entry.epoch, Some(node))?;
+                let styles =
+                    entry
+                        .observations
+                        .styles_for(&document, &view, entry.epoch, Some(node))?;
                 Ok(json!(styles.names(node, request.text(0)?)))
             }
             "innerHTML" | "outerHTML" | "adjacentHTML" => {

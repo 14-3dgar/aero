@@ -224,6 +224,9 @@ enum TabRequest {
         body: Option<Box<dyn std::io::Read + Send>>,
         blank: bool,
     },
+    /// Start a download requested via `<a download>`.
+    #[cfg(feature = "script")]
+    DownloadUrl { url: String, filename: String },
     /// A file input of the page shown at `epoch` asks for files.
     PickFiles {
         epoch: u64,
@@ -929,7 +932,8 @@ impl Tab {
             let Page::Live(live) = &mut self.page else {
                 unreachable!()
             };
-            live.page.open_streaming(self.epoch, source, fetch, self.viewport);
+            live.page
+                .open_streaming(self.epoch, source, fetch, self.viewport);
         } else if present && live.size != Some(self.viewport) {
             live.size = Some(self.viewport);
             live.page.resize(self.viewport.0, self.viewport.1);
@@ -966,6 +970,9 @@ impl Tab {
                 aero::live::LiveEvent::OpenTab { url, background } => {
                     requests.push(TabRequest::Open { url, background })
                 }
+                aero::live::LiveEvent::Download { url, filename } => {
+                    requests.push(TabRequest::DownloadUrl { url, filename })
+                }
                 aero::live::LiveEvent::Failed { epoch, error } if epoch == self.epoch => {
                     self.failed_epoch = Some(epoch);
                     self.status = format!("Page failed: {error}");
@@ -997,14 +1004,14 @@ impl Tab {
                 image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
             {
                 static LIVE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *LIVE_TRACE.get_or_init(|| {
-                    std::env::var_os("AERO_LIVE_TRACE").is_some_and(|v| v == "1")
-                }) {
+                if *LIVE_TRACE
+                    .get_or_init(|| std::env::var_os("AERO_LIVE_TRACE").is_some_and(|v| v == "1"))
+                {
                     static PRESENTED: std::sync::OnceLock<
                         std::sync::Mutex<(std::time::Instant, u32)>,
                     > = std::sync::OnceLock::new();
-                    let counter =
-                        PRESENTED.get_or_init(|| std::sync::Mutex::new((std::time::Instant::now(), 0)));
+                    let counter = PRESENTED
+                        .get_or_init(|| std::sync::Mutex::new((std::time::Instant::now(), 0)));
                     if let Ok(mut guard) = counter.lock() {
                         guard.1 += 1;
                         if guard.0.elapsed() >= std::time::Duration::from_secs(1) {
@@ -1265,9 +1272,8 @@ impl Tab {
             .or_else(|| (!self.status.is_empty()).then(|| self.status.clone()))
             .or_else(|| {
                 static SHOW_TIMINGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                (*SHOW_TIMINGS
-                    .get_or_init(|| std::env::var_os("AERO_SHOW_TIMINGS").is_some()))
-                .then(|| self.metrics.clone())
+                (*SHOW_TIMINGS.get_or_init(|| std::env::var_os("AERO_SHOW_TIMINGS").is_some()))
+                    .then(|| self.metrics.clone())
             })
             .filter(|text| !text.is_empty())?;
         Some(
@@ -1496,7 +1502,10 @@ impl Browser {
         let Some(closed) = self.closed.pop() else {
             return;
         };
-        let viewport = self.tabs.get(self.active).map_or((1000, 680), |t| t.viewport);
+        let viewport = self
+            .tabs
+            .get(self.active)
+            .map_or((1000, 680), |t| t.viewport);
         self.next_id += 1;
         let mut tab = self
             .factory
@@ -1612,6 +1621,28 @@ impl Browser {
                     })
                     .detach();
                 }
+                #[cfg(feature = "script")]
+                TabRequest::DownloadUrl { url, filename } => {
+                    let progress = downloads::start_url(
+                        url,
+                        filename,
+                        self.factory.fetcher.clone(),
+                        self.factory.wake.clone(),
+                    );
+                    self.downloads.push(progress.clone());
+                    cx.spawn(async move |this, cx| {
+                        while progress.shown() {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(1))
+                                .await;
+                        }
+                        let _ = this.update(cx, |this: &mut Browser, cx| {
+                            this.downloads.retain(|d| d.shown());
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
                 TabRequest::PickFiles { epoch, picker } => {
                     let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                         files: true,
@@ -1694,17 +1725,16 @@ impl Browser {
         }
         let dt = state.last.elapsed().as_secs_f32().clamp(0.001, 0.05);
         state.last = std::time::Instant::now();
-        let (dx, dy, done) =
-            if state.remaining_dx.abs() < 1.0 && state.remaining_dy.abs() < 1.0 {
-                (state.remaining_dx, state.remaining_dy, true)
-            } else {
-                let frac = 1.0 - (-dt / 0.045).exp();
-                let dx = state.remaining_dx * frac;
-                let dy = state.remaining_dy * frac;
-                state.remaining_dx -= dx;
-                state.remaining_dy -= dy;
-                (dx, dy, false)
-            };
+        let (dx, dy, done) = if state.remaining_dx.abs() < 1.0 && state.remaining_dy.abs() < 1.0 {
+            (state.remaining_dx, state.remaining_dy, true)
+        } else {
+            let frac = 1.0 - (-dt / 0.045).exp();
+            let dx = state.remaining_dx * frac;
+            let dy = state.remaining_dy * frac;
+            state.remaining_dx -= dx;
+            state.remaining_dy -= dy;
+            (dx, dy, false)
+        };
         if dx != 0. || dy != 0. {
             self.live_input(aero::script::process::InputEvent::Wheel {
                 x: state.x,
@@ -1978,16 +2008,14 @@ impl Browser {
                 self.popup_typeahead.0.push_str(&ch.to_lowercase());
                 self.popup_typeahead.1 = now;
                 let prefix = self.popup_typeahead.0.clone();
-                let found = ((current + 1)..count)
-                    .chain(0..=current)
-                    .find(|i| {
-                        choosable(i)
-                            && popup.options[*i]
-                                .label
-                                .trim()
-                                .to_lowercase()
-                                .starts_with(&prefix)
-                    });
+                let found = ((current + 1)..count).chain(0..=current).find(|i| {
+                    choosable(i)
+                        && popup.options[*i]
+                            .label
+                            .trim()
+                            .to_lowercase()
+                            .starts_with(&prefix)
+                });
                 if let Some(idx) = found {
                     self.popup_highlight = idx;
                     moved = true;
@@ -2176,7 +2204,8 @@ impl Browser {
                                 return;
                             };
                             let entries = this.menu_entries(&menu);
-                            let actionable = |i: &usize| entries.get(*i).is_some_and(Option::is_some);
+                            let actionable =
+                                |i: &usize| entries.get(*i).is_some_and(Option::is_some);
                             match event.keystroke.key.as_str() {
                                 "escape" => {
                                     this.tab_mut().context_menu = None;
@@ -2185,9 +2214,8 @@ impl Browser {
                                 }
                                 "down" => {
                                     let start = this.menu_highlight.map_or(0, |i| i + 1);
-                                    this.menu_highlight = (start..entries.len())
-                                        .chain(0..start)
-                                        .find(actionable);
+                                    this.menu_highlight =
+                                        (start..entries.len()).chain(0..start).find(actionable);
                                 }
                                 "up" => {
                                     let cur = this.menu_highlight.unwrap_or(entries.len());
@@ -2331,8 +2359,7 @@ impl Browser {
     fn answer_dialog(&mut self, index: usize, accepted: bool, window: &mut Window) {
         let pending = self.dialogs.remove(index);
         if std::mem::take(&mut self.dialog_suppress_checked) {
-            self.suppressed_dialogs
-                .insert((pending.tab, pending.epoch));
+            self.suppressed_dialogs.insert((pending.tab, pending.epoch));
         }
         let value = if accepted && pending.dialog.kind == aero::dialog::Kind::Prompt {
             std::mem::take(&mut self.dialog_edit.text)
@@ -2623,19 +2650,21 @@ impl Browser {
                             }
                         }),
                     )
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        let mods = event.modifiers();
-                        if mods.control || mods.platform {
-                            if let Ok((location, root)) = address::parse(&url) {
-                                this.add_tab(location, root, false);
-                                cx.notify();
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            let mods = event.modifiers();
+                            if mods.control || mods.platform {
+                                if let Ok((location, root)) = address::parse(&url) {
+                                    this.add_tab(location, root, false);
+                                    cx.notify();
+                                }
+                                return;
                             }
-                            return;
-                        }
-                        this.close_address(window);
-                        this.tab_mut().open_address(&url);
-                        cx.notify();
-                    }))
+                            this.close_address(window);
+                            this.tab_mut().open_address(&url);
+                            cx.notify();
+                        }),
+                    )
             })
             .collect()
     }
@@ -3003,9 +3032,7 @@ impl Browser {
             }
             // Escape from page focus closes the find bar.
             ("escape", false, false, false)
-                if self.find.is_some()
-                    && self.address.is_none()
-                    && self.shown_popup.is_none() =>
+                if self.find.is_some() && self.address.is_none() && self.shown_popup.is_none() =>
             {
                 self.close_find(window);
             }
@@ -3216,21 +3243,23 @@ impl Browser {
     fn address_bar(&self, window: &Window, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let focused = self.address_focus.is_focused(window);
         let shown = self.tab().shown_url();
-        let security_badge = (!focused).then(|| {
-            if shown.starts_with("https://") {
-                Some(("🔒", 0x15803d))
-            } else if shown.starts_with("http://")
-                && !shown.starts_with("http://localhost")
-                && !shown.starts_with("http://127.0.0.1")
-                && !shown.starts_with("http://[::1]")
-            {
-                Some(("⚠", 0xb45309))
-            } else if shown.starts_with("file://") {
-                Some(("📄", 0x4a5563))
-            } else {
-                None
-            }
-        }).flatten();
+        let security_badge = (!focused)
+            .then(|| {
+                if shown.starts_with("https://") {
+                    Some(("🔒", 0x15803d))
+                } else if shown.starts_with("http://")
+                    && !shown.starts_with("http://localhost")
+                    && !shown.starts_with("http://127.0.0.1")
+                    && !shown.starts_with("http://[::1]")
+                {
+                    Some(("⚠", 0xb45309))
+                } else if shown.starts_with("file://") {
+                    Some(("📄", 0x4a5563))
+                } else {
+                    None
+                }
+            })
+            .flatten();
         let field = div()
             .id("address")
             .track_focus(&self.address_focus)
@@ -4345,7 +4374,9 @@ fn load_zooms() -> std::collections::HashMap<String, f32> {
     };
     std::fs::read(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<std::collections::HashMap<String, f32>>(&bytes).ok())
+        .and_then(|bytes| {
+            serde_json::from_slice::<std::collections::HashMap<String, f32>>(&bytes).ok()
+        })
         .map(|mut map| {
             map.retain(|_, v| v.is_finite() && (0.25..=5.0).contains(v));
             map

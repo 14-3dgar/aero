@@ -254,6 +254,59 @@ impl History {
         }
     }
 
+    /// Up to `limit` visited pages sorted most-recent-first, optionally
+    /// filtered by every whitespace-separated word matching URL or title.
+    #[allow(dead_code)]
+    pub(super) fn recent(&self, filter: &str, limit: usize) -> Vec<&Entry> {
+        let query = filter.trim().to_lowercase();
+        let ascii = query.is_ascii();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let mut pages: Vec<&Entry> = self
+            .entries
+            .values()
+            .filter(|entry| entry.visits > 0)
+            .filter(|entry| {
+                if words.is_empty() {
+                    return true;
+                }
+                if ascii {
+                    words.iter().all(|word| {
+                        contains_ascii_ci(&entry.url, word) || contains_ascii_ci(&entry.title, word)
+                    })
+                } else {
+                    let url = entry.url.to_lowercase();
+                    let title = entry.title.to_lowercase();
+                    words
+                        .iter()
+                        .all(|word| url.contains(word) || title.contains(word))
+                }
+            })
+            .collect();
+        pages.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.url.cmp(&b.url)));
+        pages.truncate(limit);
+        pages
+    }
+
+    /// Removes a single URL from history and persists the change.
+    #[allow(dead_code)]
+    pub(super) fn remove(&mut self, url: &str) -> bool {
+        if self.entries.remove(url).is_some() {
+            self.compact();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears all browsing history and persists the empty file.
+    #[allow(dead_code)]
+    pub(super) fn clear(&mut self) {
+        if !self.entries.is_empty() || self.lines > 0 {
+            self.entries.clear();
+            self.compact();
+        }
+    }
+
     /// The `limit` most visited pages (recent visits count more).
     pub(super) fn top(&self, limit: usize) -> Vec<&Entry> {
         let now = now();
@@ -292,8 +345,7 @@ impl History {
             .filter_map(|entry| {
                 let (matched, starts_host) = if ascii {
                     let matched = words.iter().all(|word| {
-                        contains_ascii_ci(&entry.url, word)
-                            || contains_ascii_ci(&entry.title, word)
+                        contains_ascii_ci(&entry.url, word) || contains_ascii_ci(&entry.title, word)
                     });
                     if !matched {
                         return None;
@@ -409,6 +461,13 @@ mod tests {
         assert!(urls("").is_empty());
         let entry = history.suggest("example.test", 1)[0];
         assert_eq!((entry.visits, entry.title.as_str()), (2, "Example Domain"));
+        let mut history = history;
+        assert_eq!(history.recent("", 10).len(), 3);
+        assert_eq!(history.recent("domain", 10).len(), 1);
+        assert!(history.remove("https://other.test/x"));
+        assert_eq!(History::load(Some(path.clone())).recent("", 10).len(), 2);
+        history.clear();
+        assert!(History::load(Some(path)).recent("", 10).is_empty());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

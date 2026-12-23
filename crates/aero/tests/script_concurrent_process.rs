@@ -840,6 +840,7 @@ fn progressive_completions_bind_to_resuming_turn_and_reject_old_open_identity() 
                 ..Default::default()
             },
             state: Default::default(),
+            streaming: false,
         },
     );
     let mut pending = None;
@@ -938,10 +939,10 @@ fn shared_fetch_pool_closes_live_load_and_reopens_without_old_results_or_policy(
     });
     let mut client = ScriptClient::spawn(Path::new(env!("CARGO_BIN_EXE_aero"))).unwrap();
     let pid = client.process_id();
-    assert!(client.open_progressive_with_loader(br#"<!doctype html><body><script>let retiredMarker='old';window.addEventListener('load',()=>{throw Error('closed load fired')});</script><script async src=a.js></script><script async src=b.js></script><script async src=c.js></script><script async src=d.js></script><script async src=e.js></script><script async src=f.js></script><script async src=g.js></script><script async src=h.js></script><script src=queued.js></script><p>Old parse must stay paused</p>"#.to_vec(),2000,ScriptView{url:Some("file:///old/index.html".into()),..Default::default()},Box::new(old)).unwrap().is_empty());
+    assert!(client.open_progressive_with_loader(br#"<!doctype html><body><script>let retiredMarker='old';window.addEventListener('load',()=>{throw Error('closed load fired')});</script><script async src=a.js></script><script async src=b.js></script><script async src=c.js></script><script async src=d.js></script><script async src=e.js></script><script async src=f.js></script><script async src=g.js></script><script async src=h.js></script><script async src=i.js></script><script async src=j.js></script><script async src=k.js></script><script async src=l.js></script><script src=queued.js></script><p>Old parse must stay paused</p>"#.to_vec(),2000,ScriptView{url:Some("file:///old/index.html".into()),..Default::default()},Box::new(old)).unwrap().is_empty());
     assert!(client.is_loading());
     // One async script per fetch worker occupies them all; queued.js waits.
-    for _ in 0..8 {
+    for _ in 0..12 {
         entered.recv_timeout(Duration::from_secs(1)).unwrap();
     }
     let before = Instant::now();
@@ -1015,11 +1016,11 @@ fn shared_fetch_pool_closes_live_load_and_reopens_without_old_results_or_policy(
     assert_eq!(finished.load(Ordering::Acquire), 1);
     assert_eq!(client.process_id(), pid);
     client.close().unwrap();
-    for _ in 1..8 {
+    for _ in 1..12 {
         release.send(()).unwrap();
     }
     drop(pool);
-    assert_eq!(finished.load(Ordering::Acquire), 8);
+    assert_eq!(finished.load(Ordering::Acquire), 12);
     assert!(
         entered.try_recv().is_err(),
         "cancelled old queued URL fetched"

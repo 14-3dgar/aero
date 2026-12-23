@@ -222,6 +222,8 @@ pub enum LiveEvent {
     Navigate { epoch: u64, url: String },
     /// The page opened a new tab (a `target=_blank` link, `window.open`).
     OpenTab { url: String, background: bool },
+    /// The page requested a file download (`<a download>`).
+    Download { url: String, filename: String },
     /// A file input asks for files.
     FilePicker {
         epoch: u64,
@@ -467,10 +469,7 @@ impl LivePage {
     }
     /// The last search's (match count, active match).
     pub fn found(&self) -> (u32, u32) {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .found
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).found
     }
     /// The open document's title.
     pub fn title(&self) -> String {
@@ -513,13 +512,7 @@ impl LivePage {
         self.end_busy_renderer(Duration::ZERO);
     }
     pub fn take_events(&self) -> Vec<LiveEvent> {
-        std::mem::take(
-            &mut self
-                .shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .events,
-        )
+        std::mem::take(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()).events)
     }
     fn send(&self, command: Command) {
         if let Some(commands) = &self.commands {
@@ -637,6 +630,17 @@ impl Outbox {
                     .extend(opened.into_iter().map(|open| LiveEvent::OpenTab {
                         url: open.url,
                         background: open.background,
+                    }))
+            });
+        }
+        let downloads = client.take_downloads();
+        if !downloads.is_empty() {
+            self.publish(|shared| {
+                shared
+                    .events
+                    .extend(downloads.into_iter().map(|dl| LiveEvent::Download {
+                        url: dl.url,
+                        filename: dl.filename,
                     }))
             });
         }
@@ -820,10 +824,8 @@ impl Driver {
                         if matches!(command, Command::Wake) {
                             continue;
                         }
-                        if (is_pointer_move(&command)
-                            && queued.peek().is_some_and(is_pointer_move))
-                            || (is_scroll_to(&command)
-                                && queued.peek().is_some_and(is_scroll_to))
+                        if (is_pointer_move(&command) && queued.peek().is_some_and(is_pointer_move))
+                            || (is_scroll_to(&command) && queued.peek().is_some_and(is_scroll_to))
                         {
                             continue;
                         }
@@ -941,9 +943,7 @@ impl Driver {
                     if let Some(client) = &mut self.client {
                         let _ = client.set_visible(visible);
                     }
-                    if visible
-                        && let Some(session) = &mut self.session
-                    {
+                    if visible && let Some(session) = &mut self.session {
                         session.inputs_changed = true;
                         session.last_paint = None;
                     }
@@ -1160,7 +1160,10 @@ impl Driver {
         );
         let outcome = client.input(event)?;
         if let Some(started) = started {
-            eprintln!("live input kind={kind} us={}", started.elapsed().as_micros());
+            eprintln!(
+                "live input kind={kind} us={}",
+                started.elapsed().as_micros()
+            );
         }
         report(&outcome.errors, "page input");
         if pointer {
