@@ -13,6 +13,9 @@ html5ever = { path = "vendor/html5ever" }
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/14-3dgar/aero"
+description = "An experimental Rust web engine and Linux desktop browser"
 publish = false
 
 [profile.dev]
