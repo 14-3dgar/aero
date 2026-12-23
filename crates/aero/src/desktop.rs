@@ -3248,18 +3248,25 @@ impl Browser {
     fn address_bar(&self, window: &Window, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let focused = self.address_focus.is_focused(window);
         let shown = self.tab().shown_url();
-        let security_badge = (!focused)
+        let security_badge: Option<gpui::AnyElement> = (!focused)
             .then(|| {
                 if shown.starts_with("https://") {
-                    Some(("🔒", 0x15803d))
+                    Some(lock_icon(0x52606d))
                 } else if shown.starts_with("http://")
                     && !shown.starts_with("http://localhost")
                     && !shown.starts_with("http://127.0.0.1")
                     && !shown.starts_with("http://[::1]")
                 {
-                    Some(("⚠", 0xb45309))
+                    Some(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(0xb45309))
+                            .child("\u{26a0}\u{fe0e}")
+                            .into_any_element(),
+                    )
                 } else if shown.starts_with("file://") {
-                    Some(("📄", 0x4a5563))
+                    Some(file_icon(0x52606d))
                 } else {
                     None
                 }
@@ -3300,13 +3307,7 @@ impl Browser {
             .on_key_down(cx.listener(Self::address_key));
         let Some(edit) = self.address.as_ref().filter(|_| focused) else {
             return field
-                .children(security_badge.map(|(icon, color)| {
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(rgb(color))
-                        .child(icon)
-                }))
+                .children(security_badge)
                 .child(div().truncate().child(shown));
         };
         line_edit_view(field, edit)
@@ -3718,6 +3719,71 @@ fn edit_line(
         _ => return false,
     }
     true
+}
+
+/// A minimal vector-drawn padlock badge for HTTPS URLs (no color emoji).
+fn lock_icon(color: u32) -> gpui::AnyElement {
+    let tone = rgb(color);
+    div()
+        .flex_none()
+        .w(px(12.))
+        .h(px(12.))
+        .mr(px(2.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(6.))
+                .h(px(4.))
+                .rounded_t(px(3.))
+                .border_t_1()
+                .border_l_1()
+                .border_r_1()
+                .border_color(tone),
+        )
+        .child(
+            div()
+                .w(px(10.))
+                .h(px(7.))
+                .rounded(px(1.5))
+                .bg(tone)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(2.)).h(px(2.)).rounded_full().bg(rgb(0xffffff))),
+        )
+        .into_any_element()
+}
+
+/// A minimal document outline badge for local `file://` URLs (no color emoji).
+fn file_icon(color: u32) -> gpui::AnyElement {
+    let tone = rgb(color);
+    div()
+        .flex_none()
+        .w(px(12.))
+        .h(px(12.))
+        .mr(px(2.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(9.))
+                .h(px(11.))
+                .rounded(px(1.5))
+                .border_1()
+                .border_color(tone)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(2.))
+                .child(div().w(px(5.)).h(px(1.)).bg(tone))
+                .child(div().w(px(5.)).h(px(1.)).bg(tone)),
+        )
+        .into_any_element()
 }
 
 /// A one-line field's text with its selection and caret (keeps caret visible on long URLs).
