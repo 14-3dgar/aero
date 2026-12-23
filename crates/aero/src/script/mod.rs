@@ -326,7 +326,15 @@ impl ScriptEngine {
         loader: &mut dyn resources::ResourceLoader,
         driver: &mut SessionDriver<'_>,
     ) -> Result<ScriptResult> {
-        self.drive_resources(bytes, budget, Some(driver), view, Some(loader), false, false)
+        self.drive_resources(
+            bytes,
+            budget,
+            Some(driver),
+            view,
+            Some(loader),
+            false,
+            false,
+        )
     }
     /// Pause parsing/loading at unavailable external work so the host can
     /// paint and dispatch commands. Initial load execution retains its allowance
@@ -1220,7 +1228,11 @@ fn run_task(
     }
     let perf = std::env::var_os("AERO_PERF").is_some();
     let task_start = perf.then(Instant::now);
-    let task_label = if perf { format!("{task:?}") } else { String::new() };
+    let task_label = if perf {
+        format!("{task:?}")
+    } else {
+        String::new()
+    };
     let mut exec_ns = 0u128;
     let mut jobs_ns = 0u128;
     let frame = matches!(task, event_loop::Task::Frame { .. });
@@ -1460,7 +1472,10 @@ pub enum SessionAction {
     CallInput(Vec<InputCall>),
     Advance(f64),
     /// Append more HTML bytes to a streaming document parser.
-    FeedHtml { chunk: Vec<u8>, eof: bool },
+    FeedHtml {
+        chunk: Vec<u8>,
+        eof: bool,
+    },
     /// Evaluate an expression and keep its JSON value (or thrown error) for
     /// `take_query_result` in the next driver call.
     Query(String),

@@ -320,7 +320,8 @@ impl Document {
         let Some(first) = chars.next() else {
             return Err("invalid element name");
         };
-        let valid_start = first.is_ascii_alphabetic() || matches!(first, '_' | ':') || !first.is_ascii();
+        let valid_start =
+            first.is_ascii_alphabetic() || matches!(first, '_' | ':') || !first.is_ascii();
         let valid_rest = chars.all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.') || !c.is_ascii()
         });
@@ -1409,7 +1410,10 @@ impl Document {
             Some(node) => match &node.kind {
                 NodeKind::Element(e) => (
                     matches!(&*e.name.local, "style" | "link" | "base"),
-                    matches!(&*e.name.local, "img" | "video" | "picture" | "source" | "base"),
+                    matches!(
+                        &*e.name.local,
+                        "img" | "video" | "picture" | "source" | "base"
+                    ),
                     None,
                 ),
                 _ => (false, false, node.parent),
@@ -1583,7 +1587,8 @@ impl Document {
             Some(NodeKind::Element(e)) => {
                 let local = &*e.name.local;
                 let sheet = shadow || matches!(local, "style" | "link" | "base");
-                let image = shadow || matches!(local, "img" | "video" | "picture" | "source" | "base");
+                let image =
+                    shadow || matches!(local, "img" | "video" | "picture" | "source" | "base");
                 let svg = shadow || local == "svg";
                 let has_id = shadow || e.attr("id").is_some();
                 (sheet, image, svg, has_id)
@@ -1838,7 +1843,8 @@ impl Document {
         if let Some(parent) = parent {
             self.bump_subtree_epochs(id);
             let is_non_empty = self.has_non_comment_child(parent);
-            let bump_self = was_non_empty != Some(is_non_empty) || self.shadow_data(parent).is_some();
+            let bump_self =
+                was_non_empty != Some(is_non_empty) || self.shadow_data(parent).is_some();
             self.stamp_child_list(parent, bump_self);
             self.slot_children_changed(parent, id);
             self.form_tree_changed(parent, id, false);
@@ -1854,7 +1860,10 @@ impl Document {
 
     /// Detached subtree roots recorded after `since_version`, or `None` if the
     /// buffer overflowed since then (caller should compact against live nodes).
-    pub(crate) fn detached_since(&self, since_version: u64) -> Option<impl Iterator<Item = NodeId> + '_> {
+    pub(crate) fn detached_since(
+        &self,
+        since_version: u64,
+    ) -> Option<impl Iterator<Item = NodeId> + '_> {
         if self.recent_detached_overflow > since_version {
             return None;
         }
@@ -2177,12 +2186,13 @@ impl Document {
     ) -> Result<(), &'static str> {
         let was_non_empty = self.has_non_comment_child(parent);
         let records = self.records_reactions();
-        let owner = if !self.owners.is_empty() || matches!(self.node(parent).kind, NodeKind::Document) {
-            let o = self.inserted_owner(parent);
-            (o != self.root).then_some(o)
-        } else {
-            None
-        };
+        let owner =
+            if !self.owners.is_empty() || matches!(self.node(parent).kind, NodeKind::Document) {
+                let o = self.inserted_owner(parent);
+                (o != self.root).then_some(o)
+            } else {
+                None
+            };
         let record_created = records && owner.is_none() && !self.in_template_contents(parent);
         let record_connected = records && self.is_connected(parent);
         let reactions_before_detach = if record_created {
@@ -2269,7 +2279,8 @@ impl Document {
                 nodes.push(id);
             }
 
-            let bump_self = was_non_empty != added_non_comment || self.shadow_data(parent).is_some();
+            let bump_self =
+                was_non_empty != added_non_comment || self.shadow_data(parent).is_some();
             self.stamp_child_list(parent, bump_self);
             self.apply_epoch_flags(sheet, image, svg, has_id);
             if has_shadows {
@@ -2291,9 +2302,10 @@ impl Document {
                         .iter()
                         .copied()
                         .map(crate::dom::custom::Reaction::Created);
-                    self.script_state
-                        .reactions
-                        .splice(reactions_before_detach..reactions_before_detach, created_iter);
+                    self.script_state.reactions.splice(
+                        reactions_before_detach..reactions_before_detach,
+                        created_iter,
+                    );
                 }
                 if record_connected {
                     self.script_state.reactions.extend(

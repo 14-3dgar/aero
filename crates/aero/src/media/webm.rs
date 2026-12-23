@@ -228,9 +228,7 @@ impl WebmDemuxer {
             let Some(size) = size.and_then(|size| usize::try_from(size).ok()) else {
                 return Err(format!("unknown-size element {id:#x}"));
             };
-            let total = head
-                .checked_add(size)
-                .ok_or("WebM element size overflow")?;
+            let total = head.checked_add(size).ok_or("WebM element size overflow")?;
             if data.len() < total {
                 break;
             }
@@ -484,7 +482,9 @@ fn laced_frames(flags: u8, data: &[u8]) -> Result<Vec<&[u8]>, String> {
                 let mut size = 0usize;
                 loop {
                     let b = r.u8().ok_or("short lacing")?;
-                    size = size.checked_add(usize::from(b)).ok_or("laced size overflow")?;
+                    size = size
+                        .checked_add(usize::from(b))
+                        .ok_or("laced size overflow")?;
                     if b != 255 {
                         break;
                     }

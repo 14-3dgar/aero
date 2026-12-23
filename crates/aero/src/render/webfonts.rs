@@ -48,8 +48,11 @@ pub(crate) fn load_web_fonts_kept(
         && styled.has_table()
     {
         let res_changed = prior.res_gen != res_gen;
-        let missing_arrived =
-            res_changed && prior.missing_urls.iter().any(|u| resources.get(u).is_some());
+        let missing_arrived = res_changed
+            && prior
+                .missing_urls
+                .iter()
+                .any(|u| resources.get(u).is_some());
         if !missing_arrived {
             let mut seen_font: aero_style::FxHashSet<(usize, u16, bool)> = Default::default();
             let mut all_known = true;
@@ -85,11 +88,8 @@ pub(crate) fn load_web_fonts_kept(
                 }
             }
             if all_known {
-                let has_unloaded_unicode_rule = styled
-                    .font_faces
-                    .iter()
-                    .enumerate()
-                    .any(|(i, rule)| {
+                let has_unloaded_unicode_rule =
+                    styled.font_faces.iter().enumerate().any(|(i, rule)| {
                         prior.wanted_rules.get(i).copied().unwrap_or(false)
                             && !prior.needed_rules.get(i).copied().unwrap_or(false)
                             && !rule.unicode_range.is_empty()
@@ -113,19 +113,12 @@ pub(crate) fn load_web_fonts_kept(
                 if let Some(prev) = &prior.chars {
                     let mut chars = (**prev).clone();
                     chars.update_incremental(doc, prior.chars_gen);
-                    let any_new_rule = styled
-                        .font_faces
-                        .iter()
-                        .enumerate()
-                        .any(|(i, rule)| {
-                            prior.wanted_rules.get(i).copied().unwrap_or(false)
-                                && !prior.needed_rules.get(i).copied().unwrap_or(false)
-                                && !rule.unicode_range.is_empty()
-                                && rule
-                                    .unicode_range
-                                    .iter()
-                                    .any(|&(a, b)| chars.any_in(a, b))
-                        });
+                    let any_new_rule = styled.font_faces.iter().enumerate().any(|(i, rule)| {
+                        prior.wanted_rules.get(i).copied().unwrap_or(false)
+                            && !prior.needed_rules.get(i).copied().unwrap_or(false)
+                            && !rule.unicode_range.is_empty()
+                            && rule.unicode_range.iter().any(|&(a, b)| chars.any_in(a, b))
+                    });
                     if !any_new_rule {
                         if !res_changed {
                             for url in prior.missing_urls.iter() {
@@ -216,9 +209,7 @@ pub(crate) fn load_web_fonts_kept(
             wanted_rules[index]
                 && (rule.unicode_range.is_empty()
                     || chars.as_ref().is_some_and(|chars| {
-                        rule.unicode_range
-                            .iter()
-                            .any(|&(a, b)| chars.any_in(a, b))
+                        rule.unicode_range.iter().any(|&(a, b)| chars.any_in(a, b))
                     }))
         })
         .collect();
@@ -230,8 +221,11 @@ pub(crate) fn load_web_fonts_kept(
         && prior.needed_rules.as_ref() == needed_rules.as_slice()
     {
         let res_changed = prior.res_gen != res_gen;
-        let missing_arrived =
-            res_changed && prior.missing_urls.iter().any(|u| resources.get(u).is_some());
+        let missing_arrived = res_changed
+            && prior
+                .missing_urls
+                .iter()
+                .any(|u| resources.get(u).is_some());
         if !missing_arrived {
             if !res_changed {
                 for url in prior.missing_urls.iter() {

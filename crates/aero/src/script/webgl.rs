@@ -660,9 +660,9 @@ fn element_index_size(kind: u32) -> Option<usize> {
 /// Component alignment / byte size for vertex attribute types.
 fn attrib_component_size(kind: u32, integer_only: bool) -> Option<usize> {
     match kind {
-        0x1400 | 0x1401 => Some(1), // BYTE, UNSIGNED_BYTE
-        0x1402 | 0x1403 => Some(2), // SHORT, UNSIGNED_SHORT
-        0x1404 | 0x1405 => Some(4), // INT, UNSIGNED_INT
+        0x1400 | 0x1401 => Some(1),         // BYTE, UNSIGNED_BYTE
+        0x1402 | 0x1403 => Some(2),         // SHORT, UNSIGNED_SHORT
+        0x1404 | 0x1405 => Some(4),         // INT, UNSIGNED_INT
         0x140B if !integer_only => Some(2), // HALF_FLOAT
         0x1406 | 0x8D9F | 0x8368 if !integer_only => Some(4), // FLOAT, (UNSIGNED_)INT_2_10_10_10_REV
         _ => None,
@@ -1258,8 +1258,7 @@ fn dispatch_special(
                 context.record_error(GL_INVALID_OPERATION);
                 return (Some(0.), false);
             };
-            if let Err(code) =
-                context.validate_vertex_attribs(Some(max_vertex), instances as usize)
+            if let Err(code) = context.validate_vertex_attribs(Some(max_vertex), instances as usize)
             {
                 context.record_error(code);
                 return (Some(0.), false);

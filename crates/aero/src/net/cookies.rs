@@ -354,7 +354,11 @@ impl Drop for CookieJar {
     fn drop(&mut self) {
         if let Some(handle) = self.flusher.take() {
             {
-                let mut ctrl = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ctrl = self
+                    .shared
+                    .control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 ctrl.shutdown = true;
             }
             self.shared.notify.notify_all();
@@ -543,7 +547,11 @@ impl CookieJar {
         }
         let now = Instant::now();
         {
-            let mut ctrl = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ctrl = self
+                .shared
+                .control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !ctrl.dirty {
                 ctrl.dirty = true;
                 ctrl.first_dirty = now;
@@ -559,7 +567,11 @@ impl CookieJar {
             return;
         }
         {
-            let mut ctrl = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ctrl = self
+                .shared
+                .control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             ctrl.dirty = false;
         }
         self.shared.save_now();

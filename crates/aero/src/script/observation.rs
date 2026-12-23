@@ -403,9 +403,7 @@ impl ObservationCache {
         if self.key != Some(key)
             && !current
             && !self.mixed
-            && (self.container_rules != Some(document.root)
-                || interaction_only
-                || node.is_some())
+            && (self.container_rules != Some(document.root) || interaction_only || node.is_some())
         {
             let inputs = &view.inputs;
             let previous = self.snapshot.as_ref().and_then(|s| s.kept.as_ref());
@@ -668,9 +666,8 @@ impl Snapshot {
                 .keys()
                 .any(|(_, p)| *p == aero_style::PseudoElement::Marker)
         });
-        let can_use_prior = !verify
-            && !has_marker
-            && kept.as_ref().and_then(|k| k.style_prior()).is_some();
+        let can_use_prior =
+            !verify && !has_marker && kept.as_ref().and_then(|k| k.style_prior()).is_some();
         let styles = if can_use_prior {
             None
         } else {
@@ -679,7 +676,12 @@ impl Snapshot {
         if verify {
             let mut flat = crate::render::flatten_kept_list(document, &prepared.display_list);
             flat.boxes = std::mem::take(&mut prepared.display_list.boxes);
-            verify_memo(document, view, &flat, styles.as_ref().expect("built for verify"));
+            verify_memo(
+                document,
+                view,
+                &flat,
+                styles.as_ref().expect("built for verify"),
+            );
             prepared.display_list.boxes = flat.boxes;
         }
         let raw_boxes = std::mem::take(&mut prepared.display_list.boxes);
@@ -897,9 +899,7 @@ impl Snapshot {
             (INSET + progress * (track - length), length)
         };
         let mut thumbs = Vec::new();
-        if scrolls_y
-            && m.scroll_height > m.client_height + 0.5
-            && m.client_height > 2. * MIN_LENGTH
+        if scrolls_y && m.scroll_height > m.client_height + 0.5 && m.client_height > 2. * MIN_LENGTH
         {
             let (start, length) = thumb(m.client_height, m.scroll_height, offset.1);
             thumbs.push(Rect {
@@ -909,10 +909,7 @@ impl Snapshot {
                 height: length,
             });
         }
-        if scrolls_x
-            && m.scroll_width > m.client_width + 0.5
-            && m.client_width > 2. * MIN_LENGTH
-        {
+        if scrolls_x && m.scroll_width > m.client_width + 0.5 && m.client_width > 2. * MIN_LENGTH {
             let (start, length) = thumb(m.client_width, m.scroll_width, offset.0);
             thumbs.push(Rect {
                 x: x + start,
@@ -1685,7 +1682,9 @@ mod tests {
             html5ever::ns!(html),
             "span".into(),
         ));
-        document.set_attribute(detached, "class", "off-dom").unwrap();
+        document
+            .set_attribute(detached, "class", "off-dom")
+            .unwrap();
         document.append(detached, child).unwrap();
         let _ = cache.get(&document, &view, 0).unwrap();
         assert_eq!(cache.builds, 1);

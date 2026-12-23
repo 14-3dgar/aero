@@ -2212,7 +2212,10 @@ impl Context2d {
             let stride = pixmap.width() as usize * 4;
             let height = pixmap.height() as usize;
             let (y0, y1) = (y0.min(height), y1.min(height));
-            let (x0, x1) = (x0.min(pixmap.width() as usize), x1.min(pixmap.width() as usize));
+            let (x0, x1) = (
+                x0.min(pixmap.width() as usize),
+                x1.min(pixmap.width() as usize),
+            );
             if x0 >= x1 || y0 >= y1 {
                 return;
             }

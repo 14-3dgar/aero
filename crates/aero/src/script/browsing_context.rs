@@ -105,7 +105,8 @@ impl DocumentLoader {
         initial_bytes: &[u8],
         max_nodes: usize,
     ) -> Result<Self> {
-        let mut parser = crate::parser::ScriptParser::new_streaming(Rc::clone(&document), max_nodes);
+        let mut parser =
+            crate::parser::ScriptParser::new_streaming(Rc::clone(&document), max_nodes);
         if !initial_bytes.is_empty() {
             parser.feed(initial_bytes, false)?;
         }

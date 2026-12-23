@@ -786,9 +786,9 @@ pub fn glyph(font_id: FontId, id: u16, size: f32) -> Arc<GlyphBitmap> {
     }
     let hash = aero_style::FxBuildHasher.hash_one(key);
     let shard_idx = (hash as usize ^ (hash >> 32) as usize) & (SHARDS - 1);
-    let cache = &CACHE.get_or_init(|| {
-        std::array::from_fn(|_| Mutex::new((aero_style::FxHashMap::default(), 0)))
-    })[shard_idx];
+    let cache = &CACHE
+        .get_or_init(|| std::array::from_fn(|_| Mutex::new((aero_style::FxHashMap::default(), 0))))
+        [shard_idx];
     let insert_l1 = |key: Key, bitmap: &Arc<GlyphBitmap>, bytes: usize| {
         if bytes <= L1_MAX_ENTRY_BYTES {
             L1.with_borrow_mut(|(map, total)| {
@@ -1383,9 +1383,7 @@ fn shape_uncached(text: &str, face: Face, size: f32) -> Shaped {
     for (font_id, range) in itemize(text, face) {
         let font = font(font_id);
         let run_len = range.len();
-        let mut buffer = BUFFER
-            .with_borrow_mut(Option::take)
-            .unwrap_or_default();
+        let mut buffer = BUFFER.with_borrow_mut(Option::take).unwrap_or_default();
         buffer.push_str(&text[range]);
         buffer.guess_segment_properties();
         let direction = buffer.direction();

@@ -436,12 +436,7 @@ impl<'a> Canvas<'a> {
 
     /// Saves backdrop pixels inside the four corner boxes of a rounded clip so
     /// [`restore_rounded_corners`] can mask children without an offscreen layer.
-    fn save_rounded_corners(
-        &self,
-        r: Rect,
-        radii: [(f32, f32); 4],
-        clip: Rect,
-    ) -> RoundedClipMask {
+    fn save_rounded_corners(&self, r: Rect, radii: [(f32, f32); 4], clip: Rect) -> RoundedClipMask {
         let mut f = 1.0f32;
         let sum_top = radii[0].0 + radii[1].0;
         if sum_top > r.width && sum_top > 0. {
@@ -565,10 +560,7 @@ impl<'a> Canvas<'a> {
                 let dy2 = dy * dy;
                 let row = y * self.width;
                 for x in corner.x0..corner.x1 {
-                    let saved = corner
-                        .pixels
-                        .as_ref()
-                        .map_or([0; 4], |pixels| pixels[idx]);
+                    let saved = corner.pixels.as_ref().map_or([0; 4], |pixels| pixels[idx]);
                     idx += 1;
                     let px = x as f32 + 0.5;
                     let dx = (px - corner.cx) / corner.rx;
@@ -892,7 +884,12 @@ fn pixel_bounds(r: Rect, clip: Rect) -> (usize, usize, usize, usize) {
 }
 
 /// Applies CSS filter operations to a premultiplied layer (Filter Effects §6/§8).
-fn apply_filters(layer: &mut Vec<FPixel>, width: usize, height: usize, filters: &[super::FilterOp]) {
+fn apply_filters(
+    layer: &mut Vec<FPixel>,
+    width: usize,
+    height: usize,
+    filters: &[super::FilterOp],
+) {
     use super::FilterOp as F;
     // Color-matrix style operations on unpremultiplied color.
     let map_color = |layer: &mut Vec<FPixel>, f: &dyn Fn([f32; 3]) -> [f32; 3]| {
@@ -2469,8 +2466,7 @@ fn transform_group_scan(
                 }
             }
             DisplayItem::PushFilter { filters } => {
-                max_filter_margin =
-                    max_filter_margin.saturating_add(filter_margin(filters) as u32);
+                max_filter_margin = max_filter_margin.saturating_add(filter_margin(filters) as u32);
             }
             _ => {}
         }
@@ -2616,10 +2612,7 @@ fn is_singular(m: [f32; 6]) -> bool {
 /// rotation or skew), which can be applied as a coordinate shift instead of
 /// an offscreen layer.
 fn is_translation(m: [f32; 6]) -> Option<(f32, f32)> {
-    ((m[0] - 1.).abs() < 1e-6
-        && m[1].abs() < 1e-6
-        && m[2].abs() < 1e-6
-        && (m[3] - 1.).abs() < 1e-6)
+    ((m[0] - 1.).abs() < 1e-6 && m[1].abs() < 1e-6 && m[2].abs() < 1e-6 && (m[3] - 1.).abs() < 1e-6)
         .then_some((m[4], m[5]))
 }
 
@@ -3068,51 +3061,49 @@ pub fn rerasterize_images(
                     }
                 }
             }
-            _ if !filters.is_empty() && clip.width > 0. && clip.height > 0. => {
-                match item {
-                    DisplayItem::Rect { rect: r, .. }
-                    | DisplayItem::RoundedRect { rect: r, .. }
-                    | DisplayItem::Quad { rect: r, .. }
-                    | DisplayItem::RoundedBorder { outer: r, .. }
-                    | DisplayItem::MaskedColor { rect: r, .. }
-                    | DisplayItem::Image { rect: r, .. }
-                    | DisplayItem::LinearGradient { rect: r, .. } => {
-                        add_filter_bound(&mut filters, clip.intersect(scrolled(r)));
-                    }
-                    DisplayItem::BoxShadow {
-                        rect: r,
-                        offset,
-                        blur,
-                        spread,
-                        ..
-                    } => {
-                        let reach = blur.abs() * 2. + spread.abs();
-                        let s = Rect {
-                            x: r.x + offset.0 - reach,
-                            y: r.y + offset.1 - reach,
-                            width: r.width + reach * 2.,
-                            height: r.height + reach * 2.,
-                        };
-                        add_filter_bound(&mut filters, clip.intersect(scrolled(&s)));
-                    }
-                    DisplayItem::Text {
-                        x,
-                        baseline,
-                        text,
-                        size,
-                        ..
-                    } => {
-                        let r = Rect {
-                            x: *x,
-                            y: baseline - size,
-                            width: text.len() as f32 * size * 0.8 + size,
-                            height: size * 2.,
-                        };
-                        add_filter_bound(&mut filters, clip.intersect(scrolled(&r)));
-                    }
-                    _ => {}
+            _ if !filters.is_empty() && clip.width > 0. && clip.height > 0. => match item {
+                DisplayItem::Rect { rect: r, .. }
+                | DisplayItem::RoundedRect { rect: r, .. }
+                | DisplayItem::Quad { rect: r, .. }
+                | DisplayItem::RoundedBorder { outer: r, .. }
+                | DisplayItem::MaskedColor { rect: r, .. }
+                | DisplayItem::Image { rect: r, .. }
+                | DisplayItem::LinearGradient { rect: r, .. } => {
+                    add_filter_bound(&mut filters, clip.intersect(scrolled(r)));
                 }
-            }
+                DisplayItem::BoxShadow {
+                    rect: r,
+                    offset,
+                    blur,
+                    spread,
+                    ..
+                } => {
+                    let reach = blur.abs() * 2. + spread.abs();
+                    let s = Rect {
+                        x: r.x + offset.0 - reach,
+                        y: r.y + offset.1 - reach,
+                        width: r.width + reach * 2.,
+                        height: r.height + reach * 2.,
+                    };
+                    add_filter_bound(&mut filters, clip.intersect(scrolled(&s)));
+                }
+                DisplayItem::Text {
+                    x,
+                    baseline,
+                    text,
+                    size,
+                    ..
+                } => {
+                    let r = Rect {
+                        x: *x,
+                        y: baseline - size,
+                        width: text.len() as f32 * size * 0.8 + size,
+                        height: size * 2.,
+                    };
+                    add_filter_bound(&mut filters, clip.intersect(scrolled(&r)));
+                }
+                _ => {}
+            },
             _ => {}
         }
         index += 1;
@@ -3211,8 +3202,7 @@ pub fn rerasterize_images(
             for r in 0..rows as usize {
                 let dst_off = (top as usize + r) * full_row + x0 as usize * 4;
                 let src_off = (skip_y as usize + r) * part_row + skip_x;
-                dst[dst_off..dst_off + copy_row]
-                    .copy_from_slice(&src[src_off..src_off + copy_row]);
+                dst[dst_off..dst_off + copy_row].copy_from_slice(&src[src_off..src_off + copy_row]);
             }
         };
         if bands <= 1 {
@@ -3411,9 +3401,8 @@ pub fn scroll_image(
                         && r.height > 0.
                     {
                         let t = (r.y.floor() as i32 + shift_by).clamp(0, height as i32) as u32;
-                        let b =
-                            ((r.y + r.height).ceil() as i32 + shift_by).clamp(0, height as i32)
-                                as u32;
+                        let b = ((r.y + r.height).ceil() as i32 + shift_by).clamp(0, height as i32)
+                            as u32;
                         if b > t {
                             add_band(&mut dirty, t, b);
                         }
@@ -3530,9 +3519,16 @@ fn item_paint_eq(old: &DisplayList, a: &DisplayItem, new: &DisplayList, b: &Disp
             D::HitRegion { .. } | D::Anchor { .. } | D::BoxFragment { .. },
             D::HitRegion { .. } | D::Anchor { .. } | D::BoxFragment { .. },
         ) => true,
-        (D::Rect { rect: r1, color: c1 }, D::Rect { rect: r2, color: c2 }) => {
-            c1 == c2 && rect_eq(r1, r2)
-        }
+        (
+            D::Rect {
+                rect: r1,
+                color: c1,
+            },
+            D::Rect {
+                rect: r2,
+                color: c2,
+            },
+        ) => c1 == c2 && rect_eq(r1, r2),
         (
             D::RoundedRect {
                 rect: r1,
@@ -3575,9 +3571,16 @@ fn item_paint_eq(old: &DisplayList, a: &DisplayItem, new: &DisplayList, b: &Disp
                 && f1 == f2
                 && (std::sync::Arc::ptr_eq(t1, t2) || t1 == t2)
         }
-        (D::Image { rect: r1, image: i1 }, D::Image { rect: r2, image: i2 }) => {
-            rect_eq(r1, r2) && img_eq(*i1, *i2)
-        }
+        (
+            D::Image {
+                rect: r1,
+                image: i1,
+            },
+            D::Image {
+                rect: r2,
+                image: i2,
+            },
+        ) => rect_eq(r1, r2) && img_eq(*i1, *i2),
         (
             D::BackgroundImage {
                 rect: r1,
@@ -3643,10 +3646,9 @@ fn item_paint_eq(old: &DisplayList, a: &DisplayItem, new: &DisplayList, b: &Disp
             },
         ) => {
             rect_eq(r1, r2)
-                && rad1
-                    .iter()
-                    .zip(rad2)
-                    .all(|((x1, y1), (x2, y2))| x1.to_bits() == x2.to_bits() && y1.to_bits() == y2.to_bits())
+                && rad1.iter().zip(rad2).all(|((x1, y1), (x2, y2))| {
+                    x1.to_bits() == x2.to_bits() && y1.to_bits() == y2.to_bits()
+                })
         }
         (D::PopClip, D::PopClip)
         | (D::PopOpacity, D::PopOpacity)
@@ -3922,62 +3924,169 @@ pub fn rerasterize_diff(
     let mut non_local_rects: Vec<(Rect, f32, f32)> = Vec::new();
     let mut filter_rects: Vec<(u32, Rect)> = Vec::new();
     let mut unbounded_clips: Vec<Rect> = Vec::new();
-    let mut scan =
-        |list: &DisplayList, range: std::ops::Range<usize>, collect_non_local: bool| -> bool {
-            let mut clips = vec![viewport];
-            let mut shifts = Shifts::new(page_scroll);
-            let mut transforms: Vec<bool> = Vec::new();
-            let mut filters: Vec<(u32, Option<Rect>)> = Vec::new();
-            let mut non_local_depth = 0usize;
-            let mut range_clip_delta = 0i32;
-            let mut range_shift_delta = 0i32;
-            let mut range_layer_delta = 0i32;
-            let add_filter_bound = |filters: &mut [(u32, Option<Rect>)], r: Rect| {
-                if r.width <= 0. || r.height <= 0. {
-                    return;
+    let mut scan = |list: &DisplayList,
+                    range: std::ops::Range<usize>,
+                    collect_non_local: bool|
+     -> bool {
+        let mut clips = vec![viewport];
+        let mut shifts = Shifts::new(page_scroll);
+        let mut transforms: Vec<bool> = Vec::new();
+        let mut filters: Vec<(u32, Option<Rect>)> = Vec::new();
+        let mut non_local_depth = 0usize;
+        let mut range_clip_delta = 0i32;
+        let mut range_shift_delta = 0i32;
+        let mut range_layer_delta = 0i32;
+        let add_filter_bound = |filters: &mut [(u32, Option<Rect>)], r: Rect| {
+            if r.width <= 0. || r.height <= 0. {
+                return;
+            }
+            for (margin, bounds) in filters.iter_mut() {
+                if *margin == 0 {
+                    continue;
                 }
-                for (margin, bounds) in filters.iter_mut() {
-                    if *margin == 0 {
-                        continue;
-                    }
-                    union_rect(bounds, r);
-                }
+                union_rect(bounds, r);
+            }
+        };
+        let mut index = 0usize;
+        while index < list.items.len() {
+            let item = &list.items[index];
+            let in_range = if let Some(mask) = sparse_changed.as_ref() {
+                range.contains(&index) && mask[index - prefix]
+            } else {
+                range.contains(&index)
             };
-            let mut index = 0usize;
-            while index < list.items.len() {
-                let item = &list.items[index];
-                let in_range = if let Some(mask) = sparse_changed.as_ref() {
-                    range.contains(&index) && mask[index - prefix]
-                } else {
-                    range.contains(&index)
-                };
-                let clip = *clips.last().expect("clip stack never empties");
-                let (scroll_x, scroll_y) = shifts.scroll();
-                let scrolled = |r: &Rect| Rect {
-                    x: r.x - scroll_x,
-                    y: r.y - scroll_y,
-                    ..*r
-                };
-                match item {
-                    DisplayItem::PushSticky { sticky, container } => {
-                        shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32));
+            let clip = *clips.last().expect("clip stack never empties");
+            let (scroll_x, scroll_y) = shifts.scroll();
+            let scrolled = |r: &Rect| Rect {
+                x: r.x - scroll_x,
+                y: r.y - scroll_y,
+                ..*r
+            };
+            match item {
+                DisplayItem::PushSticky { sticky, container } => {
+                    shifts.push(sticky_shift(sticky, *container, page_scroll, height as f32));
+                    if in_range {
+                        range_shift_delta += 1;
+                    }
+                }
+                DisplayItem::PushFixed => {
+                    shifts.push((0., page_scroll));
+                    if in_range {
+                        range_shift_delta += 1;
+                    }
+                }
+                DisplayItem::PushScroll { node } => {
+                    shifts.push_scroll(*node, offsets);
+                    if in_range {
+                        range_shift_delta += 1;
+                    }
+                }
+                DisplayItem::PopSticky | DisplayItem::PopScroll => {
+                    shifts.pop();
+                    if in_range {
+                        range_shift_delta -= 1;
+                        if range_shift_delta < 0 {
+                            return false;
+                        }
+                    }
+                }
+                DisplayItem::PushClip { rect, .. } => {
+                    clips.push(clip.intersect(scrolled(rect)));
+                    if in_range {
+                        range_clip_delta += 1;
+                    }
+                }
+                DisplayItem::PopClip => {
+                    if clips.len() > 1 {
+                        clips.pop();
+                    }
+                    if in_range {
+                        range_clip_delta -= 1;
+                        if range_clip_delta < 0 {
+                            return false;
+                        }
+                    }
+                }
+                DisplayItem::PushOpacity { opacity } => {
+                    if *opacity <= 0. && !in_range {
+                        let end = skip_group(
+                            &list.items,
+                            index + 1,
+                            |i| matches!(i, DisplayItem::PushOpacity { .. }),
+                            |i| matches!(i, DisplayItem::PopOpacity),
+                        );
+                        if sparse_changed.is_some() || end <= range.start || index >= range.end {
+                            index = end;
+                            continue;
+                        }
+                    }
+                    if in_range {
+                        range_layer_delta += 1;
+                    }
+                }
+                DisplayItem::PopOpacity => {
+                    if in_range {
+                        range_layer_delta -= 1;
+                        if range_layer_delta < 0 {
+                            return false;
+                        }
+                    }
+                }
+                DisplayItem::PushTransform { matrix } => {
+                    if let Some((tx, ty)) = is_translation(*matrix) {
+                        shifts.push((tx, ty));
+                        transforms.push(false);
                         if in_range {
                             range_shift_delta += 1;
                         }
-                    }
-                    DisplayItem::PushFixed => {
-                        shifts.push((0., page_scroll));
+                    } else {
                         if in_range {
-                            range_shift_delta += 1;
+                            return false;
+                        }
+                        let end = group_end(&list.items, index + 1);
+                        if (clip.width <= 0. || clip.height <= 0. || is_singular(*matrix))
+                            && (sparse_changed.is_some() || end < range.start || index >= range.end)
+                        {
+                            index = end + 1;
+                            continue;
+                        }
+                        non_local_depth += 1;
+                        transforms.push(true);
+                        if collect_non_local && !is_singular(*matrix) {
+                            let (moving, filter_pad) = transform_group_scan(
+                                &list.items[index + 1..end],
+                                offsets,
+                                page_scroll,
+                                height as f32,
+                            );
+                            if moving || filter_pad > 0 {
+                                if clip.width > 0. && clip.height > 0. {
+                                    unbounded_clips.push(clip);
+                                }
+                            } else if let Some(content) = group_bounds(&list.items, index + 1) {
+                                let m = to_viewport(*matrix, scroll_x, scroll_y);
+                                let bounds = clip.intersect(transform_rect(m, scrolled(&content)));
+                                if bounds.width > 0. && bounds.height > 0. {
+                                    non_local_rects.push((
+                                        bounds,
+                                        content.width.ceil() + 2.,
+                                        content.height.ceil() + 2.,
+                                    ));
+                                    if !filters.is_empty() {
+                                        add_filter_bound(&mut filters, bounds);
+                                    }
+                                }
+                            }
                         }
                     }
-                    DisplayItem::PushScroll { node } => {
-                        shifts.push_scroll(*node, offsets);
+                }
+                DisplayItem::PopTransform => {
+                    if transforms.pop() == Some(true) {
                         if in_range {
-                            range_shift_delta += 1;
+                            return false;
                         }
-                    }
-                    DisplayItem::PopSticky | DisplayItem::PopScroll => {
+                        non_local_depth = non_local_depth.saturating_sub(1);
+                    } else {
                         shifts.pop();
                         if in_range {
                             range_shift_delta -= 1;
@@ -3986,234 +4095,121 @@ pub fn rerasterize_diff(
                             }
                         }
                     }
-                    DisplayItem::PushClip { rect, .. } => {
-                        clips.push(clip.intersect(scrolled(rect)));
-                        if in_range {
-                            range_clip_delta += 1;
+                }
+                DisplayItem::PushFilter { filters: ops } => {
+                    let margin = filter_margin(ops) as u32;
+                    if in_range {
+                        if margin > 0 {
+                            return false;
                         }
+                        range_layer_delta += 1;
                     }
-                    DisplayItem::PopClip => {
-                        if clips.len() > 1 {
-                            clips.pop();
-                        }
+                    filters.push((margin, None));
+                    if margin > 0 {
+                        non_local_depth += 1;
+                    }
+                }
+                DisplayItem::PopFilter => {
+                    if let Some((margin, bounds)) = filters.pop() {
                         if in_range {
-                            range_clip_delta -= 1;
-                            if range_clip_delta < 0 {
+                            if margin > 0 {
                                 return false;
                             }
-                        }
-                    }
-                    DisplayItem::PushOpacity { opacity } => {
-                        if *opacity <= 0. && !in_range {
-                            let end = skip_group(
-                                &list.items,
-                                index + 1,
-                                |i| matches!(i, DisplayItem::PushOpacity { .. }),
-                                |i| matches!(i, DisplayItem::PopOpacity),
-                            );
-                            if sparse_changed.is_some()
-                                || end <= range.start
-                                || index >= range.end
-                            {
-                                index = end;
-                                continue;
-                            }
-                        }
-                        if in_range {
-                            range_layer_delta += 1;
-                        }
-                    }
-                    DisplayItem::PopOpacity => {
-                        if in_range {
                             range_layer_delta -= 1;
                             if range_layer_delta < 0 {
                                 return false;
                             }
                         }
-                    }
-                    DisplayItem::PushTransform { matrix } => {
-                        if let Some((tx, ty)) = is_translation(*matrix) {
-                            shifts.push((tx, ty));
-                            transforms.push(false);
-                            if in_range {
-                                range_shift_delta += 1;
-                            }
-                        } else {
-                            if in_range {
-                                return false;
-                            }
-                            let end = group_end(&list.items, index + 1);
-                            if (clip.width <= 0. || clip.height <= 0. || is_singular(*matrix))
-                                && (sparse_changed.is_some()
-                                    || end < range.start
-                                    || index >= range.end)
-                            {
-                                index = end + 1;
-                                continue;
-                            }
-                            non_local_depth += 1;
-                            transforms.push(true);
-                            if collect_non_local && !is_singular(*matrix) {
-                                let (moving, filter_pad) = transform_group_scan(
-                                    &list.items[index + 1..end],
-                                    offsets,
-                                    page_scroll,
-                                    height as f32,
-                                );
-                                if moving || filter_pad > 0 {
-                                    if clip.width > 0. && clip.height > 0. {
-                                        unbounded_clips.push(clip);
-                                    }
-                                } else if let Some(content) = group_bounds(&list.items, index + 1) {
-                                    let m = to_viewport(*matrix, scroll_x, scroll_y);
-                                    let bounds =
-                                        clip.intersect(transform_rect(m, scrolled(&content)));
-                                    if bounds.width > 0. && bounds.height > 0. {
-                                        non_local_rects.push((
-                                            bounds,
-                                            content.width.ceil() + 2.,
-                                            content.height.ceil() + 2.,
-                                        ));
-                                        if !filters.is_empty() {
-                                            add_filter_bound(&mut filters, bounds);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    DisplayItem::PopTransform => {
-                        if transforms.pop() == Some(true) {
-                            if in_range {
-                                return false;
-                            }
-                            non_local_depth = non_local_depth.saturating_sub(1);
-                        } else {
-                            shifts.pop();
-                            if in_range {
-                                range_shift_delta -= 1;
-                                if range_shift_delta < 0 {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    DisplayItem::PushFilter { filters: ops } => {
-                        let margin = filter_margin(ops) as u32;
-                        if in_range {
-                            if margin > 0 {
-                                return false;
-                            }
-                            range_layer_delta += 1;
-                        }
-                        filters.push((margin, None));
                         if margin > 0 {
-                            non_local_depth += 1;
-                        }
-                    }
-                    DisplayItem::PopFilter => {
-                        if let Some((margin, bounds)) = filters.pop() {
-                            if in_range {
-                                if margin > 0 {
-                                    return false;
-                                }
-                                range_layer_delta -= 1;
-                                if range_layer_delta < 0 {
-                                    return false;
-                                }
-                            }
-                            if margin > 0 {
-                                non_local_depth = non_local_depth.saturating_sub(1);
-                                if collect_non_local
-                                    && let Some(b) = bounds
-                                {
-                                    let m = margin as f32;
-                                    filter_rects.push((
-                                        margin,
-                                        Rect {
-                                            x: b.x - m,
-                                            y: b.y - m,
-                                            width: b.width + 2. * m,
-                                            height: b.height + 2. * m,
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    DisplayItem::HitRegion { .. }
-                    | DisplayItem::Anchor { .. }
-                    | DisplayItem::BoxFragment { .. } => {}
-                    _ => {
-                        if in_range && non_local_depth > 0 {
-                            return false;
-                        }
-                        if !in_range && (!collect_non_local || filters.is_empty()) {
-                            index += 1;
-                            continue;
-                        }
-                        if clip.width <= 0. || clip.height <= 0. {
-                            index += 1;
-                            continue;
-                        }
-                        let bounds = match item {
-                            DisplayItem::Rect { rect: r, .. }
-                            | DisplayItem::RoundedRect { rect: r, .. }
-                            | DisplayItem::Quad { rect: r, .. }
-                            | DisplayItem::RoundedBorder { outer: r, .. }
-                            | DisplayItem::MaskedColor { rect: r, .. }
-                            | DisplayItem::BackgroundImage { rect: r, .. }
-                            | DisplayItem::Image { rect: r, .. }
-                            | DisplayItem::LinearGradient { rect: r, .. } => {
-                                Some(clip.intersect(scrolled(r)))
-                            }
-                            DisplayItem::BoxShadow {
-                                rect: r,
-                                offset,
-                                blur,
-                                spread,
-                                ..
-                            } => {
-                                let reach = blur.abs() * 2. + spread.abs();
-                                let s = Rect {
-                                    x: r.x + offset.0 - reach,
-                                    y: r.y + offset.1 - reach,
-                                    width: r.width + reach * 2.,
-                                    height: r.height + reach * 2.,
-                                };
-                                Some(clip.intersect(scrolled(&s)))
-                            }
-                            DisplayItem::Text {
-                                x,
-                                baseline,
-                                text,
-                                size,
-                                ..
-                            } => {
-                                let r = Rect {
-                                    x: *x,
-                                    y: baseline - size,
-                                    width: text.len() as f32 * size * 0.8 + size,
-                                    height: size * 2.,
-                                };
-                                Some(clip.intersect(scrolled(&r)))
-                            }
-                            _ => None,
-                        };
-                        if let Some(b) = bounds {
-                            if in_range {
-                                add_dirty(&mut dirty_rects, b);
-                            }
-                            if collect_non_local && !filters.is_empty() {
-                                add_filter_bound(&mut filters, b);
+                            non_local_depth = non_local_depth.saturating_sub(1);
+                            if collect_non_local && let Some(b) = bounds {
+                                let m = margin as f32;
+                                filter_rects.push((
+                                    margin,
+                                    Rect {
+                                        x: b.x - m,
+                                        y: b.y - m,
+                                        width: b.width + 2. * m,
+                                        height: b.height + 2. * m,
+                                    },
+                                ));
                             }
                         }
                     }
                 }
-                index += 1;
+                DisplayItem::HitRegion { .. }
+                | DisplayItem::Anchor { .. }
+                | DisplayItem::BoxFragment { .. } => {}
+                _ => {
+                    if in_range && non_local_depth > 0 {
+                        return false;
+                    }
+                    if !in_range && (!collect_non_local || filters.is_empty()) {
+                        index += 1;
+                        continue;
+                    }
+                    if clip.width <= 0. || clip.height <= 0. {
+                        index += 1;
+                        continue;
+                    }
+                    let bounds = match item {
+                        DisplayItem::Rect { rect: r, .. }
+                        | DisplayItem::RoundedRect { rect: r, .. }
+                        | DisplayItem::Quad { rect: r, .. }
+                        | DisplayItem::RoundedBorder { outer: r, .. }
+                        | DisplayItem::MaskedColor { rect: r, .. }
+                        | DisplayItem::BackgroundImage { rect: r, .. }
+                        | DisplayItem::Image { rect: r, .. }
+                        | DisplayItem::LinearGradient { rect: r, .. } => {
+                            Some(clip.intersect(scrolled(r)))
+                        }
+                        DisplayItem::BoxShadow {
+                            rect: r,
+                            offset,
+                            blur,
+                            spread,
+                            ..
+                        } => {
+                            let reach = blur.abs() * 2. + spread.abs();
+                            let s = Rect {
+                                x: r.x + offset.0 - reach,
+                                y: r.y + offset.1 - reach,
+                                width: r.width + reach * 2.,
+                                height: r.height + reach * 2.,
+                            };
+                            Some(clip.intersect(scrolled(&s)))
+                        }
+                        DisplayItem::Text {
+                            x,
+                            baseline,
+                            text,
+                            size,
+                            ..
+                        } => {
+                            let r = Rect {
+                                x: *x,
+                                y: baseline - size,
+                                width: text.len() as f32 * size * 0.8 + size,
+                                height: size * 2.,
+                            };
+                            Some(clip.intersect(scrolled(&r)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(b) = bounds {
+                        if in_range {
+                            add_dirty(&mut dirty_rects, b);
+                        }
+                        if collect_non_local && !filters.is_empty() {
+                            add_filter_bound(&mut filters, b);
+                        }
+                    }
+                }
             }
-            range_clip_delta == 0 && range_shift_delta == 0 && range_layer_delta == 0
-        };
+            index += 1;
+        }
+        range_clip_delta == 0 && range_shift_delta == 0 && range_layer_delta == 0
+    };
 
     if !scan(old, prefix..old_end, false) || !scan(new, prefix..new_end, true) {
         return false;
@@ -4312,8 +4308,7 @@ pub fn rerasterize_diff(
             for r in 0..rows as usize {
                 let dst_off = (top as usize + r) * full_row + x0 as usize * 4;
                 let src_off = (skip_y as usize + r) * part_row + skip_x;
-                dst[dst_off..dst_off + copy_row]
-                    .copy_from_slice(&src[src_off..src_off + copy_row]);
+                dst[dst_off..dst_off + copy_row].copy_from_slice(&src[src_off..src_off + copy_row]);
             }
         };
         if bands <= 1 {
@@ -4427,7 +4422,8 @@ fn rasterize_rect(
             | DisplayItem::HitRegion { .. }
             | DisplayItem::BoxFragment { .. } => {}
             DisplayItem::Rect { rect, color } => {
-                if color[3] != 0 && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                if color[3] != 0
+                    && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
                 {
                     let r = clip.intersect(Rect {
                         x: rect.x - scroll_x,
@@ -4475,7 +4471,8 @@ fn rasterize_rect(
                 }
             }
             DisplayItem::RoundedRect { rect, radii, color } => {
-                if color[3] != 0 && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                if color[3] != 0
+                    && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
                 {
                     let r = Rect {
                         x: rect.x - scroll_x,
@@ -4490,7 +4487,8 @@ fn rasterize_rect(
                 points,
                 color,
             } => {
-                if color[3] != 0 && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                if color[3] != 0
+                    && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
                 {
                     let r = Rect {
                         x: rect.x - scroll_x,
@@ -4582,7 +4580,8 @@ fn rasterize_rect(
                 repeat,
                 color,
             } => {
-                if color[3] != 0 && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
+                if color[3] != 0
+                    && intersects_clip(rect, scroll_x, scroll_y, clip, clip_x1, clip_y1)
                 {
                     let r = Rect {
                         x: rect.x - scroll_x,
@@ -4591,16 +4590,7 @@ fn rasterize_rect(
                     };
                     if let Some(image) = painted_pixels(list, *image, clip, r) {
                         let origin = (origin.0 - scroll_x, origin.1 - scroll_y);
-                        draw_masked(
-                            &mut canvas,
-                            r,
-                            image,
-                            origin,
-                            *tile,
-                            *repeat,
-                            *color,
-                            clip,
-                        );
+                        draw_masked(&mut canvas, r, image, origin, *tile, *repeat, *color, clip);
                     }
                 }
             }
@@ -4660,15 +4650,7 @@ fn rasterize_rect(
                         y: rect.y - scroll_y,
                         ..*rect
                     };
-                    linear_gradient(
-                        &mut canvas,
-                        r,
-                        *radii,
-                        *direction,
-                        stops,
-                        *repeating,
-                        clip,
-                    );
+                    linear_gradient(&mut canvas, r, *radii, *direction, stops, *repeating, clip);
                 }
             }
             DisplayItem::PushSticky { sticky, container } => {
@@ -5185,7 +5167,10 @@ mod tests {
                 color: [0, 0, 0, 255],
             }],
         );
-        assert_eq!(band_plan(&display, 140, 0., &ScrollOffsets::default(), 8).0, 1);
+        assert_eq!(
+            band_plan(&display, 140, 0., &ScrollOffsets::default(), 8).0,
+            1
+        );
     }
 
     /// The spans painted without computing coverage are exactly fully covered.
@@ -5424,7 +5409,13 @@ mod tests {
             8,
             Box::new(move || Some(green)),
         ));
-        assert!(rerasterize_images(&dl, &mut incremental, 0., &offsets, |i| i == 0));
+        assert!(rerasterize_images(
+            &dl,
+            &mut incremental,
+            0.,
+            &offsets,
+            |i| i == 0
+        ));
         let full = rasterize_scrolled(&dl, 120, 0., &offsets).unwrap();
         assert_eq!(incremental.as_raw(), full.as_raw());
     }

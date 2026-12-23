@@ -995,7 +995,14 @@ impl<'a> Snapshot<'a> {
             let mut a = i as u32;
             while a != NONE && !visited_ancestor[a as usize] {
                 visited_ancestor[a as usize] = true;
-                check(a as usize, false, self, &mut changed, &mut reaches, has_updates);
+                check(
+                    a as usize,
+                    false,
+                    self,
+                    &mut changed,
+                    &mut reaches,
+                    has_updates,
+                );
                 if any_sibling_has {
                     let mut prev = self.nodes[a as usize].prev;
                     while prev != NONE
@@ -1003,7 +1010,14 @@ impl<'a> Snapshot<'a> {
                         && !visited_sibling[prev as usize]
                     {
                         visited_sibling[prev as usize] = true;
-                        check(prev as usize, true, self, &mut changed, &mut reaches, has_updates);
+                        check(
+                            prev as usize,
+                            true,
+                            self,
+                            &mut changed,
+                            &mut reaches,
+                            has_updates,
+                        );
                         prev = self.nodes[prev as usize].prev;
                     }
                 }
@@ -1053,10 +1067,7 @@ impl<'a> Snapshot<'a> {
                         .any(|&a| anchors[a as usize].subject.matches(element, &cx));
                 }
             }
-            skipped_reached = self
-                .skipped
-                .iter()
-                .any(|&s| active[s as usize] != NONE);
+            skipped_reached = self.skipped.iter().any(|&s| active[s as usize] != NONE);
         }
         for (node, changed) in self.nodes.iter_mut().zip(changed) {
             node.has_changed = changed;
@@ -1210,9 +1221,7 @@ impl<'a> Snapshot<'a> {
                 let mut self_touched = dom_self_touched;
                 let mut sibling_touched = touched;
                 let mut interaction_diff = 0u16;
-                if interaction_changed
-                    && let Some(p) = prior
-                {
+                if interaction_changed && let Some(p) = prior {
                     let diff = p
                         .styles
                         .get(e.id)
@@ -2079,13 +2088,12 @@ fn style_snapshot_reusing<'a>(
     }
     // If a viewport resize changed the root element (e.g. `html { font-size: 2vw }`),
     // drop `prior` on the fallback pass so `rem` descendants recompute cleanly.
-    let fallback_prior = if device_resized
-        && prior.is_some_and(|p| p.viewport_unit_nodes.contains(&root.id))
-    {
-        None
-    } else {
-        prior
-    };
+    let fallback_prior =
+        if device_resized && prior.is_some_and(|p| p.viewport_unit_nodes.contains(&root.id)) {
+            None
+        } else {
+            prior
+        };
     let next_cooldown = 0;
     let styled = style_snapshot_pass(
         stylist,
@@ -2158,11 +2166,7 @@ impl<'s, 'a> aero_style::ReuseStyles<SnapElement<'s, 'a>> for PriorReuse<'_, 's,
         let kept = self.kept(node)?;
         if self.device_resized
             && (kept.style.uses_viewport_units
-                || kept
-                    .pseudos
-                    .iter()
-                    .flatten()
-                    .any(|p| p.uses_viewport_units))
+                || kept.pseudos.iter().flatten().any(|p| p.uses_viewport_units))
         {
             return None;
         }
@@ -2216,8 +2220,8 @@ fn style_snapshot_pass<'a>(
     // Earlier siblings' attributes and state matter only to `+` and `~` (and
     // to `:has()` when skipping, so a touched element's later siblings stay in
     // the snapshot for `:has(+ ...)` / `:has(~ ...)` evaluation).
-    let siblings = prior.is_some()
-        && (stylist.uses_sibling_combinators() || (skip && stylist.uses_has()));
+    let siblings =
+        prior.is_some() && (stylist.uses_sibling_combinators() || (skip && stylist.uses_has()));
     let interaction_sibling_states = if prior.is_some() {
         stylist.interaction_sibling_states()
     } else {
@@ -2775,8 +2779,12 @@ fn compatible_dirty_scopes(
         }
         // Check whether the prior document sheets are an ordered subsequence of
         // the new document sheets (i.e. only new stylesheets were added).
-        let old_doc: Vec<(Origin, *const aero_style::Stylesheet)> =
-            scope_sheets(&prior.sheets, &prior.sheet_scopes, aero_style::DOCUMENT_SCOPE).collect();
+        let old_doc: Vec<(Origin, *const aero_style::Stylesheet)> = scope_sheets(
+            &prior.sheets,
+            &prior.sheet_scopes,
+            aero_style::DOCUMENT_SCOPE,
+        )
+        .collect();
         let mut old_idx = 0usize;
         let mut added: Vec<Arc<aero_style::Stylesheet>> = Vec::new();
         for ((origin, sheet), &scope) in sheets.iter().zip(sheet_scopes) {
@@ -2943,56 +2951,61 @@ pub(crate) fn style_document_kept<'a>(
         .filter(|prior| prior.interaction == doc.interaction)
         .map_or(0, |prior| prior.skip_has_cooldown);
     let resized_containers = prior
-        .map(|prior| changed_containers(&prior.container_sizes, &container_sizes, prior, &mut stylist))
+        .map(|prior| {
+            changed_containers(
+                &prior.container_sizes,
+                &container_sizes,
+                prior,
+                &mut stylist,
+            )
+        })
         .unwrap_or_default();
-    let (
-        (tree, table, uses_counters, has_updates, unchanged, viewport_unit_nodes),
-        next_cooldown,
-    ) = if let Some(prior) = prior
-        && reused_stylist.is_some()
-        && !media_flipped
-        && doc.version() == prior.version
-        && prior.interaction == doc.interaction
-        && resized_containers.is_empty()
-        && (!device_resized || prior.viewport_unit_nodes.is_empty())
-        && std::env::var_os("AERO_NO_STYLE_SKIP").is_none()
-    {
-        // O(1) reuse: unchanged DOM, interaction, sheets, media and containers,
-        // and either no viewport resize or no element uses viewport units.
-        let mut unchanged = Unchanged::default();
-        unchanged.insert(root.id);
-        let empty_tree = StyleTree {
-            styles: Default::default(),
-            pseudo_styles: Default::default(),
-            diagnostics: Vec::new(),
-        };
-        (
+    let ((tree, table, uses_counters, has_updates, unchanged, viewport_unit_nodes), next_cooldown) =
+        if let Some(prior) = prior
+            && reused_stylist.is_some()
+            && !media_flipped
+            && doc.version() == prior.version
+            && prior.interaction == doc.interaction
+            && resized_containers.is_empty()
+            && (!device_resized || prior.viewport_unit_nodes.is_empty())
+            && std::env::var_os("AERO_NO_STYLE_SKIP").is_none()
+        {
+            // O(1) reuse: unchanged DOM, interaction, sheets, media and containers,
+            // and either no viewport resize or no element uses viewport units.
+            let mut unchanged = Unchanged::default();
+            unchanged.insert(root.id);
+            let empty_tree = StyleTree {
+                styles: Default::default(),
+                pseudo_styles: Default::default(),
+                diagnostics: Vec::new(),
+            };
             (
-                empty_tree,
-                Some(prior.styles.clone()),
-                prior.uses_counters,
-                Vec::new(),
-                unchanged,
-                Arc::clone(&prior.viewport_unit_nodes),
-            ),
-            prior_cooldown,
-        )
-    } else {
-        style_snapshot_reusing(
-            &mut stylist,
-            root,
-            &scopes,
-            |id| container_sizes.get(&id).copied(),
-            None,
-            prior,
-            &resized_containers,
-            dirty_scopes,
-            added_filter,
-            device_resized,
-            keep,
-            prior_cooldown,
-        )
-    };
+                (
+                    empty_tree,
+                    Some(prior.styles.clone()),
+                    prior.uses_counters,
+                    Vec::new(),
+                    unchanged,
+                    Arc::clone(&prior.viewport_unit_nodes),
+                ),
+                prior_cooldown,
+            )
+        } else {
+            style_snapshot_reusing(
+                &mut stylist,
+                root,
+                &scopes,
+                |id| container_sizes.get(&id).copied(),
+                None,
+                prior,
+                &resized_containers,
+                dirty_scopes,
+                added_filter,
+                device_resized,
+                keep,
+                prior_cooldown,
+            )
+        };
     let (font_faces, has_container_rules) = if let Some(prior) = reused_stylist {
         (Arc::clone(&prior.font_faces), prior.has_container_rules)
     } else {
@@ -4090,9 +4103,14 @@ mod tests {
         )
         .unwrap();
         let id = |name| doc.get_element_by_id(name).unwrap();
-        let (styled, kept) =
-            style_document_kept(&doc, Device::default(), &mut Subresources::none(), None, true)
-                .unwrap();
+        let (styled, kept) = style_document_kept(
+            &doc,
+            Device::default(),
+            &mut Subresources::none(),
+            None,
+            true,
+        )
+        .unwrap();
         let prior = kept.unwrap();
         let mut stylist = styled.stylist.borrow_mut();
         let a: ContainerSizes = [(id("a"), (10., f32::NAN)), (id("b"), (50., 6.))].into();
@@ -4245,15 +4263,22 @@ mod tests {
                 .unwrap();
         let prior1 = p1.unwrap();
         assert_eq!(
-            s1.style_for(DomElement::new(&doc, btn).unwrap()).unwrap().color,
+            s1.style_for(DomElement::new(&doc, btn).unwrap())
+                .unwrap()
+                .color,
             aero_style::Rgba::new(255, 0, 0, 255)
         );
         assert_eq!(
-            s1.style_for(DomElement::new(&doc, sib).unwrap()).unwrap().color,
+            s1.style_for(DomElement::new(&doc, sib).unwrap())
+                .unwrap()
+                .color,
             aero_style::Rgba::new(0, 128, 0, 255)
         );
         let other_ptr = Arc::as_ptr(s1.style_for(DomElement::new(&doc, other).unwrap()).unwrap());
-        let box_ptr = Arc::as_ptr(s1.style_for(DomElement::new(&doc, box_el).unwrap()).unwrap());
+        let box_ptr = Arc::as_ptr(
+            s1.style_for(DomElement::new(&doc, box_el).unwrap())
+                .unwrap(),
+        );
 
         // Moving hover from #btn to #sib keeps #other and #box's exact Arc<ComputedStyle>
         // because shared ancestors (html, body, #wrap) already had :hover.
@@ -4263,7 +4288,9 @@ mod tests {
                 .unwrap();
         let prior2 = p2.unwrap();
         assert_ne!(
-            s2.style_for(DomElement::new(&doc, btn).unwrap()).unwrap().color,
+            s2.style_for(DomElement::new(&doc, btn).unwrap())
+                .unwrap()
+                .color,
             aero_style::Rgba::new(255, 0, 0, 255)
         );
         assert_eq!(
@@ -4271,7 +4298,10 @@ mod tests {
             other_ptr
         );
         assert_eq!(
-            Arc::as_ptr(s2.style_for(DomElement::new(&doc, box_el).unwrap()).unwrap()),
+            Arc::as_ptr(
+                s2.style_for(DomElement::new(&doc, box_el).unwrap())
+                    .unwrap()
+            ),
             box_ptr
         );
 
@@ -4281,7 +4311,9 @@ mod tests {
             style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior2), true)
                 .unwrap();
         assert_eq!(
-            s3.style_for(DomElement::new(&doc, box_el).unwrap()).unwrap().color,
+            s3.style_for(DomElement::new(&doc, box_el).unwrap())
+                .unwrap()
+                .color,
             aero_style::Rgba::new(128, 0, 128, 255)
         );
     }
@@ -4320,7 +4352,9 @@ mod tests {
             "unrelated .card subtree should be skipped"
         );
         assert_eq!(
-            s1.style_for(DomElement::new(&doc, btn_el).unwrap()).unwrap().color,
+            s1.style_for(DomElement::new(&doc, btn_el).unwrap())
+                .unwrap()
+                .color,
             aero_style::Rgba::new(0, 0, 255, 255)
         );
 
@@ -4330,7 +4364,9 @@ mod tests {
             style_document_kept(&doc, device, &mut Subresources::none(), Some(&prior1), true)
                 .unwrap();
         assert_eq!(
-            s2.style_for(DomElement::new(&doc, card_el).unwrap()).unwrap().color,
+            s2.style_for(DomElement::new(&doc, card_el).unwrap())
+                .unwrap()
+                .color,
             aero_style::Rgba::new(255, 0, 0, 255)
         );
     }
@@ -4367,14 +4403,28 @@ mod tests {
         let prior0 = p0.unwrap();
         assert!(prior0.viewport_unit_nodes.is_empty());
         let a_el = doc_no_vp.get_element_by_id("a").unwrap();
-        let a_ptr = Arc::as_ptr(s0.style_for(DomElement::new(&doc_no_vp, a_el).unwrap()).unwrap());
-        let (s1, _p1) =
-            style_document_kept(&doc_no_vp, d2, &mut Subresources::none(), Some(&prior0), true)
-                .unwrap();
-        assert!(s1.tree.styles.is_empty(), "expected O(1) reuse without snapshotting");
+        let a_ptr = Arc::as_ptr(
+            s0.style_for(DomElement::new(&doc_no_vp, a_el).unwrap())
+                .unwrap(),
+        );
+        let (s1, _p1) = style_document_kept(
+            &doc_no_vp,
+            d2,
+            &mut Subresources::none(),
+            Some(&prior0),
+            true,
+        )
+        .unwrap();
+        assert!(
+            s1.tree.styles.is_empty(),
+            "expected O(1) reuse without snapshotting"
+        );
         assert!(s1.is_unchanged(&doc_no_vp, a_el));
         assert_eq!(
-            Arc::as_ptr(s1.style_for(DomElement::new(&doc_no_vp, a_el).unwrap()).unwrap()),
+            Arc::as_ptr(
+                s1.style_for(DomElement::new(&doc_no_vp, a_el).unwrap())
+                    .unwrap()
+            ),
             a_ptr
         );
         let fresh_no_vp = style_document(&doc_no_vp, d2).unwrap();

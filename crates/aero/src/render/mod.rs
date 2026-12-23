@@ -1032,13 +1032,13 @@ mod layout;
 pub mod text;
 mod webfonts;
 pub(crate) use images::load_css_images_kept;
-pub use images::{
-    ImageCache, ImageLoad, decode as decode_image, image_load, load_css_images,
-    load_document_images, load_document_images_for, load_inline_svgs,
-};
 pub(crate) use images::{
     DocImagesMemo, ImageData, SvgMemo, load_document_images_kept, load_inline_svg_sizes,
     load_inline_svgs_kept,
+};
+pub use images::{
+    ImageCache, ImageLoad, decode as decode_image, image_load, load_css_images,
+    load_document_images, load_document_images_for, load_inline_svgs,
 };
 mod geometry;
 pub use geometry::{BoxFragment, BoxMetrics, BoxPseudo};
@@ -2331,7 +2331,11 @@ mod tests {
         });
         // top: 50% of 40px = +20px, translateY(-50% of 18px) = -9px -> y = 11px.
         let green = green.expect("knob should paint");
-        assert!((green.y - 11.).abs() < 0.01, "expected y=11, got {}", green.y);
+        assert!(
+            (green.y - 11.).abs() < 0.01,
+            "expected y=11, got {}",
+            green.y
+        );
 
         // Indefinite containing block height: top: 50% computes to 0 -> y = 40px.
         let blue = list.items.iter().find_map(|item| match *item {

@@ -2206,94 +2206,92 @@ impl<'a> Layout<'a> {
             .memo
             .as_ref()
             .map_or(images.len(), |m| m.last_compacted_images);
-        let (epoch, recalled_history, blocks, flex, last_compacted_images) =
-            if let Some(prior) = self.memo.as_ref()
-                && !recalled_roots.is_empty()
-            {
-                let new_epoch = prior.epoch + 1;
-                let mut history = prior.recalled_history.clone();
-                history.push(std::sync::Arc::new(recalled_roots));
-                let mut blocks_delta = prior.blocks.delta.clone();
-                blocks_delta.reserve(new_blocks.len());
-                for (k, v) in new_blocks {
-                    blocks_delta.insert(k, (new_epoch, v));
-                }
-                let mut flex_delta = prior.flex.delta.clone();
-                flex_delta.reserve(new_flex.len());
-                for (k, v) in new_flex {
-                    flex_delta.insert(k, (new_epoch, v));
-                }
-                let max_entries = (self.doc.len() * 4).max(1024);
-                let need_image_compact =
-                    images.len() > prev_last_compacted.saturating_mul(2).max(16);
-                let need_store_compact = need_image_compact
-                    || history.len() >= MAX_MEMO_HISTORY
-                    || (blocks_delta.len() > 512
-                        && blocks_delta.len() * 4 > prior.blocks.base.len())
-                    || (flex_delta.len() > 512 && flex_delta.len() * 4 > prior.flex.base.len())
-                    || (prior.blocks.base.len() + blocks_delta.len() > max_entries)
-                    || (prior.flex.base.len() + flex_delta.len() > max_entries);
-                if need_store_compact {
-                    let mut cache = aero_style::FxHashMap::default();
-                    let mut compact_blocks = compact_memo_store(
-                        self.doc,
-                        &prior.blocks.base,
-                        &blocks_delta,
-                        &history,
-                        &mut cache,
-                    );
-                    let mut compact_flex = compact_memo_store(
-                        self.doc,
-                        &prior.flex.base,
-                        &flex_delta,
-                        &history,
-                        &mut cache,
-                    );
-                    let last_compacted = if need_image_compact {
-                        compact_memo_images(&mut images, &mut compact_blocks, &mut compact_flex);
-                        images.len()
-                    } else {
-                        prev_last_compacted
-                    };
-                    (
-                        0,
-                        Vec::new(),
-                        MemoStore::from_base(compact_blocks),
-                        MemoStore::from_base(compact_flex),
-                        last_compacted,
-                    )
+        let (epoch, recalled_history, blocks, flex, last_compacted_images) = if let Some(prior) =
+            self.memo.as_ref()
+            && !recalled_roots.is_empty()
+        {
+            let new_epoch = prior.epoch + 1;
+            let mut history = prior.recalled_history.clone();
+            history.push(std::sync::Arc::new(recalled_roots));
+            let mut blocks_delta = prior.blocks.delta.clone();
+            blocks_delta.reserve(new_blocks.len());
+            for (k, v) in new_blocks {
+                blocks_delta.insert(k, (new_epoch, v));
+            }
+            let mut flex_delta = prior.flex.delta.clone();
+            flex_delta.reserve(new_flex.len());
+            for (k, v) in new_flex {
+                flex_delta.insert(k, (new_epoch, v));
+            }
+            let max_entries = (self.doc.len() * 4).max(1024);
+            let need_image_compact = images.len() > prev_last_compacted.saturating_mul(2).max(16);
+            let need_store_compact = need_image_compact
+                || history.len() >= MAX_MEMO_HISTORY
+                || (blocks_delta.len() > 512 && blocks_delta.len() * 4 > prior.blocks.base.len())
+                || (flex_delta.len() > 512 && flex_delta.len() * 4 > prior.flex.base.len())
+                || (prior.blocks.base.len() + blocks_delta.len() > max_entries)
+                || (prior.flex.base.len() + flex_delta.len() > max_entries);
+            if need_store_compact {
+                let mut cache = aero_style::FxHashMap::default();
+                let mut compact_blocks = compact_memo_store(
+                    self.doc,
+                    &prior.blocks.base,
+                    &blocks_delta,
+                    &history,
+                    &mut cache,
+                );
+                let mut compact_flex = compact_memo_store(
+                    self.doc,
+                    &prior.flex.base,
+                    &flex_delta,
+                    &history,
+                    &mut cache,
+                );
+                let last_compacted = if need_image_compact {
+                    compact_memo_images(&mut images, &mut compact_blocks, &mut compact_flex);
+                    images.len()
                 } else {
-                    (
-                        new_epoch,
-                        history,
-                        MemoStore {
-                            base: std::sync::Arc::clone(&prior.blocks.base),
-                            delta: blocks_delta,
-                        },
-                        MemoStore {
-                            base: std::sync::Arc::clone(&prior.flex.base),
-                            delta: flex_delta,
-                        },
-                        prev_last_compacted,
-                    )
-                }
-            } else {
-                let mut blocks_map: aero_style::FxHashMap<MemoKey, std::sync::Arc<MemoBlock>> =
-                    new_blocks.into_iter().collect();
-                let mut flex_map: aero_style::FxHashMap<MemoKey, std::sync::Arc<MemoFlex>> =
-                    new_flex.into_iter().collect();
-                if self.memo.is_some() && images.len() > 16 {
-                    compact_memo_images(&mut images, &mut blocks_map, &mut flex_map);
-                }
-                let last_compacted = images.len();
+                    prev_last_compacted
+                };
                 (
                     0,
                     Vec::new(),
-                    MemoStore::from_base(blocks_map),
-                    MemoStore::from_base(flex_map),
+                    MemoStore::from_base(compact_blocks),
+                    MemoStore::from_base(compact_flex),
                     last_compacted,
                 )
-            };
+            } else {
+                (
+                    new_epoch,
+                    history,
+                    MemoStore {
+                        base: std::sync::Arc::clone(&prior.blocks.base),
+                        delta: blocks_delta,
+                    },
+                    MemoStore {
+                        base: std::sync::Arc::clone(&prior.flex.base),
+                        delta: flex_delta,
+                    },
+                    prev_last_compacted,
+                )
+            }
+        } else {
+            let mut blocks_map: aero_style::FxHashMap<MemoKey, std::sync::Arc<MemoBlock>> =
+                new_blocks.into_iter().collect();
+            let mut flex_map: aero_style::FxHashMap<MemoKey, std::sync::Arc<MemoFlex>> =
+                new_flex.into_iter().collect();
+            if self.memo.is_some() && images.len() > 16 {
+                compact_memo_images(&mut images, &mut blocks_map, &mut flex_map);
+            }
+            let last_compacted = images.len();
+            (
+                0,
+                Vec::new(),
+                MemoStore::from_base(blocks_map),
+                MemoStore::from_base(flex_map),
+                last_compacted,
+            )
+        };
         LayoutMemo {
             version: self.doc.version(),
             generation: self.styled.generation,
@@ -2951,9 +2949,7 @@ impl<'a> Layout<'a> {
                 .or_else(|| s.inset[RIGHT].resolve(cb_width).map(|r| -r))
                 .unwrap_or(0.);
             let dy = resolve_vertical_inset(s.inset[TOP], sizing.cb_height)
-                .or_else(|| {
-                    resolve_vertical_inset(s.inset[BOTTOM], sizing.cb_height).map(|b| -b)
-                })
+                .or_else(|| resolve_vertical_inset(s.inset[BOTTOM], sizing.cb_height).map(|b| -b))
                 .unwrap_or(0.);
             if dx != 0. || dy != 0. {
                 for item in &mut self.items[start..] {
@@ -6967,7 +6963,10 @@ fn can_reuse_counters(styled: &StyledDocument<'_>, prior: &MemoStyles) -> bool {
             return false;
         }
         for pseudo in [PseudoElement::Before, PseudoElement::After] {
-            match (styled.pseudo_for(*el, pseudo), prior.get(el.id, Some(pseudo))) {
+            match (
+                styled.pseudo_for(*el, pseudo),
+                prior.get(el.id, Some(pseudo)),
+            ) {
                 (None, None) => {}
                 (Some(a), Some(b))
                     if std::sync::Arc::ptr_eq(a, b)
@@ -7277,9 +7276,7 @@ fn compact_memo_store<T>(
     let mut out = aero_style::FxHashMap::default();
     out.reserve(base.len().min(doc.len() * 2) + delta.len());
     for (key, (entry_epoch, val)) in delta {
-        if doc.in_document(key.id)
-            && is_entry_valid_at(doc, history, cache, key.id, *entry_epoch)
-        {
+        if doc.in_document(key.id) && is_entry_valid_at(doc, history, cache, key.id, *entry_epoch) {
             out.insert(*key, std::sync::Arc::clone(val));
         }
     }
@@ -7300,7 +7297,12 @@ fn mark_used_images(
     used: &mut [bool],
     visited: &mut aero_style::FxHashSet<(usize, usize)>,
 ) {
-    if items.is_empty() || !visited.insert((std::sync::Arc::as_ptr(items) as *const DisplayItem as usize, shift)) {
+    if items.is_empty()
+        || !visited.insert((
+            std::sync::Arc::as_ptr(items) as *const DisplayItem as usize,
+            shift,
+        ))
+    {
         return;
     }
     for item in items.iter() {
@@ -7331,7 +7333,10 @@ fn remap_image_slice(
     if items.is_empty() {
         return std::sync::Arc::clone(items);
     }
-    let key = (std::sync::Arc::as_ptr(items) as *const DisplayItem as usize, shift);
+    let key = (
+        std::sync::Arc::as_ptr(items) as *const DisplayItem as usize,
+        shift,
+    );
     if let Some(cached) = cache.get(&key) {
         return std::sync::Arc::clone(cached);
     }
@@ -8375,7 +8380,10 @@ mod cache_tests {
                 _ => None,
             })
             .expect("footer rect");
-        assert_eq!(ftr.y, 150.0, "footer should sit at 200 - 50 = 150, got {ftr:?}");
+        assert_eq!(
+            ftr.y, 150.0,
+            "footer should sit at 200 - 50 = 150, got {ftr:?}"
+        );
         assert_eq!(ftr.height, 50.0);
     }
 
@@ -8391,8 +8399,20 @@ mod cache_tests {
         let list = layout_viewport(&document, 500, 300).unwrap();
         let a_id = document.get_element_by_id("a").unwrap();
         let b_id = document.get_element_by_id("b").unwrap();
-        let a = list.boxes.iter().find(|b| b.metrics.node == a_id).unwrap().metrics.border_box;
-        let b = list.boxes.iter().find(|b| b.metrics.node == b_id).unwrap().metrics.border_box;
+        let a = list
+            .boxes
+            .iter()
+            .find(|b| b.metrics.node == a_id)
+            .unwrap()
+            .metrics
+            .border_box;
+        let b = list
+            .boxes
+            .iter()
+            .find(|b| b.metrics.node == b_id)
+            .unwrap()
+            .metrics
+            .border_box;
         assert!(
             (a.y - b.y).abs() < 0.5 && b.x > a.x + a.width - 0.5,
             "cells should lay out horizontally in one row: a={a:?}, b={b:?}"
@@ -8413,7 +8433,10 @@ mod cache_tests {
             DisplayItem::Text { text, .. } => text.contains('▶'),
             _ => false,
         });
-        assert!(has_arrow, "expected ::after arrow on appearance:none checkbox");
+        assert!(
+            has_arrow,
+            "expected ::after arrow on appearance:none checkbox"
+        );
     }
 
     #[test]
@@ -8455,7 +8478,9 @@ mod cache_tests {
         for i in 0..20 {
             html.push_str(&format!("<div class=item id=b{i}>item b{i}</div>"));
         }
-        html.push_str("</section><section class=sec id=sec_c><canvas width=40 height=20></canvas></section>");
+        html.push_str(
+            "</section><section class=sec id=sec_c><canvas width=40 height=20></canvas></section>",
+        );
 
         let mut document = crate::parser::parse(html.as_bytes()).unwrap();
         let fresh = |document: &Document| {
@@ -8480,7 +8505,10 @@ mod cache_tests {
         let a0 = document.get_element_by_id("a0").unwrap();
         document.set_attribute(a0, "class", "item hot").unwrap();
         let (items, boxes, recalls, memo2) = memo_layout(&document, Some(memo1));
-        assert!(recalls >= 19, "expected sec_b and a1..a19 to recall, got {recalls}");
+        assert!(
+            recalls >= 19,
+            "expected sec_b and a1..a19 to recall, got {recalls}"
+        );
         assert_eq!((items, boxes), fresh(&document));
 
         // Frame 3: move edit to b0 inside sec_b. Because memo2 carried forward

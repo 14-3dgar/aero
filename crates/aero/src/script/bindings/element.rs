@@ -76,8 +76,7 @@ impl Agent {
         };
         let block = DeclarationBlock::parse(raw)?;
         let value = block.value(name).to_owned();
-        if let NodeKind::Element(element) =
-            &mut document.get_mut(node).expect("owned element").kind
+        if let NodeKind::Element(element) = &mut document.get_mut(node).expect("owned element").kind
         {
             element.inline_style = Some(Box::new(block));
         }
@@ -509,11 +508,7 @@ native!(offset_metric, false, |ctx| {
 // root `client*` directly from the viewport without forcing layout.
 native!(scroll_metrics, false, |ctx| {
     let node = ctx.node(0)?;
-    let need_scroll = if ctx.argc() > 1 {
-        ctx.boolean(1)
-    } else {
-        true
-    };
+    let need_scroll = if ctx.argc() > 1 { ctx.boolean(1) } else { true };
     let metrics = ctx
         .agent
         .scroll_metrics_mode_of(ctx.document, ctx.realm, node, need_scroll)?;

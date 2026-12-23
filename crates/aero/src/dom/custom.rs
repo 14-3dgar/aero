@@ -280,11 +280,7 @@ impl Document {
             return Vec::new();
         }
         if let Some(name) = name {
-            if !self
-                .custom_tag_names
-                .iter()
-                .any(|local| &**local == name)
-            {
+            if !self.custom_tag_names.iter().any(|local| &**local == name) {
                 return Vec::new();
             }
         }

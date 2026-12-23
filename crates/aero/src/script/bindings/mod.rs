@@ -772,7 +772,8 @@ macro_rules! native {
             vp: *mut mozjs::jsapi::Value,
         ) -> bool {
             let t0 = super::native_profile_on().then(std::time::Instant::now);
-            let ok = unsafe { super::run(raw, argc, vp, $mutating, super::Scope::Node, |$ctx| $body) };
+            let ok =
+                unsafe { super::run(raw, argc, vp, $mutating, super::Scope::Node, |$ctx| $body) };
             if let Some(t0) = t0 {
                 super::record_native(stringify!($name), t0.elapsed().as_nanos() as u64);
             }
@@ -786,7 +787,8 @@ macro_rules! native {
             vp: *mut mozjs::jsapi::Value,
         ) -> bool {
             let t0 = super::native_profile_on().then(std::time::Instant::now);
-            let ok = unsafe { super::run(raw, argc, vp, $mutating, super::Scope::Realm, |$ctx| $body) };
+            let ok =
+                unsafe { super::run(raw, argc, vp, $mutating, super::Scope::Realm, |$ctx| $body) };
             if let Some(t0) = t0 {
                 super::record_native(stringify!($name), t0.elapsed().as_nanos() as u64);
             }

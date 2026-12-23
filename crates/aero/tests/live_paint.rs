@@ -265,7 +265,8 @@ fn pages_stay_blank_until_their_head_stylesheets_load() {
 
 #[test]
 fn live_page_paints_canvas_animation_without_dom_mutations() {
-    let html = br#"<!doctype html><style>body{margin:0;background:#fff}canvas{display:block}</style>
+    let html =
+        br#"<!doctype html><style>body{margin:0;background:#fff}canvas{display:block}</style>
 <canvas id=c width=100 height=100></canvas><script>
 const ctx = document.getElementById('c').getContext('2d');
 let step = 0;
@@ -277,7 +278,7 @@ function tick() {
 }
 requestAnimationFrame(tick);
 </script>"#
-        .to_vec();
+            .to_vec();
     let page = LivePage::spawn(
         env!("CARGO_BIN_EXE_aero").into(),
         LiveOptions::default(),

@@ -390,7 +390,8 @@ fn allowed_get_integer(pname: u32) -> bool {
             | 0x8802 // STENCIL_BACK_PASS_DEPTH_FAIL
             | 0x8803 // STENCIL_BACK_PASS_DEPTH_PASS
             | 0x8824 // MAX_DRAW_BUFFERS
-            | 0x8825..=0x8834 // DRAW_BUFFER0..=DRAW_BUFFER15
+            | 0x8825
+            ..=0x8834 // DRAW_BUFFER0..=DRAW_BUFFER15
             | 0x883D // BLEND_EQUATION_ALPHA
             | 0x8869 // MAX_VERTEX_ATTRIBS
             | 0x8872 // MAX_TEXTURE_IMAGE_UNITS
@@ -518,7 +519,11 @@ webgl_native!(webgl_get, |cx, args| {
             let mut out = vec![0i32; active];
             // SAFETY: `out` has room for all `active` uniform indices.
             unsafe { (fns.GetActiveUniformBlockiv)(a, b, 0x8A43, out.as_mut_ptr()) };
-            Some(out.into_iter().map(|v| v as u32 as f32).collect::<Vec<f32>>())
+            Some(
+                out.into_iter()
+                    .map(|v| v as u32 as f32)
+                    .collect::<Vec<f32>>(),
+            )
         })?;
         return match indices {
             Some(values) => unsafe { number_array(cx, &values) },
@@ -567,15 +572,8 @@ webgl_native!(webgl_get, |cx, args| {
                 4 => {
                     if matches!(
                         b,
-                        0x8A35
-                            | 0x8A36
-                            | 0x8B80
-                            | 0x8B82..=0x8B87
-                            | 0x8B89
-                            | 0x8B8A
-                            | 0x8C76
-                            | 0x8C7F
-                            | 0x8C83
+                        0x8A35 | 0x8A36 | 0x8B80 | 0x8B82
+                            ..=0x8B87 | 0x8B89 | 0x8B8A | 0x8C76 | 0x8C7F | 0x8C83
                     ) {
                         (fns.GetProgramiv)(a, b, ints.as_mut_ptr());
                     } else {
@@ -599,14 +597,15 @@ webgl_native!(webgl_get, |cx, args| {
                 7 => {
                     if matches!(
                         b,
-                        0x2800..=0x2803
-                            | 0x8072
-                            | 0x813C
-                            | 0x813D
-                            | 0x82DF
-                            | 0x884C
-                            | 0x884D
-                            | 0x912F
+                        0x2800
+                            ..=0x2803
+                                | 0x8072
+                                | 0x813C
+                                | 0x813D
+                                | 0x82DF
+                                | 0x884C
+                                | 0x884D
+                                | 0x912F
                     ) {
                         (fns.GetTexParameteriv)(a, b, ints.as_mut_ptr());
                     } else {
@@ -812,7 +811,12 @@ webgl_native!(webgl_buffer_sub_data, |cx, args| {
             ctx.record_error(gl::GL_INVALID_VALUE);
             return;
         }
-        (fns.BufferSubData)(target, offset as isize, data.len() as isize, data.as_ptr().cast());
+        (fns.BufferSubData)(
+            target,
+            offset as isize,
+            data.len() as isize,
+            data.as_ptr().cast(),
+        );
     })?;
     Ok(UndefinedValue())
 });
@@ -958,7 +962,9 @@ unsafe fn transfer_size(
         .and_then(|n| n.checked_add((height - 1).checked_mul(row_stride)?))
         .and_then(|n| n.checked_add(unpadded_row))
         .ok_or(gl::GL_INVALID_OPERATION)?;
-    let total = skip_bytes.checked_add(span).ok_or(gl::GL_INVALID_OPERATION)?;
+    let total = skip_bytes
+        .checked_add(span)
+        .ok_or(gl::GL_INVALID_OPERATION)?;
     if total > MAX_TRANSFER_BYTES {
         return Err(gl::GL_INVALID_OPERATION);
     }

@@ -1013,27 +1013,57 @@ fn input_directional_selection_word_motion_textarea_and_undo_redo() {
 second line
 third</textarea><script>window.log = [];</script>"#,
     );
-    let ctrl = Modifiers { control: true, ..NONE };
-    let shift = Modifiers { shift: true, ..NONE };
-    let ctrl_shift = Modifiers { control: true, shift: true, ..NONE };
+    let ctrl = Modifiers {
+        control: true,
+        ..NONE
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..NONE
+    };
+    let ctrl_shift = Modifiers {
+        control: true,
+        shift: true,
+        ..NONE
+    };
 
     // Focus input at index 0 and verify directional Shift+Arrow expands and shrinks cleanly.
-    client.evaluate("i.focus(); i.setSelectionRange(0, 0);".into()).unwrap();
+    client
+        .evaluate("i.focus(); i.setSelectionRange(0, 0);".into())
+        .unwrap();
     key(&mut client, "ArrowRight", None, shift);
     key(&mut client, "ArrowRight", None, shift);
     key(&mut client, "ArrowRight", None, shift);
-    check(&mut client, "i.selectionStart === 0 && i.selectionEnd === 3 && i.selectionDirection === 'forward'");
+    check(
+        &mut client,
+        "i.selectionStart === 0 && i.selectionEnd === 3 && i.selectionDirection === 'forward'",
+    );
     key(&mut client, "ArrowLeft", None, shift);
-    check(&mut client, "i.selectionStart === 0 && i.selectionEnd === 2 && i.selectionDirection === 'forward'");
+    check(
+        &mut client,
+        "i.selectionStart === 0 && i.selectionEnd === 2 && i.selectionDirection === 'forward'",
+    );
 
     // Right-clicking selected text in <input> exposes the selection and editable flag.
     for down in [true, false] {
         send(
             &mut client,
             if down {
-                InputEvent::PointerDown { x: 20., y: 20., button: 2, clicks: 1, modifiers: NONE }
+                InputEvent::PointerDown {
+                    x: 20.,
+                    y: 20.,
+                    button: 2,
+                    clicks: 1,
+                    modifiers: NONE,
+                }
             } else {
-                InputEvent::PointerUp { x: 20., y: 20., button: 2, clicks: 1, modifiers: NONE }
+                InputEvent::PointerUp {
+                    x: 20.,
+                    y: 20.,
+                    button: 2,
+                    clicks: 1,
+                    modifiers: NONE,
+                }
             },
         );
     }
@@ -1042,11 +1072,19 @@ third</textarea><script>window.log = [];</script>"#,
     assert_eq!(menu.selection, "he");
 
     // Word motion and word deletion ("hello world foo").
-    client.evaluate("i.setSelectionRange(0, 0);".into()).unwrap();
+    client
+        .evaluate("i.setSelectionRange(0, 0);".into())
+        .unwrap();
     key(&mut client, "ArrowRight", None, ctrl);
-    check(&mut client, "i.selectionStart === 5 && i.selectionEnd === 5");
+    check(
+        &mut client,
+        "i.selectionStart === 5 && i.selectionEnd === 5",
+    );
     key(&mut client, "Delete", None, ctrl);
-    check(&mut client, "i.value === 'hello foo' && i.selectionStart === 5");
+    check(
+        &mut client,
+        "i.value === 'hello foo' && i.selectionStart === 5",
+    );
     key(&mut client, "Backspace", None, ctrl);
     check(&mut client, "i.value === ' foo' && i.selectionStart === 0");
 
@@ -1061,15 +1099,29 @@ third</textarea><script>window.log = [];</script>"#,
     check(&mut client, "i.value === ' foo'");
 
     // Textarea vertical line motion and line-local Home/End.
-    client.evaluate("t.focus(); t.setSelectionRange(3, 3);".into()).unwrap();
+    client
+        .evaluate("t.focus(); t.setSelectionRange(3, 3);".into())
+        .unwrap();
     key(&mut client, "ArrowDown", None, NONE);
-    check(&mut client, "t.selectionStart === 14 && t.selectionEnd === 14"); // "alpha beta\nsec|ond line"
+    check(
+        &mut client,
+        "t.selectionStart === 14 && t.selectionEnd === 14",
+    ); // "alpha beta\nsec|ond line"
     key(&mut client, "End", None, NONE);
-    check(&mut client, "t.selectionStart === 22 && t.selectionEnd === 22");
+    check(
+        &mut client,
+        "t.selectionStart === 22 && t.selectionEnd === 22",
+    );
     key(&mut client, "Home", None, NONE);
-    check(&mut client, "t.selectionStart === 11 && t.selectionEnd === 11");
+    check(
+        &mut client,
+        "t.selectionStart === 11 && t.selectionEnd === 11",
+    );
     key(&mut client, "ArrowUp", None, NONE);
-    check(&mut client, "t.selectionStart === 0 && t.selectionEnd === 0");
+    check(
+        &mut client,
+        "t.selectionStart === 0 && t.selectionEnd === 0",
+    );
     client.close().unwrap();
 }
 
@@ -1093,8 +1145,13 @@ fn clipboard_events_provide_clipboard_data_and_respect_overrides() {
           });
         </script>"#,
     );
-    let ctrl = Modifiers { control: true, ..NONE };
-    client.evaluate("i.focus(); i.setSelectionRange(1, 4);".into()).unwrap();
+    let ctrl = Modifiers {
+        control: true,
+        ..NONE
+    };
+    client
+        .evaluate("i.focus(); i.setSelectionRange(1, 4);".into())
+        .unwrap();
 
     // Custom copy via clipboardData.setData (copy's clipboardData starts empty per spec).
     let copy_outcome = send(
@@ -1112,10 +1169,15 @@ fn clipboard_events_provide_clipboard_data_and_respect_overrides() {
 
     // Paste delivers ClipboardEvent with clipboardData and inserts text.
     send(&mut client, InputEvent::Paste { text: "XYZ".into() });
-    check(&mut client, "i.value === 'aXYZef' && log[1] === 'paste:true:XYZ'");
+    check(
+        &mut client,
+        "i.value === 'aXYZef' && log[1] === 'paste:true:XYZ'",
+    );
 
     // Canceling Ctrl+V keydown suppresses the subsequent Paste event.
-    client.evaluate("window.blockPasteKey = true;".into()).unwrap();
+    client
+        .evaluate("window.blockPasteKey = true;".into())
+        .unwrap();
     send(
         &mut client,
         InputEvent::KeyDown {
@@ -1126,7 +1188,12 @@ fn clipboard_events_provide_clipboard_data_and_respect_overrides() {
             repeat: false,
         },
     );
-    send(&mut client, InputEvent::Paste { text: "BLOCKED".into() });
+    send(
+        &mut client,
+        InputEvent::Paste {
+            text: "BLOCKED".into(),
+        },
+    );
     check(&mut client, "i.value === 'aXYZef' && log.length === 2");
     client.close().unwrap();
 }
@@ -1156,13 +1223,27 @@ fn contenteditable_supports_typing_enter_backspace_and_paste() {
         send(
             &mut client,
             if down {
-                InputEvent::PointerDown { x: 20., y: 20., button: 2, clicks: 1, modifiers: NONE }
+                InputEvent::PointerDown {
+                    x: 20.,
+                    y: 20.,
+                    button: 2,
+                    clicks: 1,
+                    modifiers: NONE,
+                }
             } else {
-                InputEvent::PointerUp { x: 20., y: 20., button: 2, clicks: 1, modifiers: NONE }
+                InputEvent::PointerUp {
+                    x: 20.,
+                    y: 20.,
+                    button: 2,
+                    clicks: 1,
+                    modifiers: NONE,
+                }
             },
         );
     }
-    let menu = client.take_context_menu().expect("context menu on contenteditable");
+    let menu = client
+        .take_context_menu()
+        .expect("context menu on contenteditable");
     assert!(menu.editable);
     client.close().unwrap();
 }

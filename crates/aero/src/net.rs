@@ -1262,7 +1262,10 @@ mod tests {
                 script: None,
             })
             .unwrap();
-        assert_eq!((response.status, response.body.as_slice()), (200, &b"ok"[..]));
+        assert_eq!(
+            (response.status, response.body.as_slice()),
+            (200, &b"ok"[..])
+        );
         let first_hop = origin_requests.recv().unwrap().to_ascii_lowercase();
         assert!(
             first_hop.contains("authorization: bearer top-secret"),
@@ -1343,18 +1346,15 @@ mod tests {
         // Redirect hop with valid ACAO follows to final_base with tainted Origin: null.
         let ok = fetcher
             .fetch_resource_from(
-                &page_request(
-                    format!("{mid_base}/ok"),
-                    "GET",
-                    &[],
-                    "cors",
-                    "same-origin",
-                ),
+                &page_request(format!("{mid_base}/ok"), "GET", &[], "cors", "same-origin"),
                 Some(page),
             )
             .and_then(|bytes| FetchedResponse::decode(&bytes))
             .unwrap();
-        assert_eq!((ok.kind.as_str(), ok.status, ok.redirected), ("cors", 200, true));
+        assert_eq!(
+            (ok.kind.as_str(), ok.status, ok.redirected),
+            ("cors", 200, true)
+        );
         assert_eq!(ok.body, b"ok");
         let _ = mid_requests.recv().unwrap();
         let final_req = final_requests.recv().unwrap().to_ascii_lowercase();

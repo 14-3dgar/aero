@@ -115,11 +115,7 @@ impl Drop for PoolInner {
     fn drop(&mut self) {
         {
             // Change the predicate under the wait mutex; no worker can miss it.
-            let mut state = self
-                .queue
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
             state.stopped = true;
             state.jobs.clear();
             self.queue.wake.notify_all();
@@ -162,15 +158,9 @@ impl ThreadedResourcePool {
             workers.push(thread::spawn(move || {
                 loop {
                     let job = {
-                        let mut state = queue
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
                         while state.jobs.is_empty() && !state.stopped {
-                            state = queue
-                                .wake
-                                .wait(state)
-                                .unwrap_or_else(|e| e.into_inner());
+                            state = queue.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                         }
                         if state.stopped {
                             break;
@@ -306,11 +296,7 @@ impl ThreadedResources {
             cancelled: AtomicBool::new(false),
             count: Arc::clone(&inner.count),
         });
-        let mut state = inner
-            .queue
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut state = inner.queue.state.lock().unwrap_or_else(|e| e.into_inner());
         self.pending.insert(id, Arc::clone(&request));
         state.jobs.push_back(Job {
             id,

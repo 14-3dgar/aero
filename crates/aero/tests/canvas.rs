@@ -729,5 +729,8 @@ fn webgl_safety_and_limits(engine: &ScriptEngine) {
            log.push('ok');
          }",
     );
-    assert!(status == "ok" || status == "no-webgl", "unexpected status: {status}");
+    assert!(
+        status == "ok" || status == "no-webgl",
+        "unexpected status: {status}"
+    );
 }

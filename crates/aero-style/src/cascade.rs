@@ -1295,13 +1295,7 @@ impl Stylist {
         });
         let built = if let Some((prefix_len, prev)) = prefix {
             let mut data = prev.clone_for_append();
-            data.extend_unlayered(
-                &self.sheets,
-                &self.scopes,
-                prefix_len,
-                &self.device,
-                quirks,
-            );
+            data.extend_unlayered(&self.sheets, &self.scopes, prefix_len, &self.device, quirks);
             data
         } else {
             RuleData::build(&self.sheets, &self.scopes, &self.device, quirks)
@@ -2237,9 +2231,7 @@ impl SheetFilter {
                 return true;
             }
         }
-        if !self.ids.is_empty()
-            && element.id().is_some_and(|id| self.ids.contains(id))
-        {
+        if !self.ids.is_empty() && element.id().is_some_and(|id| self.ids.contains(id)) {
             return true;
         }
         if !self.classes.is_empty()
@@ -2362,7 +2354,11 @@ impl RuleData {
         }
         sheet.for_each_rule_in_containers(device, |rule, container| {
             let layer = ranks
-                .and_then(|ranks| rule.layer.as_ref().and_then(|name| ranks.get(name).copied()))
+                .and_then(|ranks| {
+                    rule.layer
+                        .as_ref()
+                        .and_then(|name| ranks.get(name).copied())
+                })
                 .unwrap_or(UNLAYERED);
             let declarations = &rule.declarations;
             for selector in &rule.selectors {
@@ -2380,9 +2376,7 @@ impl RuleData {
                         continue;
                     }
                     for key in index_keys(selector) {
-                        if selector.needs_revalidation()
-                            || selector.ancestors_beyond_attributes()
-                        {
+                        if selector.needs_revalidation() || selector.ancestors_beyond_attributes() {
                             self.revalidation.insert(key.clone(), i);
                         }
                         self.index[slot].insert(key, i);
@@ -2597,7 +2591,15 @@ impl RuleData {
             } else {
                 None
             };
-            data.index_sheet(*origin, sheet, scope, sheet_ranks, device, quirks, &mut order);
+            data.index_sheet(
+                *origin,
+                sheet,
+                scope,
+                sheet_ranks,
+                device,
+                quirks,
+                &mut order,
+            );
         }
         data.next_order = order;
         data

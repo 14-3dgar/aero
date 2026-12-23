@@ -163,11 +163,7 @@ impl LineEdit {
             }
             pos = at + i + c.len_utf8();
         }
-        if pos == at {
-            self.text.len()
-        } else {
-            pos
-        }
+        if pos == at { self.text.len() } else { pos }
     }
 }
 

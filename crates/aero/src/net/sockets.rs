@@ -607,7 +607,10 @@ mod tests {
         reap_closed(&mut map, CLOSED_TTL);
         assert!(map.contains_key(&1), "open socket must stay");
         assert!(map.contains_key(&2), "recently closed socket must stay");
-        assert!(!map.contains_key(&3), "expired closed socket must be reaped");
+        assert!(
+            !map.contains_key(&3),
+            "expired closed socket must be reaped"
+        );
 
         // Real socket closed by peer records `closed_at` and is reaped on cleanup().
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -643,7 +646,8 @@ mod tests {
 
         // Simulate TTL expiry and verify cleanup() removes the unpolled closed entry.
         if let Some(entry) = lock_unpoison(&SOCKETS).get(&id).cloned() {
-            *lock_unpoison(&entry.closed_at) = Some(Instant::now() - CLOSED_TTL - Duration::from_secs(1));
+            *lock_unpoison(&entry.closed_at) =
+                Some(Instant::now() - CLOSED_TTL - Duration::from_secs(1));
         }
         cleanup();
         assert!(!lock_unpoison(&SOCKETS).contains_key(&id));

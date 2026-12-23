@@ -293,10 +293,8 @@ impl Mp4Demuxer {
                     i64::from(r.u32().ok_or("short trun")? as i32)
                 } else {
                     // Without an offset, samples follow the moof's mdat header.
-                    let default_offset = moof
-                        .len()
-                        .checked_add(16)
-                        .ok_or("data offset overflow")?;
+                    let default_offset =
+                        moof.len().checked_add(16).ok_or("data offset overflow")?;
                     i64::try_from(default_offset).map_err(|_| "data offset overflow")?
                 };
                 let first_flags = if flags & 0x4 != 0 {

@@ -522,7 +522,7 @@ native!(fetch_take, false, realm, |ctx| {
             body: bytes,
         }
     };
-use super::{Item, Items};
+    use super::{Item, Items};
     let mut record = vec![
         Item::Str(response.url),
         Item::Str(response.kind),

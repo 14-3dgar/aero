@@ -178,11 +178,7 @@ impl ViewState {
         if let Some(cached) = self.image_loads.get(&key) {
             return cached.clone();
         }
-        let url = self
-            .inputs
-            .url
-            .as_deref()
-            .or(self.fallback_base.as_deref());
+        let url = self.inputs.url.as_deref().or(self.fallback_base.as_deref());
         let load = crate::render::image_load(
             document,
             node,

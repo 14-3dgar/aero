@@ -419,16 +419,18 @@ impl PreloadPool {
             let queue = Arc::clone(&queue);
             let _ = std::thread::Builder::new()
                 .name("aero-preload".into())
-                .spawn(move || loop {
-                    let job = {
-                        let (lock, cv) = &*queue;
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() {
-                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        q.pop_front().expect("nonempty preload queue")
-                    };
-                    run_preload_job(job);
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (lock, cv) = &*queue;
+                            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() {
+                                q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.pop_front().expect("nonempty preload queue")
+                        };
+                        run_preload_job(job);
+                    }
                 });
         }
         Self { queue }

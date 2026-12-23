@@ -696,8 +696,14 @@ mod tests {
         assert_eq!(video_buffer_layout(100, 0), None);
         assert_eq!(video_buffer_layout(-16, 16), None);
         assert_eq!(video_buffer_layout(16, -16), None);
-        assert_eq!(video_buffer_layout(MAX_VIDEO_DIMENSION as i32 + 1, 16), None);
-        assert_eq!(video_buffer_layout(16, MAX_VIDEO_DIMENSION as i32 + 1), None);
+        assert_eq!(
+            video_buffer_layout(MAX_VIDEO_DIMENSION as i32 + 1, 16),
+            None
+        );
+        assert_eq!(
+            video_buffer_layout(16, MAX_VIDEO_DIMENSION as i32 + 1),
+            None
+        );
         assert_eq!(video_buffer_layout(i32::MAX, i32::MAX), None);
 
         assert_eq!(video_buffer_layout(1, 1), Some((1, 1, 4, 4)));

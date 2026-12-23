@@ -230,11 +230,7 @@ fn prune_disk_cache(dir: &Path, max_bytes: u64) -> u64 {
         }
         let len = metadata.len();
         let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
-        let Some(stem) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_owned)
-        else {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
         total = total.saturating_add(len);
@@ -257,7 +253,8 @@ fn prune_disk_cache(dir: &Path, max_bytes: u64) -> u64 {
         return total;
     }
     let mut items: Vec<(String, DiskItem)> = by_stem.into_iter().collect();
-    items.sort_by(|(a_stem, a), (b_stem, b)| a.mtime.cmp(&b.mtime).then_with(|| a_stem.cmp(b_stem)));
+    items
+        .sort_by(|(a_stem, a), (b_stem, b)| a.mtime.cmp(&b.mtime).then_with(|| a_stem.cmp(b_stem)));
     for (_, item) in items {
         if total <= max_bytes {
             break;

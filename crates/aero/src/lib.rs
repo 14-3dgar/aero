@@ -15,8 +15,8 @@ pub mod protocol;
 pub mod render;
 pub mod render_resources;
 pub mod resources;
-pub mod storage;
 #[cfg(feature = "script")]
 pub mod script;
+pub mod storage;
 pub mod style;
 pub mod subresource;

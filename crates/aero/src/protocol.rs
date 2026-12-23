@@ -275,8 +275,17 @@ pub(crate) fn prepare_layout<'a>(
     approved: &[Resource],
     discovery_only: bool,
 ) -> Result<PreparedLayout<'a>> {
-    prepare_layout_kept(doc, width, height, url, approved, discovery_only, true, None)
-        .map(|(prepared, _)| prepared)
+    prepare_layout_kept(
+        doc,
+        width,
+        height,
+        url,
+        approved,
+        discovery_only,
+        true,
+        None,
+    )
+    .map(|(prepared, _)| prepared)
 }
 
 /// A document's layout results kept for its next observation (see
@@ -489,8 +498,7 @@ pub(crate) fn prepare_layout_kept<'a>(
                                 std::sync::Arc::ptr_eq(a, b)
                                     || (a.len() == b.len()
                                         && a.iter().all(|(k, v)| {
-                                            b.get(k)
-                                                .is_some_and(|o| std::sync::Arc::ptr_eq(v, o))
+                                            b.get(k).is_some_and(|o| std::sync::Arc::ptr_eq(v, o))
                                         }))
                             }
                             (None, None) => true,

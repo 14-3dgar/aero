@@ -13,8 +13,8 @@
 use mozjs::context::JSContext;
 use mozjs::jsapi::{self, JSScript};
 use mozjs::rooted;
-use mozjs::rust::{CompileOptionsWrapper, JSEngineHandle, Runtime};
 use mozjs::rust::wrappers2::{CompileGlobalScriptToStencil, InstantiateGlobalStencil};
+use mozjs::rust::{CompileOptionsWrapper, JSEngineHandle, Runtime};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -291,7 +291,13 @@ pub(super) fn precompile_async(url: String, code: String) {
             return;
         }
         drop(state);
-        if tx.send(Job { key: key.clone(), url, code }).is_err()
+        if tx
+            .send(Job {
+                key: key.clone(),
+                url,
+                code,
+            })
+            .is_err()
             && let Ok(mut state) = pool.shared.mu.lock()
         {
             state.in_flight.remove(&key);

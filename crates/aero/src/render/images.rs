@@ -620,8 +620,7 @@ fn load_document_images_with_missing(
 
 /// How an `<img>`'s load stands, for script (`complete`, `naturalWidth`, load
 /// and error events).
-#[derive(Debug, PartialEq)]
-#[derive(Clone)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum ImageLoad {
     /// No source to load.
     None,
@@ -1315,7 +1314,15 @@ fn resolve_inline_svg(
             .iter()
             .zip(&styles)
             .all(|(a, b)| Arc::ptr_eq(a, b) || **a == ***b)
-        && entry_deps_match(entry, prior, id_epoch, doc, styled, Some(prior.version), walk)
+        && entry_deps_match(
+            entry,
+            prior,
+            id_epoch,
+            doc,
+            styled,
+            Some(prior.version),
+            walk,
+        )
     {
         // AERO_VERIFY_MEMO: the kept markup must equal a fresh serialization.
         if verify {
@@ -1534,9 +1541,7 @@ pub(crate) fn load_inline_svgs_kept(
     let mut walk: Vec<NodeId> = Vec::new();
 
     if let Some(p) = reuse_nodes {
-        if !verify
-            && let Some(prior) = pruned
-        {
+        if !verify && let Some(prior) = pruned {
             // Copy-on-write: start from `prior`'s maps and only re-resolve
             // the few SVGs whose subtree or style actually changed.
             cache.svgs = Arc::clone(&prior.images);
@@ -1563,8 +1568,16 @@ pub(crate) fn load_inline_svgs_kept(
                 any_changed = true;
                 if DomElement::new(doc, id).is_some() {
                     resolve_inline_svg(
-                        cache, &mut memo, doc, styled, Some(prior), id, id_epoch, false,
-                        &mut by_id, &mut walk,
+                        cache,
+                        &mut memo,
+                        doc,
+                        styled,
+                        Some(prior),
+                        id,
+                        id_epoch,
+                        false,
+                        &mut by_id,
+                        &mut walk,
                     );
                 } else {
                     Arc::make_mut(&mut cache.svgs).remove(&id);
