@@ -27,7 +27,7 @@ Aero rendering live websites in its Linux desktop shell:
 
 Aero targets Linux desktop and pins its Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml) (managed automatically by `rustup`).
 
-- **Core / headless (`cargo test --workspace`):** Only the Rust toolchain.
+- **Core / headless (`cargo test --workspace`):** The Rust toolchain, `pkg-config`, and `libdav1d-dev` (for AVIF decoding).
 - **`desktop` feature:** GPUI's Linux dependencies — Vulkan, `fontconfig`, `xkbcommon`, and Wayland/X11 development libraries.
 - **`script` feature:** SpiderMonkey (`mozjs`) build dependencies (`clang`, `libclang`, `python3`, `cmake`/`ninja` depending on platform), system EGL (for WebGL), and GStreamer development libraries (`gstreamer-1.0`, `gstreamer-app-1.0`) for audio/video playback.
 
