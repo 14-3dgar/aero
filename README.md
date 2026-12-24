@@ -38,12 +38,12 @@ Aero rendering live websites in its Linux desktop shell:
 Aero targets Linux desktop and pins its Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml) (managed automatically by `rustup`).
 
 - **Core / headless (`cargo test --workspace`):** The Rust toolchain, `pkg-config`, and `libdav1d-dev` (for AVIF decoding).
-- **`desktop` feature:** GPUI's Linux dependencies — Vulkan, `fontconfig`, `xkbcommon`, and Wayland/X11 development libraries.
-- **`script` feature:** SpiderMonkey (`mozjs`) build dependencies (`clang`, `libclang`, `python3`, `cmake`/`ninja` depending on platform), system EGL (for WebGL), and GStreamer development libraries (`gstreamer-1.0`, `gstreamer-app-1.0`) for audio/video playback.
+- **`desktop` feature:** GPUI's Linux dependencies — Vulkan, ALSA (`libasound2-dev`), `fontconfig`, `xkbcommon`, and Wayland/X11 development libraries (see [.github/workflows/ci.yml](.github/workflows/ci.yml) for the exact Ubuntu package list).
+- **`script` feature:** SpiderMonkey (`mozjs`) build dependencies (`clang`, `libclang-dev`, `python3`, `cmake`/`ninja` depending on platform), system EGL (`libegl-dev`, for WebGL), and GStreamer development libraries (`libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`) for audio/video playback.
 
 ### Optional: faster linking with `mold`
 
-Linking the full `desktop + script` binary is significantly faster with `clang` and `mold`. You can enable it locally in `.cargo/config.toml` (gitignored locally if you prefer):
+Linking the full `desktop + script` binary is significantly faster with `clang` and `mold`. You can enable it locally in `.cargo/config.toml` (gitignored):
 
 ```toml
 [target.x86_64-unknown-linux-gnu]

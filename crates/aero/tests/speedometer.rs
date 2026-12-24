@@ -48,7 +48,7 @@ fn todomvc_es5_loads_and_reports_located_errors() {
     }
 }
 
-/// M10b gate: every default suite in one run reaches `#summary` with a finite
+/// End-to-end Speedometer check: every default suite in one run reaches `#summary` with a finite
 /// score, no uncaught errors and a positive total per suite.
 #[test]
 #[ignore = "needs a local Speedometer 3.1 checkout in AERO_SPEEDOMETER; takes minutes"]

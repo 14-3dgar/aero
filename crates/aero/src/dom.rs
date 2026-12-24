@@ -1289,10 +1289,11 @@ impl Document {
                     "canvas" => self.canvas_elements = true,
                     #[cfg(feature = "script")]
                     "iframe" => frame = true,
-                    local if local.contains('-') => {
-                        if !self.custom_tag_names.contains(&element.name.local) {
-                            self.custom_tag_names.insert(element.name.local.clone());
-                        }
+                    local
+                        if local.contains('-')
+                            && !self.custom_tag_names.contains(&element.name.local) =>
+                    {
+                        self.custom_tag_names.insert(element.name.local.clone());
                     }
                     _ => {}
                 }

@@ -1,4 +1,4 @@
-//! HTTP(S) fetching in the browser process (roadmap M5, first slice).
+//! HTTP(S) fetching in the browser process.
 //!
 //! The renderer never does I/O: the browser process fetches documents and the
 //! subresources a render reports missing, then hands the bytes over. This module is

@@ -908,6 +908,7 @@ impl Document {
 
     /// Runs the radio/option insertion steps for a single newly inserted
     /// `<input>` or `<option>` element.
+    #[cfg(feature = "script")]
     pub(crate) fn form_control_inserted(&mut self, node: NodeId, is_input: bool) {
         if is_input {
             self.uncheck_radio_group(node);

@@ -4673,6 +4673,7 @@ pub(crate) fn flatten_kept_items_for_paint(
     out
 }
 
+#[cfg(any(test, feature = "script"))]
 fn flatten_group_paint(
     out: &mut Vec<DisplayItem>,
     items: &[DisplayItem],

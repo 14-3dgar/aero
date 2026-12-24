@@ -138,6 +138,7 @@ impl Document {
             }
         }
     }
+    #[cfg(feature = "script")]
     pub(crate) fn slot_children_changed_batch(&mut self, parent: NodeId, changed: &[NodeId]) {
         if !self.has_shadow_trees() || changed.is_empty() {
             return;

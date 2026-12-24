@@ -2344,7 +2344,6 @@ impl RuleData {
         ranks: Option<&HashMap<Arc<str>, u32>>,
         device: &Device,
         quirks: bool,
-        order: &mut u32,
     ) {
         for k in &sheet.keyframes {
             self.keyframes
@@ -2419,7 +2418,7 @@ impl RuleData {
                     selector: selector.clone(),
                     origin,
                     scope,
-                    order: *order,
+                    order: self.next_order,
                     layer,
                     ancestor_hashes: ancestor_hashes(selector, quirks),
                     container: container.cloned(),
@@ -2427,7 +2426,7 @@ impl RuleData {
                     sets_content: declarations.iter().any(|d| d.id == LonghandId::Content),
                 });
             }
-            *order += 1;
+            self.next_order += 1;
         });
     }
 
@@ -2444,12 +2443,10 @@ impl RuleData {
             _ => ANY_SCOPE,
         };
         let old_len = self.selectors.len();
-        let mut order = self.next_order;
         for (sheet_index, (origin, sheet)) in sheets.iter().enumerate().skip(start_sheet) {
             let scope = scope_of(sheet_index, *origin);
-            self.index_sheet(*origin, sheet, scope, None, device, quirks, &mut order);
+            self.index_sheet(*origin, sheet, scope, None, device, quirks);
         }
-        self.next_order = order;
         // Incrementally extend cached `has_anchors` and `nth_ancestor_compounds`
         // over only the newly appended selectors so callers avoid re-scanning
         // all 20k+ existing selectors.
@@ -2567,7 +2564,6 @@ impl RuleData {
             _ => ANY_SCOPE,
         };
         data.has_layers = sheets.iter().any(|(_, s)| !s.layer_order.is_empty());
-        let mut order = 0u32;
         // Layers are ordered per origin and tree.
         let mut ranks: HashMap<(Origin, u32), HashMap<Arc<str>, u32>> = HashMap::new();
         if data.has_layers {
@@ -2591,17 +2587,8 @@ impl RuleData {
             } else {
                 None
             };
-            data.index_sheet(
-                *origin,
-                sheet,
-                scope,
-                sheet_ranks,
-                device,
-                quirks,
-                &mut order,
-            );
+            data.index_sheet(*origin, sheet, scope, sheet_ranks, device, quirks);
         }
-        data.next_order = order;
         data
     }
 }

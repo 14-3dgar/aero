@@ -1,5 +1,4 @@
-// Live classList binding, following DOM Standard §7.1. This hand-written binding
-// does not replace the roadmap's generated WebIDL implementation.
+// Live classList binding, following DOM Standard §7.1.
 const tokenOwners = K.table('tokenOwners'), tokenLists = K.slots('tokenLists'), classLists = K.slots('classLists');
 const tokenOwner = list => {
   const owner = tokenOwners.get(list);

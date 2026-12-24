@@ -5668,7 +5668,7 @@ mod tests {
 
     #[test]
     fn blit_glyph_matches_blend_and_clips_cleanly() {
-        let coverage: Vec<u8> = (0..64).map(|i| ((i * 4) as u8).min(255)).collect();
+        let coverage: Vec<u8> = (0..64).map(|i| (i * 4) as u8).collect();
         let bitmap = super::text::GlyphBitmap {
             left: 0,
             top: 0,
@@ -5696,12 +5696,12 @@ mod tests {
                 fast.blit_glyph(&bitmap, left, top, color, clip);
                 for row in 0..bitmap.height {
                     let y = top + row as i32;
-                    if !(clip[1]..clip[3]).contains(&y) || y < 0 || y >= 16 {
+                    if !(clip[1]..clip[3]).contains(&y) || !(0..16).contains(&y) {
                         continue;
                     }
                     for col in 0..bitmap.width {
                         let x = left + col as i32;
-                        if !(clip[0]..clip[2]).contains(&x) || x < 0 || x >= 16 {
+                        if !(clip[0]..clip[2]).contains(&x) || !(0..16).contains(&x) {
                             continue;
                         }
                         let cov = f32::from(bitmap.coverage[row * bitmap.width + col]) / 255.;

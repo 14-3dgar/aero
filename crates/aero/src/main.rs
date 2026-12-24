@@ -82,7 +82,7 @@ enum Source {
     /// A local file: subresources load from its directory only (no network).
     Local(std::path::PathBuf),
     /// An `http(s):` document: subresources load over the network.
-    Network(aero::net::Fetcher),
+    Network(Box<aero::net::Fetcher>),
 }
 
 /// Renders through an isolated renderer, serving subresources from `source`.
@@ -115,7 +115,7 @@ fn load_document(input: &Path) -> Result<(Vec<u8>, Option<String>, Source)> {
             );
         }
         let html = aero::net::decode_html(&response.body, response.charset.as_deref());
-        return Ok((html, Some(response.url), Source::Network(fetcher)));
+        return Ok((html, Some(response.url), Source::Network(Box::new(fetcher))));
     }
     let input = input
         .canonicalize()

@@ -13,7 +13,7 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -21,14 +21,14 @@ jobs:
     name: Build, clippy, and test (core workspace)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install native codec dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdav1d-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --workspace
 
@@ -36,7 +36,7 @@ jobs:
     name: Check desktop feature
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Linux desktop dependencies
         run: |
           sudo apt-get update

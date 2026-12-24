@@ -5,7 +5,8 @@ target/
 # Generated renders, diagnostics, and benchmark artifacts.
 /artifacts/
 
-# Local environment and credentials; keep shareable examples.
+# Local environment, linker config, and credentials; keep shareable examples.
+/.cargo/config.toml
 .env
 .env.*
 !.env.example

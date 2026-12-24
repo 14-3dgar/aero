@@ -288,6 +288,11 @@ pub(crate) fn prepare_layout<'a>(
     .map(|(prepared, _)| prepared)
 }
 
+type CachedCssImages = (
+    u64,
+    std::sync::Arc<aero_style::FxHashMap<String, std::sync::Arc<render::ImageData>>>,
+);
+
 /// A document's layout results kept for its next observation (see
 /// `render::LayoutMemo`), with the inputs they hold for.
 #[cfg_attr(not(feature = "script"), allow(dead_code))]
@@ -297,10 +302,7 @@ pub(crate) struct KeptLayout {
     /// The cascade's styles (`None` when they may not be reused).
     styles: Option<crate::style::StylePrior>,
     doc_images: Option<render::DocImagesMemo>,
-    css_images: Option<(
-        u64,
-        std::sync::Arc<aero_style::FxHashMap<String, std::sync::Arc<render::ImageData>>>,
-    )>,
+    css_images: Option<CachedCssImages>,
     svgs: Option<render::SvgMemo>,
     web_fonts: Option<render::WebFontsMemo>,
     /// (document root, width, height, resource generation, web face generation).
@@ -321,11 +323,6 @@ impl KeptLayout {
     }
 }
 
-/// `prepare_layout` that, given `keep` (the previous kept layout, if any, and
-/// the view's resource generation), replays the unchanged parts of the
-/// previous layout when it was made under the same inputs and returns this
-/// layout's results to keep.
-#[allow(clippy::too_many_arguments)]
 /// `AERO_LAYOUT_TIMINGS` set: each layout prints its phase times on stderr.
 fn phase_timings() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -336,6 +333,11 @@ fn phase_timings() -> bool {
     })
 }
 
+/// `prepare_layout` that, given `keep` (the previous kept layout, if any, and
+/// the view's resource generation), replays the unchanged parts of the
+/// previous layout when it was made under the same inputs and returns this
+/// layout's results to keep.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_layout_kept<'a>(
     doc: &'a crate::dom::Document,
     width: u32,

@@ -1,13 +1,10 @@
 //! HTML-to-pixels path driven by computed CSS styles. Layout and display
 //! commands are independent of GPUI.
 //!
-//! Supported (M2): block flow with the CSS 2 box model (margins incl. auto
-//! centering and vertical collapsing, borders, padding, width/height with
-//! min/max and box-sizing), inline text with wrapping, white-space,
-//! text-align/indent, line-height, font family/size/weight/style, colors,
-//! backgrounds, text decorations, list markers, relative positioning,
-//! overflow clipping and visibility. Floats, absolute positioning, tables,
-//! flex and grid currently lay out as ordinary blocks.
+//! Covers block/inline flow, floats, absolute/fixed/sticky positioning, tables,
+//! flexbox, grid, text shaping/bidi/web fonts, images/inline SVG, transforms,
+//! filters, shadows, and stacking contexts. See `docs/CSS_SUPPORT.md` for the
+//! supported CSS subset.
 use crate::dom::NodeId;
 pub use crate::dom::ScrollOffsets;
 use aero_style::{ComputedStyle, FontFamily, FontStyle};

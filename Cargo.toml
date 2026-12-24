@@ -25,7 +25,7 @@ debug = 1
 lto = "thin"
 codegen-units = 1
 
-# Optimized builds for day-to-day iteration (aero-js, benchmarks): no LTO,
+# Optimized builds for day-to-day iteration (scripting, benchmarks): no LTO,
 # parallel codegen and incremental compilation. Use `release` for shipping.
 [profile.fast]
 inherits = "release"

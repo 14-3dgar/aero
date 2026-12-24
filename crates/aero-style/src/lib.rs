@@ -1,7 +1,7 @@
 //! Aero's style system: CSS parsing, selector matching, the cascade, and
 //! computed values. It is DOM-agnostic; hosts implement [`Element`].
 //!
-//! Supported subset (M2): see `docs/CSS_SUPPORT.md` at the repository root. Unsupported
+//! Supported subset: see `docs/CSS_SUPPORT.md` at the repository root. Unsupported
 //! properties, values and at-rules are dropped with a [`Diagnostic`].
 pub mod cascade;
 pub mod computed;
