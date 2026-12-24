@@ -23,6 +23,16 @@ Aero rendering live websites in its Linux desktop shell:
 - **Networking & Storage:** Browser-process HTTP/HTTPS fetcher (`ureq` + `rustls`), HTTP cache, cookie jar, `localStorage`/`sessionStorage`, and streaming navigation.
 - **Desktop Browser Shell (`desktop` feature):** GPUI-based Linux window with tabs, editable address bar, history, bookmarks, session restore, page zoom, find-in-page, `<select>` popups, context menus, modal dialogs, downloads (including `<a download>`), file uploads, and single-instance tab forwarding.
 
+## Chromium / Blink parity
+
+1:1 surface count comparing Aero's live JS realm ([`crates/aero/src/script`](crates/aero/src/script)) and CSS parser ([`crates/aero-style/src/properties.rs`](crates/aero-style/src/properties.rs)) against Chromium Blink's official catalogs (`global-interface-listing-expected.txt`, `css_properties.json5`, `html_tag_names.json5`, `svg_tag_names.json5`). Each cell is one real WebIDL member, interface, CSS property, or HTML/SVG element.
+
+![Aero vs Chromium Blink WebIDL parity](assets/parity/webidl.svg)
+
+![Aero vs Chromium Blink CSS, HTML and SVG parity](assets/parity/css-elements.svg)
+
+> *Methodology note:* Counting exposed prototype members and parsed CSS properties measures API surface, not full WPT conformance, and does not cover non-WebIDL subsystems (OS sandboxing, retained GPU compositor, DevTools, extensions, HTTP/2–3, accessibility).
+
 ## Prerequisites (Linux)
 
 Aero targets Linux desktop and pins its Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml) (managed automatically by `rustup`).

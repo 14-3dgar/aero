@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 566" width="960" height="566">
+  <rect x="0.5" y="0.5" width="959" height="565" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <!-- Header -->
+  <text x="20" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="750" fill="#e6edf3">Chromium Blink CSS, HTML &amp; SVG Parity</text>
+  <text x="348" y="32" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#3fb950">43.4% (446 / 1,027)</text>
+  <!-- Legend -->
+  <rect x="750" y="20" width="11" height="11" rx="2" fill="#2ea043"/>
+  <text x="766" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#8b949e">Implemented</text>
+  <rect x="856" y="20" width="11" height="11" rx="2" fill="#262c36" stroke="#30363d" stroke-width="0.8"/>
+  <text x="872" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#8b949e">Missing</text>
+  <line x1="20" y1="45" x2="940" y2="45" stroke="#30363d" stroke-width="1"/>
+  <text x="20" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#8b949e">Standard CSS Properties (1 cell = 1 property in Blink css_properties.json5)</text>
+  <text x="940" y="66" text-anchor="end" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#e6edf3">35.67% (234 / 656)</text>
+<g><title>Borders &amp; Shadows: 61 / 111 properties (55.0%)</title>
+<rect x="20.00" y="76.00" width="152.35" height="286.00" fill="#262c36"/>
+<path d="M20.00,76.00h152.35v143.00h-152.35ZM20.00,219.00h95.22v20.43h-95.22Z" fill="#2ea043"/>
+<rect x="153.30" y="341.57" width="19.04" height="20.93" fill="#0d1117"/>
+<path d="M39.04,76.00V362.00M58.09,76.00V362.00M77.13,76.00V362.00M96.17,76.00V362.00M115.22,76.00V362.00M134.26,76.00V362.00M153.30,76.00V362.00M20.00,96.43H172.35M20.00,116.86H172.35M20.00,137.29H172.35M20.00,157.71H172.35M20.00,178.14H172.35M20.00,198.57H172.35M20.00,219.00H172.35M20.00,239.43H172.35M20.00,259.86H172.35M20.00,280.29H172.35M20.00,300.71H172.35M20.00,321.14H172.35M20.00,341.57H172.35" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="20.00" y="76.00" width="152.35" height="286.00" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="24.5" y="91.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Borders &amp; Shadows</text>
+<text x="24.5" y="105.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">55% (61/111)</text>
+</g>
+<g><title>UI, Interaction &amp; Misc: 3 / 97 properties (3.1%)</title>
+<rect x="176.35" y="76.00" width="260.80" height="145.63" fill="#262c36"/>
+<path d="M176.35,76.00h60.19v18.20h-60.19Z" fill="#2ea043"/>
+<rect x="296.72" y="203.42" width="140.43" height="18.70" fill="#0d1117"/>
+<path d="M196.41,76.00V221.63M216.47,76.00V221.63M236.53,76.00V221.63M256.60,76.00V221.63M276.66,76.00V221.63M296.72,76.00V221.63M316.78,76.00V221.63M336.84,76.00V221.63M356.90,76.00V221.63M376.97,76.00V221.63M397.03,76.00V221.63M417.09,76.00V221.63M176.35,94.20H437.15M176.35,112.41H437.15M176.35,130.61H437.15M176.35,148.81H437.15M176.35,167.02H437.15M176.35,185.22H437.15M176.35,203.42H437.15" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="176.35" y="76.00" width="260.80" height="145.63" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="180.8" y="91.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">UI &amp; Misc</text>
+<text x="180.8" y="105.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">3% (3/97)</text>
+</g>
+<g><title>Fonts &amp; Text: 29 / 91 properties (31.9%)</title>
+<rect x="176.35" y="225.63" width="260.80" height="136.37" fill="#262c36"/>
+<path d="M176.35,225.63h260.80v38.96h-260.80ZM176.35,264.59h60.19v19.48h-60.19Z" fill="#2ea043"/>
+<path d="M196.41,225.63V362.00M216.47,225.63V362.00M236.53,225.63V362.00M256.60,225.63V362.00M276.66,225.63V362.00M296.72,225.63V362.00M316.78,225.63V362.00M336.84,225.63V362.00M356.90,225.63V362.00M376.97,225.63V362.00M397.03,225.63V362.00M417.09,225.63V362.00M176.35,245.11H437.15M176.35,264.59H437.15M176.35,284.07H437.15M176.35,303.55H437.15M176.35,323.04H437.15M176.35,342.52H437.15" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="176.35" y="225.63" width="260.80" height="136.37" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="180.8" y="241.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Fonts &amp; Text</text>
+<text x="180.8" y="254.6" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">32% (29/91)</text>
+</g>
+<g><title>Layout, Table &amp; Flow: 22 / 65 properties (33.8%)</title>
+<rect x="441.15" y="76.00" width="167.84" height="150.51" fill="#262c36"/>
+<path d="M441.15,76.00h167.84v37.63h-167.84ZM441.15,113.63h74.60v18.81h-74.60Z" fill="#2ea043"/>
+<rect x="478.45" y="207.69" width="130.54" height="19.31" fill="#0d1117"/>
+<path d="M459.80,76.00V226.51M478.45,76.00V226.51M497.10,76.00V226.51M515.75,76.00V226.51M534.40,76.00V226.51M553.05,76.00V226.51M571.70,76.00V226.51M590.34,76.00V226.51M441.15,94.81H608.99M441.15,113.63H608.99M441.15,132.44H608.99M441.15,151.25H608.99M441.15,170.07H608.99M441.15,188.88H608.99M441.15,207.69H608.99" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="441.15" y="76.00" width="167.84" height="150.51" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="445.7" y="91.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Layout &amp; Flow</text>
+<text x="445.7" y="105.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">34% (22/65)</text>
+</g>
+<g><title>Box &amp; Sizing: 47 / 57 properties (82.5%)</title>
+<rect x="441.15" y="230.51" width="167.84" height="131.49" fill="#262c36"/>
+<path d="M441.15,230.51h167.84v93.92h-167.84ZM441.15,324.43h37.30v18.78h-37.30Z" fill="#2ea043"/>
+<rect x="497.10" y="343.22" width="111.89" height="19.28" fill="#0d1117"/>
+<path d="M459.80,230.51V362.00M478.45,230.51V362.00M497.10,230.51V362.00M515.75,230.51V362.00M534.40,230.51V362.00M553.05,230.51V362.00M571.70,230.51V362.00M590.34,230.51V362.00M441.15,249.29H608.99M441.15,268.08H608.99M441.15,286.86H608.99M441.15,305.65H608.99M441.15,324.43H608.99M441.15,343.22H608.99" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="441.15" y="230.51" width="167.84" height="131.49" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="445.7" y="246.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Box &amp; Sizing</text>
+<text x="445.7" y="259.5" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">82% (47/57)</text>
+</g>
+<g><title>Scroll &amp; Anchor: 3 / 54 properties (5.6%)</title>
+<rect x="612.99" y="76.00" width="141.08" height="148.04" fill="#262c36"/>
+<path d="M612.99,76.00h60.46v18.50h-60.46Z" fill="#2ea043"/>
+<rect x="713.76" y="205.53" width="40.31" height="19.00" fill="#0d1117"/>
+<path d="M633.15,76.00V224.04M653.30,76.00V224.04M673.46,76.00V224.04M693.61,76.00V224.04M713.76,76.00V224.04M733.92,76.00V224.04M612.99,94.50H754.07M612.99,113.01H754.07M612.99,131.51H754.07M612.99,150.02H754.07M612.99,168.52H754.07M612.99,187.03H754.07M612.99,205.53H754.07" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="612.99" y="76.00" width="141.08" height="148.04" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="617.5" y="91.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Scroll &amp; Anchor</text>
+<text x="617.5" y="105.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">6% (3/54)</text>
+</g>
+<g><title>Animations &amp; Trans.: 5 / 49 properties (10.2%)</title>
+<rect x="612.99" y="228.04" width="141.08" height="133.96" fill="#262c36"/>
+<path d="M612.99,228.04h100.77v19.14h-100.77Z" fill="#2ea043"/>
+<path d="M633.15,228.04V362.00M653.30,228.04V362.00M673.46,228.04V362.00M693.61,228.04V362.00M713.76,228.04V362.00M733.92,228.04V362.00M612.99,247.18H754.07M612.99,266.31H754.07M612.99,285.45H754.07M612.99,304.59H754.07M612.99,323.73H754.07M612.99,342.86H754.07" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="612.99" y="228.04" width="141.08" height="133.96" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="617.5" y="243.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Animations</text>
+<text x="617.5" y="257.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">10% (5/49)</text>
+</g>
+<g><title>Color, BG &amp; Paint: 15 / 43 properties (34.9%)</title>
+<rect x="758.07" y="76.00" width="181.93" height="90.47" fill="#262c36"/>
+<path d="M758.07,76.00h181.93v18.09h-181.93ZM758.07,94.09h121.28v18.09h-121.28Z" fill="#2ea043"/>
+<rect x="899.57" y="148.38" width="40.43" height="18.59" fill="#0d1117"/>
+<path d="M778.29,76.00V166.47M798.50,76.00V166.47M818.72,76.00V166.47M838.93,76.00V166.47M859.14,76.00V166.47M879.36,76.00V166.47M899.57,76.00V166.47M919.79,76.00V166.47M758.07,94.09H940.00M758.07,112.19H940.00M758.07,130.28H940.00M758.07,148.38H940.00" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="758.07" y="76.00" width="181.93" height="90.47" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="762.6" y="91.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Color &amp; Paint</text>
+<text x="762.6" y="105.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">35% (15/43)</text>
+</g>
+<g><title>Flex &amp; Grid: 35 / 42 properties (83.3%)</title>
+<rect x="758.07" y="170.47" width="181.93" height="88.27" fill="#262c36"/>
+<path d="M758.07,170.47h181.93v52.96h-181.93ZM758.07,223.43h161.71v17.65h-161.71Z" fill="#2ea043"/>
+<rect x="879.36" y="241.09" width="60.64" height="18.15" fill="#0d1117"/>
+<path d="M778.29,170.47V258.74M798.50,170.47V258.74M818.72,170.47V258.74M838.93,170.47V258.74M859.14,170.47V258.74M879.36,170.47V258.74M899.57,170.47V258.74M919.79,170.47V258.74M758.07,188.12H940.00M758.07,205.78H940.00M758.07,223.43H940.00M758.07,241.09H940.00" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="758.07" y="170.47" width="181.93" height="88.27" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="762.6" y="186.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Flex &amp; Grid</text>
+<text x="762.6" y="199.5" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">83% (35/42)</text>
+</g>
+<g><title>Transform, Filter &amp; Mask: 13 / 29 properties (44.8%)</title>
+<rect x="758.07" y="262.74" width="110.72" height="99.26" fill="#262c36"/>
+<path d="M758.07,262.74h110.72v39.70h-110.72ZM758.07,302.45h18.45v19.85h-18.45Z" fill="#2ea043"/>
+<rect x="850.34" y="342.15" width="18.45" height="20.35" fill="#0d1117"/>
+<path d="M776.53,262.74V362.00M794.98,262.74V362.00M813.43,262.74V362.00M831.89,262.74V362.00M850.34,262.74V362.00M758.07,282.59H868.79M758.07,302.45H868.79M758.07,322.30H868.79M758.07,342.15H868.79" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="758.07" y="262.74" width="110.72" height="99.26" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="762.6" y="275.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">Transform &amp; Filter</text>
+<text x="762.6" y="286.2" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="8.5" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">45% (13/29)</text>
+</g>
+<g><title>SVG Properties: 1 / 18 properties (5.6%)</title>
+<rect x="872.79" y="262.74" width="67.21" height="99.26" fill="#262c36"/>
+<path d="M872.79,262.74h22.40v16.54h-22.40Z" fill="#2ea043"/>
+<path d="M895.20,262.74V362.00M917.60,262.74V362.00M872.79,279.29H940.00M872.79,295.83H940.00M872.79,312.37H940.00M872.79,328.91H940.00M872.79,345.46H940.00" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="872.79" y="262.74" width="67.21" height="99.26" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="877.3" y="275.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">SVG Props</text>
+<text x="877.3" y="286.2" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="8.5" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">6%</text>
+</g>
+  <text x="20" y="390" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#8b949e">HTML Elements, SVG Elements &amp; -webkit-* Aliases (1 cell = 1 item)</text>
+  <text x="940" y="390" text-anchor="end" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#e6edf3">HTML 126/156 (80.8%) · SVG 44/64 (68.8%) · -webkit-* 42/151 (27.8%)</text>
+<g><title>HTML Elements (html_tag_names.json5): 126 / 156 items (80.8%)</title>
+<rect x="20.00" y="400.00" width="384.53" height="130.00" fill="#262c36"/>
+<path d="M20.00,400.00h384.53v97.50h-384.53ZM20.00,497.50h115.36v16.25h-115.36Z" fill="#2ea043"/>
+<rect x="327.62" y="513.75" width="76.91" height="16.75" fill="#0d1117"/>
+<path d="M39.23,400.00V530.00M58.45,400.00V530.00M77.68,400.00V530.00M96.91,400.00V530.00M116.13,400.00V530.00M135.36,400.00V530.00M154.58,400.00V530.00M173.81,400.00V530.00M193.04,400.00V530.00M212.26,400.00V530.00M231.49,400.00V530.00M250.72,400.00V530.00M269.94,400.00V530.00M289.17,400.00V530.00M308.40,400.00V530.00M327.62,400.00V530.00M346.85,400.00V530.00M366.08,400.00V530.00M385.30,400.00V530.00M20.00,416.25H404.53M20.00,432.50H404.53M20.00,448.75H404.53M20.00,465.00H404.53M20.00,481.25H404.53M20.00,497.50H404.53M20.00,513.75H404.53" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="20.00" y="400.00" width="384.53" height="130.00" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="24.5" y="415.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">HTML Elements</text>
+<text x="24.5" y="429.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">81% (126/156)</text>
+</g>
+<g><title>-webkit-* Aliases (css_properties.json5): 42 / 151 items (27.8%)</title>
+<rect x="408.53" y="400.00" width="372.08" height="130.00" fill="#262c36"/>
+<path d="M408.53,400.00h372.08v32.50h-372.08ZM408.53,432.50h78.33v16.25h-78.33Z" fill="#2ea043"/>
+<rect x="761.02" y="513.75" width="19.58" height="16.75" fill="#0d1117"/>
+<path d="M428.11,400.00V530.00M447.69,400.00V530.00M467.28,400.00V530.00M486.86,400.00V530.00M506.44,400.00V530.00M526.03,400.00V530.00M545.61,400.00V530.00M565.19,400.00V530.00M584.77,400.00V530.00M604.36,400.00V530.00M623.94,400.00V530.00M643.52,400.00V530.00M663.11,400.00V530.00M682.69,400.00V530.00M702.27,400.00V530.00M721.86,400.00V530.00M741.44,400.00V530.00M761.02,400.00V530.00M408.53,416.25H780.60M408.53,432.50H780.60M408.53,448.75H780.60M408.53,465.00H780.60M408.53,481.25H780.60M408.53,497.50H780.60M408.53,513.75H780.60" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="408.53" y="400.00" width="372.08" height="130.00" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="413.0" y="415.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">-webkit-* CSS</text>
+<text x="413.0" y="429.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">28% (42/151)</text>
+</g>
+<g><title>SVG Elements (svg_tag_names.json5): 44 / 64 items (68.8%)</title>
+<rect x="784.60" y="400.00" width="155.40" height="130.00" fill="#262c36"/>
+<path d="M784.60,400.00h155.40v81.25h-155.40ZM784.60,481.25h77.70v16.25h-77.70Z" fill="#2ea043"/>
+<path d="M804.03,400.00V530.00M823.45,400.00V530.00M842.88,400.00V530.00M862.30,400.00V530.00M881.73,400.00V530.00M901.15,400.00V530.00M920.58,400.00V530.00M784.60,416.25H940.00M784.60,432.50H940.00M784.60,448.75H940.00M784.60,465.00H940.00M784.60,481.25H940.00M784.60,497.50H940.00M784.60,513.75H940.00" stroke="#0d1117" stroke-width="0.70" fill="none"/>
+<rect x="784.60" y="400.00" width="155.40" height="130.00" fill="none" stroke="#0d1117" stroke-width="1.5"/>
+<text x="789.1" y="415.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" stroke="#0d1117" stroke-width="3.4" paint-order="stroke">SVG Elements</text>
+<text x="789.1" y="429.0" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11.0" font-weight="700" fill="#e6edf3" fill-opacity="0.9" stroke="#0d1117" stroke-width="2.8" paint-order="stroke">69% (44/64)</text>
+</g>
+  <!-- Footer -->
+  <text x="20" y="552" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">Source: Blink css_properties / html_tag_names / svg_tag_names (excl. -internal-*)</text>
+  <text x="940" y="552" text-anchor="end" font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">Aero aero-style + live DOM</text>
+</svg>
